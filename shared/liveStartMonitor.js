@@ -19,6 +19,14 @@
     const FAST_ALARM = "betterchzzk:live-start-fast";
     const FAST_PERIOD = 5 / 60;
     const FAST_MAX_MS = 60 * 60 * 1000;
+    // Chrome 153 lowered the minimum repeat interval for packaged MV3 extensions.
+    // Earlier versions can report the requested scheduledTime even when they throttle delivery.
+    const FAST_MIN_CHROME_MAJOR = 153;
+    const chromeMajor = Number(globalThis.navigator?.userAgent?.match(/\b(?:Headless)?Chrome\/(\d+)\./)?.[1]);
+    const supportsFastWait = chromeMajor >= FAST_MIN_CHROME_MAJOR;
+    const FAST_UNSUPPORTED =
+        `5초 빠른 대기는 Chrome ${FAST_MIN_CHROME_MAJOR} 이상에서 사용할 수 있어요. 브라우저를 업데이트해 주세요. ` +
+        "기본 방송 확인은 약 1분마다 계속돼요.";
     const MAX_SEEN = 16;
     const STATE_SAVE_ERROR = "방송 확인 상태 저장 실패로 알림·탭 열기 중지. 저장 공간 확인 필요.";
     const API_ACCESS_STATUS =
@@ -186,9 +194,6 @@
             persistAcrossSessions: false,
         });
         try {
-            const alarm = await chrome.alarms.get(FAST_ALARM);
-            if (!alarm || alarm.scheduledTime > Date.now() + 10000)
-                throw userError("5초 대기를 지원하는 최신 Chrome이 필요해요.");
             await storageSet(chrome.storage.local, { [FAST_WAIT_KEY]: wait });
             fastWait = wait;
             lastFastTick = Date.now();
@@ -524,6 +529,10 @@
         }
         if (message.kind === "start-wait" || message.kind === "stop-wait") {
             const start = message.kind === "start-wait";
+            if (start && !supportsFastWait) {
+                sendResponse({ ok: false, error: FAST_UNSUPPORTED });
+                return false;
+            }
             if (!start && fastWait?.channelId === id) fastCancelled = true;
             // A slow minute sweep must not keep a start/stop click queued behind all the other channels.
             const interrupted = controller && (start ? !fastWait : fastWait?.channelId === id);
@@ -648,6 +657,7 @@
         const wait = data[FAST_WAIT_KEY];
         const alarm = await chrome.alarms.get(FAST_ALARM);
         if (
+            supportsFastWait &&
             alarm &&
             /^[a-f0-9]{32}$/.test(wait?.channelId) &&
             Number.isFinite(wait.retryAt) &&

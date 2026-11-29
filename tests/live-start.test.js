@@ -144,6 +144,7 @@ function monitor(options = {}) {
     const context = vm.createContext({
         chrome,
         console: { warn() {} },
+        navigator: { userAgent: `Mozilla/5.0 Chrome/${options.chromeMajor ?? 153}.0.0.0 Safari/537.36` },
         URL,
         AbortController,
         setTimeout,
@@ -339,6 +340,52 @@ test("one fast wait shares live IDs, preserves the minute clock and ends on the 
         m.notifications.map((n) => n.id),
         [CHANNEL, SECOND].map((id) => ALARM + ":" + id + ":11")
     );
+});
+
+test("Chrome 152 rejects fast wait without using its misleading alarm schedule or interrupting the minute check", async () => {
+    const m = monitor({ chromeMajor: 152 });
+    await flush();
+    let finishCheck;
+    m.setFetch(() => new Promise((resolve) => (finishCheck = resolve)));
+    await m.tick();
+    const checkSignal = m.requests.at(-1).signal;
+    const originalCreate = m.chrome.alarms.create;
+    m.chrome.alarms.create = async (name, info) => {
+        await originalCreate(name, info);
+        // The browser can advertise a five-second schedule with slower repeats.
+        if (name === FAST_ALARM) m.alarms.get(name).scheduledTime = 1065000;
+    };
+
+    const pending = m.send("start-wait", { channelId: CHANNEL });
+    await flush();
+    const checkInterrupted = checkSignal.aborted;
+    m.setResponse(snapshot(11, true));
+    m.setFetch(null);
+    finishCheck(snapshot(11, true));
+    const reply = await pending;
+    await flush();
+
+    assert.equal(reply.ok, false);
+    assert.match(reply.error, /Chrome 153 이상.*1분마다/);
+    assert.equal(checkInterrupted, false);
+    assert.equal(m.alarms.has(FAST_ALARM), false);
+    assert.equal(m.local[FAST_WAIT], undefined);
+    assert.equal(m.alarms.get(ALARM).periodInMinutes, 1);
+
+    assert.equal(m.notifications.length, 1);
+    assert.equal(m.opened.length, 1);
+});
+
+test("an unsupported browser clears a previously saved fast wait and keeps its regular alarm", async () => {
+    const m = monitor({
+        chromeMajor: 152,
+        local: { [CHANNELS]: [rule()], [FAST_WAIT]: { channelId: CHANNEL, expiresAt: 1100000, retryAt: 0 } },
+        alarms: [[FAST_ALARM, { scheduledTime: 1005000, periodInMinutes: 5 / 60 }]],
+    });
+    await flush();
+    assert.equal(m.alarms.has(FAST_ALARM), false);
+    assert.equal(m.local[FAST_WAIT], null);
+    assert.equal(m.alarms.get(ALARM).periodInMinutes, 1);
 });
 
 test("a fast alarm still runs while the normal poll is waiting on another channel", async () => {
