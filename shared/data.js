@@ -805,7 +805,11 @@
                 ...init,
                 signal: controller.signal,
             });
-            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            if (!res.ok) {
+                const error = new Error(`HTTP ${res.status}`);
+                if (res.status === 429) error.retryAfter = res.headers?.get("Retry-After");
+                throw error;
+            }
             return await res.json();
         } finally {
             clearTimeout(timer);

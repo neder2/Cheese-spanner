@@ -3,7 +3,8 @@
     const ID = "cheese-spanner-live-start-registration";
     const PANEL_ID = ID + "-panel";
     const STYLE_ID = ID + "-style";
-    const { CHANNELS_KEY, MAX_CHANNELS, normalizeChannels, parseChannelId } = globalThis.CheeseSpannerLiveStart;
+    const { CHANNELS_KEY, FAST_WAIT_KEY, MAX_CHANNELS, normalizeChannels, parseChannelId } =
+        globalThis.CheeseSpannerLiveStart;
     const {
         bindFeatureOptions,
         createMutationObserverSync,
@@ -12,6 +13,7 @@
         injectStyleOnce,
         normalizeChzzkImageUrl,
         onReady,
+        runtimeSendMessage,
         startPageChangeDetection,
         startStorageChangeListener,
         storageGet,
@@ -34,6 +36,8 @@
         removeRoute = null,
         removeStorageListener = null;
     const pending = new Set();
+    let fastWait = null;
+    let waitVersion = 0;
     const profileCache = new Map();
     const ACTIONS = [
         { key: "notify", label: "데스크톱 알림", kind: "set-notify", option: "liveStartNotificationsEnabled" },
@@ -160,6 +164,30 @@
             row.avatar.append(image);
         }
     }
+    async function toggleFastWait(target, id) {
+        if (!active || panel !== target || target.path !== location.pathname || !ready || pending.has(id)) return;
+        const stop = fastWait?.channelId === id;
+        const saved = channels.find((item) => item.channelId === id);
+        if (!stop && (fastWait || !ACTIONS.some((action) => saved?.[action.key] && options[action.option]))) return;
+        const cycle = lifecycle;
+        pending.add(id);
+        render();
+        try {
+            const result = await runtimeSendMessage({
+                type: "cheese-spanner:live-start:channels",
+                kind: stop ? "stop-wait" : "start-wait",
+                channel: { channelId: id },
+            });
+            showMessage(target, result?.ok ? "" : result?.error || "빠른 대기 설정 실패.");
+        } catch (_) {
+            showMessage(target, "빠른 대기 설정 실패. 다시 시도해 주세요.");
+        } finally {
+            if (cycle === lifecycle) {
+                pending.delete(id);
+                render();
+            }
+        }
+    }
     function cacheProfile(id, imageUrl) {
         profileCache.delete(id);
         profileCache.set(id, imageUrl);
@@ -246,8 +274,15 @@
             register(target, channel, { kind: "remove" });
         });
         controls.append(remove);
-        node.append(avatar, info, controls);
-        return { node, name, detail, actions, remove, avatar, imageUrl: "" };
+        const wait = button("5초 빠른 대기");
+        wait.className = "bcls-fast";
+        wait.dataset.action = "fastWait";
+        wait.dataset.channelId = channel.channelId;
+        wait.addEventListener("click", (event) => {
+            if (event.isTrusted) void toggleFastWait(target, channel.channelId);
+        });
+        node.append(avatar, info, controls, wait);
+        return { node, name, detail, actions, remove, wait, avatar, imageUrl: "" };
     }
     function updateRow(row, channel) {
         row.name.textContent = channel.channelName || channel.channelId;
@@ -259,6 +294,16 @@
         row.detail.title = row.detail.textContent;
         syncAvatar(row, normalizeChzzkImageUrl(channel.channelImageUrl) || profileCache.get(channel.channelId) || "");
         const saved = channels.find((item) => item.channelId === channel.channelId);
+        const waiting = fastWait?.channelId === channel.channelId;
+        row.wait.hidden = !waiting && !ACTIONS.some((action) => saved?.[action.key] && options[action.option]);
+        row.wait.setAttribute("aria-pressed", String(waiting));
+        row.wait.textContent = waiting ? "빠른 대기 해제" : "5초 빠른 대기";
+        row.wait.setAttribute("aria-label", (channel.channelName || channel.channelId) + " " + row.wait.textContent);
+        row.wait.title = "한 채널을 최대 1시간 동안 약 5초마다 확인해요.";
+        row.wait.setAttribute(
+            "aria-disabled",
+            String(!ready || pending.has(channel.channelId) || (!!fastWait && !waiting))
+        );
         if (!saved && row.remove === document.activeElement) row.restoreFocus = true;
         row.remove.hidden = !saved;
         row.remove.disabled = !ready || pending.has(channel.channelId);
@@ -406,6 +451,15 @@
             ? "전체 " + disabled.join("·") + " 기능 꺼짐. 설정 ‘방송 알림’ 탭에서 켜고 저장 필요."
             : "데스크톱 알림·자동 입장 개별 선택(즉시 저장).";
         if (channels.length >= MAX_CHANNELS) target.hint.textContent += ` 등록 한도 ${MAX_CHANNELS}개에 도달했어요.`;
+        if (fastWait) {
+            const channel = channels.find((item) => item.channelId === fastWait.channelId);
+            const until = new Date(fastWait.expiresAt).toLocaleTimeString("ko-KR", {
+                hour: "numeric",
+                minute: "2-digit",
+            });
+            const retry = fastWait.retryAt > Date.now();
+            target.hint.textContent += ` ${channel?.channelName || "선택한 채널"} 빠른 대기 중 · ${until}까지.${retry ? " 조회 실패로 잠시 쉬어요." : ""}`;
+        }
         target.submit.disabled = target.searching || (!target.following && !keyword);
         target.list.setAttribute("aria-busy", String(target.searching));
         target.empty.textContent =
@@ -683,7 +737,13 @@
         } else if (!panel.node.contains(event.target) && !entry?.node.contains(event.target)) closePanel();
     }
     function onStorageChange(changes, area) {
-        if (area !== "local" || !Object.hasOwn(changes, CHANNELS_KEY)) return;
+        if (area !== "local") return;
+        if (Object.hasOwn(changes, FAST_WAIT_KEY)) {
+            waitVersion++;
+            fastWait = changes[FAST_WAIT_KEY].newValue || null;
+            render();
+        }
+        if (!Object.hasOwn(changes, CHANNELS_KEY)) return;
         loadVersion++;
         channels = normalizeChannels(changes[CHANNELS_KEY].newValue);
         ready = true;
@@ -692,8 +752,10 @@
     }
     async function loadChannels() {
         const version = ++loadVersion;
+        const initialWaitVersion = waitVersion;
         try {
-            const data = await storageGet(chrome.storage.local, CHANNELS_KEY);
+            const data = await storageGet(chrome.storage.local, [CHANNELS_KEY, FAST_WAIT_KEY]);
+            if (active && initialWaitVersion === waitVersion) fastWait = data[FAST_WAIT_KEY] || null;
             if (!active || version !== loadVersion) return;
             channels = normalizeChannels(data[CHANNELS_KEY]);
             ready = true;
@@ -727,6 +789,8 @@
     }
     function deactivate() {
         active = false;
+        fastWait = null;
+        waitVersion++;
         lifecycle++;
         loadVersion++;
         pending.clear();
@@ -791,6 +855,8 @@
 #${PANEL_ID} .bcls-row{display:grid;grid-template-columns:32px minmax(0,1fr) auto;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--bct-border-strong)}
 #${PANEL_ID} .bcls-row:last-child{border-bottom:0}
 #${PANEL_ID} .bcls-actions{display:flex;align-items:center;gap:4px}
+#${PANEL_ID} .bcls-fast{grid-column:2/-1;justify-self:start;min-height:28px;padding:3px 8px;font-size:12px}
+#${PANEL_ID} .bcls-fast[aria-disabled="true"]{opacity:.55;cursor:default}
 #${PANEL_ID} .bcls-actions button{display:flex;align-items:center;justify-content:center;gap:4px;min-height:30px;padding:4px 6px;font-size:12px;white-space:nowrap;text-align:center}
 #${PANEL_ID} .bcls-actions .bcls-remove{position:relative;flex:none;width:16px;height:24px;min-height:24px;padding:0;border:0;border-radius:0;background:transparent;font-size:18px;font-weight:500;line-height:1}
 #${PANEL_ID} .bcls-actions .bcls-remove::before{content:"";position:absolute;inset:-4px}

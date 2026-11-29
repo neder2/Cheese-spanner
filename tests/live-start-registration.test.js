@@ -159,6 +159,41 @@ function fixture(t, { channels = [], enabled = true, visible = true, withHeader 
         },
     };
 }
+test("fast wait uses a trusted click on an enabled registered channel and follows worker state", async (t) => {
+    const f = fixture(t, {
+        channels: [CHANNEL, SECOND].map((id) => ({ ...channel(id), notify: true, autoOpen: false })),
+    });
+    await f.open();
+    const key = "betterchzzk:live-start-fast-wait";
+    const wait = f.action(CHANNEL, "fastWait");
+    const otherWait = f.action(SECOND, "fastWait");
+    f.setSend((message, reply) => {
+        f.change({
+            [key]:
+                message.kind === "start-wait"
+                    ? { channelId: CHANNEL, expiresAt: Date.now() + 3600000, retryAt: 0 }
+                    : null,
+        });
+        reply({ ok: true });
+    });
+    wait.click();
+    assert.equal(f.sent.length, 0);
+    wait.dataset.channelId = SECOND;
+    f.trustedClick(wait);
+    await waitForCondition(
+        () => wait.getAttribute("aria-disabled") === "false" && wait.getAttribute("aria-pressed") === "true"
+    );
+    assert.deepEqual(f.sent[0].channel, { channelId: CHANNEL });
+    f.trustedClick(otherWait);
+    assert.equal(f.sent.length, 1);
+    f.trustedClick(wait);
+    await waitForCondition(() => wait.getAttribute("aria-pressed") === "false");
+    assert.deepEqual(
+        f.sent.map((msg) => msg.kind),
+        ["start-wait", "stop-wait"]
+    );
+});
+
 test("one header button opens search on any page and never adds a channel-area button", async (t) => {
     const f = fixture(t);
     await f.open();

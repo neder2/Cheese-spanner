@@ -11,11 +11,11 @@
 2026-10-21에 전역 이름·확장 메시지·DOM 마커·로그를 `CheeseSpanner`·`cheese-spanner` 계열로 바꿨어요. 아래 식별자는 업데이트 뒤에도 사용자 브라우저에 남는 값을 가리키므로 의도적으로 옛 이름을 유지해요. 이전 경로 없이 이름만 바꾸면 기존 기록·설정을 읽지 못하거나, 옛 이름의 알람·등록이 남아 중복으로 동작해요.
 
 - 확장 sync: `betterchzzkPinnedFollowingChannelIds`, `betterchzzk:following-folders:v1`
-- 확장 local: `betterChzzkLiveWatchHistory`, `betterchzzkFollowingLiveTitleHistory`, `betterchzzkCategoryExclusionsV1`, `betterchzzkCommentDeviceId`, `betterChzzkAmbientPlayerOff`, `betterchzzk:chat-multiview:v1`, `betterchzzk:panel-resize:sidebar-width:v1`·`chat-width:v1`·`chat-height:v1`, `betterchzzk:live-start-channels`·`-state`·`-status`, `betterchzzk:following-list-state`, `betterchzzk:update-guide-state`, `betterchzzk:audio-compressor-tabs`·`-preference`, `betterChzzkMultiviewDelay:{id}`, `betterChzzkMultiviewQuality:{id}`
+- 확장 local: `betterChzzkLiveWatchHistory`, `betterchzzkFollowingLiveTitleHistory`, `betterchzzkCategoryExclusionsV1`, `betterchzzkCommentDeviceId`, `betterChzzkAmbientPlayerOff`, `betterchzzk:chat-multiview:v1`, `betterchzzk:panel-resize:sidebar-width:v1`·`chat-width:v1`·`chat-height:v1`, `betterchzzk:live-start-channels`·`-state`·`-status`·`-fast-wait`, `betterchzzk:following-list-state`, `betterchzzk:update-guide-state`, `betterchzzk:audio-compressor-tabs`·`-preference`, `betterChzzkMultiviewDelay:{id}`, `betterChzzkMultiviewQuality:{id}`
 - 확장 session: `betterchzzk:audio-compressor-cleanup-pending`
 - 치지직 사이트 sessionStorage: `betterChzzkMultiviewSession`, `betterChzzkListFilterSession`
 - 옵션 페이지 localStorage: `betterChzzkOptionsLastTabId`, `betterChzzkOptionsLastTab`(옛 탭 순번), `betterChzzkOptionsGroupOpen:{id}`
-- `chrome.alarms` 이름: `betterchzzk:live-start`, `betterchzzk:following-title-history`
+- `chrome.alarms` 이름: `betterchzzk:live-start`, `betterchzzk:live-start-fast`, `betterchzzk:following-title-history`
 - 방송 알림 ID 접두사: `betterchzzk:live-start:`
 - `persistAcrossSessions` 동적 광고 콘텐츠 스크립트 ID: `betterchzzk-ad-video`
 - 정리하거나 접근하지 않음을 확인하는 데만 쓰는 옛 키: `betterchzzkUpdateNotice`, `betterchzzkUpdateReadVersion`, `betterchzzk:quality-update-notice`, `betterChzzkChatToolsModeratorCache`, `betterchzzk:panel-resize:v1`, `betterchzzk:vod-chat-resume`, `betterchzzk:vod-chat-reload:`, `betterchzzk:audio-compressor-active`, `betterchzzk:auto-quality:state-cache`
@@ -365,6 +365,8 @@ Chrome runtime이 제공하는 sender 정보를 사용하고 요청 본문의 �
 컴프레서 읽기는 `{type:"cheese-spanner:audio-compressor-state", kind:"get"}`, 쓰기는 `{type:"cheese-spanner:audio-compressor-state", kind:"set", state:{active:true, volume:0.75}}` 형식이에요. state의 active는 boolean, volume은 0 이상 1 이하의 유한 숫자예요. set의 명시 저장 시 소수 둘째 자리로 반올림하며, 유효한 기존 값의 승계·get 스냅샷은 그대로 보존해요. 같은 확장의 최상위 치지직 sender 탭만 허용하고 본문의 tabId로 대상을 바꿀 수 없어요. get은 기존 탭 선택을 우선하며 없으면 마지막 기본 선택의 스냅샷을 그 탭에 저장해요. 페이지 소비자는 옵션 준비·기능 활성화·첫 재생 경로 진입 뒤 get을 시작하며 홈·목록에서는 등록하지 않아요. 진행 중인 첫 조회는 반복 경로 동기화에서 공유해요. set은 발신 탭 선택과 앞으로 등록될 탭의 기본 선택을 함께 저장해요. 결과는 `{ok:true,state:{active,volume}}` 또는 `{ok:false,error}`이고 필요한 저장이 성공한 뒤에만 성공 응답해요. 최초 기본 선택은 남아 있는 마지막 유효 탭 선택이며 아무 선택도 없으면 비활성·볼륨 1이에요. 다른 열린 탭에 변경을 전파하지 않아요.
 
 방송 등록은 `{type:"cheese-spanner:live-start:channels", kind, channel}`을 사용해요. 옵션 페이지는 add·update·remove·개별 선택을, 치지직 최상위 콘텐츠는 set-notify·set-auto-open·remove를 요청할 수 있어요. 채널 ID와 notify/autoOpen boolean을 검증하고 최대 32개를 보관해요. 결과는 `{ok:true,channels}` 또는 `{ok:false,error}`예요.
+
+같은 발신자 검증을 거치는 `start-wait`·`stop-wait`는 `channel.channelId`를 받아 `{ok:true}` 또는 `{ok:false,error}`를 반환해요. 워커가 local의 `betterchzzk:live-start-fast-wait`에 `{channelId,expiresAt,retryAt}` 또는 해제 상태인 `null`을 저장해요. 시각은 밀리초 단위이며, 브라우저 세션의 전용 알람과 함께만 대기를 복원해요. 빠른 대기는 설정 백업 대상에서 제외해요.
 
 광고 등록 동기화 `{type:"cheese-spanner:ad-video:sync"}`는 options.html에서만 요청해요. 등록 조정 후 `{ok:true,enabled}`, 출처·등록 오류는 `{ok:false}`예요.
 

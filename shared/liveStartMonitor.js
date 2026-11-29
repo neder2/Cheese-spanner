@@ -1,14 +1,24 @@
-/* MV3 background only. One alarm and one serial queue own live-start actions. */
+/* MV3 background only. Both polling intervals share the same live-ID writer. */
 (() => {
     if (!globalThis.chrome?.alarms?.onAlarm) return;
-    const { CHANNELS_KEY, STATE_KEY, STATUS_KEY, API_HOST_PERMISSION, normalizeChannels, parseSnapshot } =
-        globalThis.CheeseSpannerLiveStart;
+    const {
+        CHANNELS_KEY,
+        STATE_KEY,
+        STATUS_KEY,
+        FAST_WAIT_KEY,
+        API_HOST_PERMISSION,
+        normalizeChannels,
+        parseSnapshot,
+    } = globalThis.CheeseSpannerLiveStart;
     const { storageGet, storageSet, fetchJson } = CheeseSpanner.utils;
     const { normalizeOptions, withOptionsStorageLock } = CheeseSpannerSettings;
     const OPTION_KEYS = ["liveStartNotificationsEnabled", "liveStartAutoOpenEnabled"];
     const ALARM = "betterchzzk:live-start";
     const NOTIFICATION_PREFIX = "betterchzzk:live-start:";
     const PERIOD_MINUTES = 1;
+    const FAST_ALARM = "betterchzzk:live-start-fast";
+    const FAST_PERIOD = 5 / 60;
+    const FAST_MAX_MS = 60 * 60 * 1000;
     const MAX_SEEN = 16;
     const STATE_SAVE_ERROR = "방송 확인 상태 저장 실패로 알림·탭 열기 중지. 저장 공간 확인 필요.";
     const API_ACCESS_STATUS =
@@ -21,6 +31,11 @@
     let generation = 0;
     let controller = null;
     let pollPending = false;
+    let fastWait = null;
+    let fastCancelled = false;
+    let fastPollPending = false;
+    let fastDuringScan = null;
+    let lastFastTick = 0;
     let clickListenerBound = false;
     let resetAll = false;
     const resetActions = new Set();
@@ -140,7 +155,51 @@
         return pending;
     }
 
-    async function checkChannels(config, token, baseline) {
+    async function clearFastWait() {
+        try {
+            await storageSet(chrome.storage.local, { [FAST_WAIT_KEY]: null });
+        } finally {
+            fastCancelled = false;
+        }
+        fastWait = null;
+        await chrome.alarms.clear(FAST_ALARM);
+    }
+
+    async function changeFastWait(id, start) {
+        if (!start) {
+            if (fastWait?.channelId === id) await clearFastWait();
+            return;
+        }
+        if (fastWait && fastWait.expiresAt <= Date.now()) await clearFastWait();
+        if (fastWait) {
+            if (id === fastWait.channelId) return;
+            throw userError("먼저 대기 중인 채널의 빠른 대기를 해제해 주세요.");
+        }
+        const config = await readConfig();
+        if (config.apiAccessMissing) throw userError(API_ACCESS_ERROR);
+        if (!config.channels.some((channel) => channel.channelId === id))
+            throw userError("이 채널의 데스크톱 알림 또는 자동 입장을 먼저 켜 주세요.");
+        const wait = { channelId: id, expiresAt: Date.now() + FAST_MAX_MS, retryAt: 0 };
+        await chrome.alarms.create(FAST_ALARM, {
+            delayInMinutes: FAST_PERIOD,
+            periodInMinutes: FAST_PERIOD,
+            persistAcrossSessions: false,
+        });
+        try {
+            const alarm = await chrome.alarms.get(FAST_ALARM);
+            if (!alarm || alarm.scheduledTime > Date.now() + 10000)
+                throw userError("5초 대기를 지원하는 최신 Chrome이 필요해요.");
+            await storageSet(chrome.storage.local, { [FAST_WAIT_KEY]: wait });
+            fastWait = wait;
+            lastFastTick = Date.now();
+            fastCancelled = false;
+        } catch (error) {
+            await chrome.alarms.clear(FAST_ALARM);
+            throw error;
+        }
+    }
+
+    async function checkChannels(config, token, baseline, fastTick = null) {
         // The 1 minute alarm is measured from when a check starts; storing the finish time would make a check that
         // took over 5 s look recent to the next alarm and skip it.
         const startedAt = Date.now();
@@ -149,64 +208,98 @@
         const isCurrent = () => token === generation && !signal.aborted;
         let failed = false;
         let index = 0;
-        // Two requests at a time; no burst proportional to the channel list size.
-        async function worker() {
-            while (isCurrent() && index < config.channels.length) {
-                const channel = config.channels[index++];
-                try {
-                    const json = await fetchJson(
-                        `https://api.chzzk.naver.com/service/v3/channels/${channel.channelId}/live-detail`,
-                        {
-                            signal,
-                            timeoutMs: 8000,
-                            cache: "no-store",
-                        }
+        const wait = fastWait;
+        const regular = config.channels.filter((channel) => channel.channelId !== wait?.channelId);
+        const fastChannel = wait && config.channels.find((channel) => channel.channelId === wait.channelId);
+        const fastCurrent = () => fastWait === wait && !fastCancelled && Date.now() < wait.expiresAt;
+        async function check(channel, fast) {
+            try {
+                const json = await fetchJson(
+                    `https://api.chzzk.naver.com/service/v3/channels/${channel.channelId}/live-detail`,
+                    {
+                        signal,
+                        timeoutMs: 8000,
+                        cache: "no-store",
+                    }
+                );
+                if (!isCurrent() || (fast && !fastCurrent())) return;
+                const snapshot = parseSnapshot(json, channel.channelId);
+                if (!snapshot) throw new Error("Invalid live status");
+                const state = config.states[channel.channelId];
+                const actions = [];
+                let stateChanged = false;
+                for (const action of ["notify", "autoOpen"]) {
+                    if (!channel[action]) continue;
+                    const seen = state[action];
+                    if (seen?.at(-1) === snapshot.liveId) continue;
+                    stateChanged = true;
+                    if (!baseline && seen && snapshot.open && !seen.includes(snapshot.liveId)) actions.push(action);
+                    state[action] = [...(seen || []).filter((id) => id !== snapshot.liveId), snapshot.liveId].slice(
+                        -MAX_SEEN
                     );
-                    if (!isCurrent()) return;
-                    const snapshot = parseSnapshot(json, channel.channelId);
-                    if (!snapshot) throw new Error("Invalid live status");
-                    const state = config.states[channel.channelId];
-                    const actions = [];
-                    for (const action of ["notify", "autoOpen"]) {
-                        if (!channel[action]) continue;
-                        const seen = state[action];
-                        if (!baseline && seen && snapshot.open && !seen.includes(snapshot.liveId)) actions.push(action);
-                        state[action] = [...(seen || []).filter((id) => id !== snapshot.liveId), snapshot.liveId].slice(
-                            -MAX_SEEN
-                        );
-                    }
-                    // Persist before side effects: a terminated worker must not repeat an action.
-                    // A separate write queue avoids an older concurrent snapshot winning the race.
-                    if (!(await persist())) return;
-                    for (const action of actions) {
-                        // A saved live ID is consumed, so an unrelated edit that only stops the remaining
-                        // reads must not drop its effects; a change to this channel's own rule still does.
-                        const canAct = () => isCurrent() || !ruleChanged(channel.channelId, action);
-                        if (!canAct()) continue;
-                        try {
-                            if (action === "notify") {
-                                await chrome.notifications.create(
-                                    `${NOTIFICATION_PREFIX}${channel.channelId}:${snapshot.liveId}`,
-                                    {
-                                        type: "basic",
-                                        iconUrl: chrome.runtime.getURL("icons/cheese-spanner128.png"),
-                                        title: `${snapshot.channelName || channel.channelName || channel.channelId} 방송 시작`,
-                                        message: snapshot.title || "라이브 방송 시작됨.",
-                                    }
-                                );
-                            } else {
-                                await openChannel(channel.channelId, false, canAct);
-                            }
-                        } catch (_) {
-                            failed = true;
+                }
+                // Persist before side effects: a terminated worker must not repeat an action.
+                // A separate write queue avoids an older concurrent snapshot winning the race.
+                if (stateChanged && !(await persist())) return;
+                for (const action of actions) {
+                    // A saved live ID is consumed, so an unrelated edit that only stops the remaining
+                    // reads must not drop its effects; a change to this channel's own rule still does.
+                    const canAct = () => isCurrent() || !ruleChanged(channel.channelId, action);
+                    if (!canAct()) continue;
+                    try {
+                        if (action === "notify") {
+                            await chrome.notifications.create(
+                                `${NOTIFICATION_PREFIX}${channel.channelId}:${snapshot.liveId}`,
+                                {
+                                    type: "basic",
+                                    iconUrl: chrome.runtime.getURL("icons/cheese-spanner128.png"),
+                                    title: `${snapshot.channelName || channel.channelName || channel.channelId} 방송 시작`,
+                                    message: snapshot.title || "라이브 방송 시작됨.",
+                                }
+                            );
+                        } else {
+                            await openChannel(channel.channelId, false, canAct);
                         }
+                    } catch (_) {
+                        failed = true;
                     }
-                } catch (_) {
-                    if (isCurrent()) failed = true;
+                }
+                if (fast && fastCurrent()) {
+                    if (snapshot.open) await clearFastWait();
+                    else if (wait.retryAt) {
+                        wait.retryAt = 0;
+                        await storageSet(chrome.storage.local, { [FAST_WAIT_KEY]: wait });
+                    }
+                }
+            } catch (error) {
+                if (!isCurrent()) return;
+                failed = true;
+                if (fast && fastCurrent()) {
+                    const delay = error.retryAfter;
+                    const now = Date.now();
+                    const retryAt = /^\d+$/.test(delay) ? now + Number(delay) * 1000 : Date.parse(delay);
+                    wait.retryAt = Math.min(wait.expiresAt, Math.max(now + 60000, retryAt || 0));
+                    await storageSet(chrome.storage.local, { [FAST_WAIT_KEY]: wait });
                 }
             }
         }
+        async function worker() {
+            while (isCurrent() && index < regular.length) {
+                await check(regular[index++], false);
+            }
+        }
+        async function checkFast(tick) {
+            if (!isCurrent() || !wait || wait !== fastWait || fastCancelled) return;
+            if (!fastChannel || Date.now() >= wait.expiresAt) {
+                await clearFastWait();
+            } else if (Date.now() >= wait.retryAt && tick > lastFastTick) {
+                // A newer tick may have run inside a long minute sweep while this one waited in the queue.
+                lastFastTick = tick;
+                await check(fastChannel, true);
+            }
+        }
         let writes = Promise.resolve();
+        let scanFastTask;
         let changed = 0;
         let saved = 0;
         // Resolves true once a finished write included the caller's state change, even if another
@@ -223,13 +316,27 @@
             return pending.then(() => saved >= version);
         }
         try {
-            await Promise.all([worker(), worker()]);
+            if (fastTick !== null) {
+                await checkFast(fastTick);
+                if (!failed) return;
+            } else if (fastChannel) {
+                // Reserve one of the two request slots for fast alarms during slow regular scans.
+                fastDuringScan = (tick) => {
+                    scanFastTask ??= checkFast(tick).finally(() => {
+                        scanFastTask = null;
+                    });
+                    return scanFastTask;
+                };
+                await worker();
+                fastDuringScan = null;
+                await scanFastTask;
+            } else await Promise.all([worker(), worker()]);
             if (!isCurrent()) return;
-            await saveStatesOrReport(token, config, startedAt);
+            if (fastTick === null) await saveStatesOrReport(token, config, startedAt);
             if (!isCurrent()) return;
             await storageSet(chrome.storage.local, {
                 [STATUS_KEY]: {
-                    checkedAt: Date.now(),
+                    checkedAt: fastTick === null ? Date.now() : config.checkedAt,
                     error: failed
                         ? "일부 채널 방송 확인·알림·탭 열기 실패. 네트워크·알림 권한 확인 필요."
                         : config.permissionMissing
@@ -239,6 +346,7 @@
                 },
             });
         } finally {
+            fastDuringScan = null;
             controller = null;
             pendingDisables.clear();
         }
@@ -246,6 +354,14 @@
 
     async function reconcile(token, { force = false, baseline = false } = {}) {
         const config = await readConfig();
+        if (token !== generation) return;
+        if (
+            fastWait &&
+            (resetAll ||
+                fastWait.expiresAt <= Date.now() ||
+                !config.channels.some((c) => c.channelId === fastWait.channelId))
+        )
+            await clearFastWait();
         if (token !== generation) return;
         for (const channel of config.channels) {
             for (const action of ["notify", "autoOpen"]) {
@@ -293,6 +409,27 @@
     }
 
     chrome.alarms.onAlarm.addListener((alarm) => {
+        if (alarm.name === FAST_ALARM) {
+            const tick = alarm.scheduledTime ?? Date.now();
+            if (fastDuringScan) {
+                void fastDuringScan(tick).catch(() => {});
+                return;
+            }
+            if (fastPollPending) return;
+            fastPollPending = true;
+            const token = generation;
+            void enqueue(async () => {
+                if (!fastWait || token !== generation) return;
+                if (Date.now() < Math.min(fastWait.retryAt, fastWait.expiresAt)) return;
+                const config = await readConfig();
+                if (token === generation) await checkChannels(config, token, false, tick);
+            })
+                .finally(() => {
+                    fastPollPending = false;
+                })
+                .catch(() => {});
+            return;
+        }
         if (alarm.name !== ALARM || pollPending) return;
         pollPending = true;
         const token = generation;
@@ -356,7 +493,11 @@
     }
     function isChannelRegistration(message, sender) {
         const key = registrationKey(message.kind);
-        if (message.kind !== "remove" && (!key || typeof message.channel?.[key] !== "boolean")) return false;
+        if (
+            !["remove", "start-wait", "stop-wait"].includes(message.kind) &&
+            (!key || typeof message.channel?.[key] !== "boolean")
+        )
+            return false;
         return CheeseSpannerSettings.isChzzkTopFrameSender(sender, chrome.runtime.id);
     }
     chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -375,11 +516,28 @@
         if (
             typeof id !== "string" ||
             !/^[a-f0-9]{32}$/.test(id) ||
-            (!key && !["add", "update", "remove"].includes(message.kind)) ||
+            (!key && !["add", "update", "remove", "start-wait", "stop-wait"].includes(message.kind)) ||
             (key && typeof message.channel[key] !== "boolean")
         ) {
             sendResponse({ ok: false, error: "유효하지 않은 채널 설정." });
             return false;
+        }
+        if (message.kind === "start-wait" || message.kind === "stop-wait") {
+            const start = message.kind === "start-wait";
+            if (!start && fastWait?.channelId === id) fastCancelled = true;
+            // A slow minute sweep must not keep a start/stop click queued behind all the other channels.
+            const interrupted = controller && (start ? !fastWait : fastWait?.channelId === id);
+            if (interrupted) controller.abort();
+            void enqueue(() => changeFastWait(id, start)).then(
+                () => sendResponse({ ok: true }),
+                (error) =>
+                    sendResponse({ ok: false, error: error?.userFacing ? error.message : "빠른 대기 설정 실패." })
+            );
+            if (interrupted) {
+                const token = generation;
+                void enqueue(() => reconcile(token)).catch(() => {});
+            }
+            return true;
         }
         // Both registration writes and polls use the same queue. Respect a pending disable before
         // the write can run, while allowing the other already-committed action to finish.
@@ -485,6 +643,26 @@
         });
     }
     bindNotificationClicks();
+    async function restoreFastWait() {
+        const data = await storageGet(chrome.storage.local, FAST_WAIT_KEY);
+        const wait = data[FAST_WAIT_KEY];
+        const alarm = await chrome.alarms.get(FAST_ALARM);
+        if (
+            alarm &&
+            /^[a-f0-9]{32}$/.test(wait?.channelId) &&
+            Number.isFinite(wait.retryAt) &&
+            wait.expiresAt > Date.now() &&
+            wait.expiresAt <= Date.now() + FAST_MAX_MS
+        )
+            fastWait = wait;
+        else if (wait || alarm) await clearFastWait();
+    }
     const token = generation;
-    void enqueue(() => reconcile(token)).catch(() => {});
+    void enqueue(async () => {
+        try {
+            await restoreFastWait();
+        } finally {
+            await reconcile(token);
+        }
+    }).catch(() => {});
 })();
