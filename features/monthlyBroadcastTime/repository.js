@@ -27,14 +27,12 @@
         const PAGE_FETCH_DELAY_MS = 80;
         const channelVideoPageCache = new Map();
         const videoDetailCache = new Map();
-        function getChannelPageCache(channelId) {
+        function getChannelPageCache(channelId, page) {
             let cache = channelVideoPageCache.get(channelId);
-            if (!cache) {
+            if (!cache || (page === 0 && !isReusableCacheEntry(cache.get(0)))) {
                 cache = new Map();
-                touchMapEntry(channelVideoPageCache, channelId, cache, MAX_PAGE_CACHE_CHANNELS);
-            } else {
-                touchMapEntry(channelVideoPageCache, channelId, cache, MAX_PAGE_CACHE_CHANNELS);
             }
+            touchMapEntry(channelVideoPageCache, channelId, cache, MAX_PAGE_CACHE_CHANNELS);
             return cache;
         }
 
@@ -95,15 +93,7 @@
 
         // Offset pages shift when a replay is added, so every walk starts at page 0 and later pages are
         // reused only from the same page-0 generation; per-page TTLs would otherwise mix list snapshots.
-        const channelPageGenerations = new WeakMap();
-
-        async function fetchVideoPageCached(channelId, page, { signal } = {}) {
-            const cache = getChannelPageCache(channelId);
-            let generation = channelPageGenerations.get(cache) || 0;
-            if (page === 0 && !isReusableCacheEntry(cache.get(0))) {
-                generation += 1;
-                channelPageGenerations.set(cache, generation);
-            }
+        function fetchVideoPageCached(channelId, page, { signal, cache = getChannelPageCache(channelId, page) } = {}) {
             return fetchCachedRequest(
                 cache,
                 page,
@@ -111,25 +101,23 @@
                 {
                     signal,
                     maxEntries: MAX_PAGES_PER_CHANNEL_CACHE,
-                    generation,
                 }
             );
         }
 
-        function isReusableCacheEntry(entry, generation) {
+        function isReusableCacheEntry(entry) {
             return Boolean(
                 entry &&
                 !entry.controller.signal.aborted &&
-                !(entry.settled && Date.now() - entry.fetchedAt >= REFRESH_MS) &&
-                (generation === undefined || entry.generation === generation)
+                !(entry.settled && Date.now() - entry.fetchedAt >= REFRESH_MS)
             );
         }
 
-        function fetchCachedRequest(cache, key, request, { signal, maxEntries, generation }) {
+        function fetchCachedRequest(cache, key, request, { signal, maxEntries }) {
             if (signal?.aborted) return Promise.reject(createAbortError());
             let entry = cache.get(key);
-            if (!isReusableCacheEntry(entry, generation)) {
-                entry = { controller: new AbortController(), consumers: 0, settled: false, fetchedAt: 0, generation };
+            if (!isReusableCacheEntry(entry)) {
+                entry = { controller: new AbortController(), consumers: 0, settled: false, fetchedAt: 0 };
                 const pending = entry;
                 pending.promise = Promise.resolve()
                     .then(() => {
@@ -248,13 +236,51 @@
             return incomplete;
         }
 
-        async function calculateCalendarMonth(
-            channelId,
-            year,
-            month,
-            { maxCalendarPages },
-            { signal, isCurrent = () => true } = {}
-        ) {
+        function firstPageBoundary(json) {
+            const content = json?.content ?? json;
+            const rows = pickArray(content);
+            return JSON.stringify([
+                content.totalPages,
+                content.totalCount ?? content.totalElements,
+                isLastPage(json, rows, PAGE_SIZE),
+                rows.map(root.utils.pickChzzkVideoNo),
+            ]);
+        }
+
+        // A changed first page invalidates the offset walk. An expired but unchanged first page
+        // can still be used after rechecking its order before the next network page.
+        async function withCurrentPages(channelId, { signal, isCurrent = () => true } = {}, calculate) {
+            for (let attempt = 0; attempt < 2; attempt++) {
+                if (signal?.aborted) throw createAbortError();
+                if (!isCurrent()) return null;
+                let cache = getChannelPageCache(channelId, 0);
+                let firstPage;
+                const sameSnapshot = () => channelVideoPageCache.get(channelId) === cache;
+                const readPage = async (page) => {
+                    if (page > 0 && !isReusableCacheEntry(cache.get(page)) && !isReusableCacheEntry(cache.get(0))) {
+                        const nextCache = getChannelPageCache(channelId, 0);
+                        const head = await fetchVideoPageCached(channelId, 0, { signal, cache: nextCache });
+                        if (
+                            !isCurrent() ||
+                            channelVideoPageCache.get(channelId) !== nextCache ||
+                            firstPageBoundary(head) !== firstPageBoundary(firstPage)
+                        )
+                            return null;
+                        cache = nextCache;
+                    }
+                    const result = await fetchVideoPageCached(channelId, page, { signal, cache });
+                    if (page === 0) firstPage = result;
+                    return result;
+                };
+                const result = await calculate({ signal, readPage, isCurrent: () => isCurrent() && sameSnapshot() });
+                if (signal?.aborted) throw createAbortError();
+                if (!isCurrent()) return null;
+                if (sameSnapshot()) return result;
+            }
+            throw new Error("조회 중 방송 목록이 변경됐어요. 다시 조회해 주세요.");
+        }
+
+        async function calculateCalendarMonth(year, month, { maxCalendarPages }, { signal, readPage, isCurrent }) {
             const now = Date.now();
             const monthInfo = getKstMonthInfo(now, year, month);
             const seen = new Set();
@@ -264,7 +290,7 @@
             for (let page = 0; page < maxCalendarPages; page++) {
                 if (signal?.aborted) throw createAbortError();
                 if (!isCurrent()) return null;
-                const json = await fetchVideoPageCached(channelId, page, { signal });
+                const json = await readPage(page);
                 const rows = pickArray(json?.content ?? json) || [];
                 const videos = extractVideos(json);
                 await hydrateVideoStartDetails(videos, monthInfo, isCurrent, { signal });
@@ -289,9 +315,8 @@
         }
 
         async function calculateStats(
-            channelId,
             { windowDays, maxPages, maxCalendarPages, calendarEnabled },
-            { signal, isCurrent = () => true } = {}
+            { signal, readPage, isCurrent }
         ) {
             const now = Date.now();
             const windowStart = now - windowDays * 24 * 60 * 60 * 1000;
@@ -315,7 +340,7 @@
                 if (!collectStats && !collectMonth) break;
                 if (signal?.aborted) throw createAbortError();
                 if (!isCurrent()) return null;
-                const json = await fetchVideoPageCached(channelId, page, { signal });
+                const json = await readPage(page);
                 const rows = pickArray(json?.content ?? json) || [];
                 const videos = extractVideos(json);
                 const details = new Map();
@@ -379,8 +404,10 @@
         return Object.freeze({
             fetchVideoPageCached,
             fetchVideoDetail,
-            calculateStats,
-            calculateCalendarMonth,
+            calculateStats: (channelId, limits, options) =>
+                withCurrentPages(channelId, options, (walk) => calculateStats(limits, walk)),
+            calculateCalendarMonth: (channelId, year, month, limits, options) =>
+                withCurrentPages(channelId, options, (walk) => calculateCalendarMonth(year, month, limits, walk)),
             clearPages() {
                 channelVideoPageCache.clear();
             },

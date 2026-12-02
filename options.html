@@ -1289,18 +1289,6 @@
                                 <input type="checkbox" data-option="chatTimestampEnabled" />
                             </label>
                             <label class="toggle-row">
-                                <span><strong>타임머신 채팅 동기화 (실험)</strong></span>
-                                <input
-                                    type="checkbox"
-                                    data-option="timeMachineChatEnabled"
-                                    aria-describedby="time-machine-chat-help"
-                                />
-                            </label>
-                            <p class="setting-note" id="time-machine-chat-help">
-                                뒤로 감으면 실시간 목록을 가리고, 현재 탭에서 최근 2분간 수신한 일반 채팅 중 다시 확인한
-                                본문만 표시.
-                            </p>
-                            <label class="toggle-row">
                                 <span><strong>다시보기 채팅 타임스탬프 표시</strong></span>
                                 <input
                                     type="checkbox"
@@ -1464,10 +1452,17 @@
                             <p class="setting-note" id="sidebar-position-help">
                                 채팅과 같은 쪽이면 사이드바가 바깥에 배치. 창이 좁으면 기본 위치로 복원.
                             </p>
-                            <label class="toggle-row">
-                                <span><strong>사이드바 치즈팜 숨김</strong></span>
-                                <input type="checkbox" data-option="sidebarCheeseFarmHidden" />
+                            <label class="toggle-row" data-search-terms="치즈팜 N커넥트 사이드바 배너 숨김">
+                                <span><strong>좌측 광고 배너 제거</strong></span>
+                                <input
+                                    type="checkbox"
+                                    data-option="sidebarCheeseFarmHidden"
+                                    aria-describedby="sidebar-banner-help"
+                                />
                             </label>
+                            <p class="setting-note" id="sidebar-banner-help">
+                                치즈팜·N커넥트 배너와 접힌 사이드바 아이콘 숨김.
+                            </p>
                             <label class="toggle-row">
                                 <span><strong>인기 카테고리 숨기기</strong></span>
                                 <input type="checkbox" data-option="sidebarPopularCategoriesHidden" />
@@ -1748,11 +1743,10 @@
                                     /><em>ms</em></label
                                 >
                                 <label
-                                    ><span>댓글 조회 영상</span
+                                    ><span>댓글 조회 묶음</span
                                     ><input
                                         type="number"
                                         min="1"
-                                        max="200"
                                         step="1"
                                         data-option="videoSearchCommentMaxVideos"
                                     /><em>개</em></label
@@ -1768,7 +1762,7 @@
                                     /><em>쪽</em></label
                                 >
                             </div>
-                            <p class="setting-note">댓글 조회 한도 내에서만 검색.</p>
+                            <p class="setting-note">영상 조회 범위의 끝까지 댓글 검색을 이어갑니다.</p>
                         </div>
                     </details>
                 </section>

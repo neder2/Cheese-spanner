@@ -2263,12 +2263,12 @@ test("video search skips generic comment and progress fallbacks", async () => {
 
     // Positive control: a query inside one comment matches, so the comments above were really loaded.
     searchVideoSearchInput(dom, "alpha");
-    await waitForCondition(() => document.querySelector('[data-bcvs-injected="1"] [data-bcvs-comment-icon="1"]'));
-    assert.equal(status(), "1 / 1");
+    await waitForCondition(() => status() === "1 / 1 (검색 완료)");
+    assert.ok(document.querySelector('[data-bcvs-injected="1"] [data-bcvs-comment-icon="1"]'));
 
     // With the comments already cached, the cross-comment query still matches nothing.
     searchVideoSearchInput(dom, "alphabeta");
-    await waitForCondition(() => status() === "0 / 1");
+    await waitForCondition(() => status() === "0 / 1 (검색 완료)");
     assert.equal(document.querySelector('[data-bcvs-injected="1"]'), null);
     assert.equal(document.querySelector('[data-bcvs-comment-icon="1"]'), null);
 
@@ -4491,6 +4491,19 @@ async function createLiveWatchFixture(t, sync = {}) {
     const entry = () => chrome.testState.local.betterChzzkLiveWatchHistory?.entries?.["live:broadcast-a"];
     return { chrome, clock, dom, video, state, play, watch, tick, flush, entry };
 }
+
+test("same-player URL fragments preserve sub-threshold live watch time", async (t) => {
+    const f = await createLiveWatchFixture(t, { liveWatchHistoryMinMinutes: 1 });
+    f.watch(45);
+    f.dom.window.history.pushState({}, "", "#layout-body");
+    f.dom.window.dispatchEvent(new f.dom.window.HashChangeEvent("hashchange"));
+    await waitForAsyncCallbacks();
+    f.watch(45);
+    f.state.ended = true;
+    f.video.dispatchEvent(new f.dom.window.Event("ended"));
+    await waitForCondition(() => f.entry()?.watchedSeconds === 90);
+    assert.equal(f.entry().sessions, 1);
+});
 
 test("live watch history counts partial progress before a delayed waiting event at each playback rate", async (t) => {
     const f = await createLiveWatchFixture(t);

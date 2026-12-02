@@ -5940,6 +5940,15 @@ test("multiview styles take theme colors, radii, shadow and states from the shar
         assert.match(value, /^(?:var\(--bct-shadow\)|none)$/, `shadow ${value}`);
 });
 
+test("incognito live panels offer tab layout controls without profile preset actions", async (t) => {
+    const h = setup(t);
+    h.w.chrome.extension = { inIncognitoContext: true };
+    await h.start();
+    const panel = h.w.document.querySelector(".bcmv-panel");
+    assert.ok(panel.querySelector(".bcmv-layout-toggle"));
+    assert.equal(panel.querySelector('[data-action^="preset-"]'), null);
+});
+
 test("an explicit local preset lists candidates without a media request; one selection adds just one muted stream", async (t) => {
     const h = setup(t);
     const d = h.w.document;

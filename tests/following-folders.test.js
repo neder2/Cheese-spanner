@@ -1294,7 +1294,7 @@ test("a folder already open after a reload gets its unbuilt channels without any
     assert.equal(document.getElementById("rowD").getAttribute("data-bcff-channel-id"), D);
 });
 
-for (const rememberedList of [false, undefined]) {
+for (const rememberedList of [false, true, undefined]) {
     test(`open following folders wait for the saved native list choice (${rememberedList})`, async (t) => {
         const chrome = createFakeChrome({
             followingFoldersEnabled: true,

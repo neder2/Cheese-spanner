@@ -701,6 +701,61 @@ function collectedTexts(document) {
     return moderatorRows(document).map((row) => row.querySelector(".bcct-moderator-row__text")?.textContent);
 }
 
+test("a live entry waits for its chat list while the previous channel's community cards are still mounted", async (t) => {
+    const { dom } = createPageDom(managerChat("현재 운영자", "현재 방송 안내", "live-message"));
+    t.after(() => closeChatToolsDom(dom));
+    const { document, history } = dom.window;
+    const chat = document.querySelector("aside");
+    chat.id = "aside-chatting";
+    chat.remove();
+    const feed = document.createElement("div");
+    feed.className = "_flicking_d0aal_63 _type_news_d0aal_175";
+    for (const text of ["데뷔 일정", "스티커 안내", "방송 공지"]) {
+        feed.insertAdjacentHTML(
+            "beforeend",
+            `<div class="_item_d0aal_82"><span class="_name_jfdor_118">이전 채널<i class="_mark_1pcsq_81 _is_partner_1pcsq_81"></i></span>
+            <div class="_content_jfdor_52">${text} .. 더보기</div><span class="_comment_count_jfdor_218">3</span></div>`
+        );
+    }
+    document.body.append(feed);
+    dom.reconfigure({ url: "https://chzzk.naver.com/previous-channel" });
+    let communityParses = 0;
+    loadChatTools(dom, {
+        onParse(row) {
+            if (feed.contains(row)) communityParses++;
+        },
+    });
+    evalRepoScript(dom, "features", "routeBridgePage.js");
+    await waitForCondition(() => document.getElementById("cheese-spanner-chat-tools-style"));
+
+    const entered = new Promise((resolve) =>
+        dom.window.addEventListener("cheese-spanner:routechange:detected", resolve, { once: true })
+    );
+    history.pushState({}, "", "/live/current-channel");
+    await entered;
+    feed.replaceWith(chat);
+    await waitForCondition(() => collectedTexts(document).includes("현재 방송 안내"));
+    assert.deepEqual(collectedTexts(document), ["현재 방송 안내"]);
+    assert.equal(communityParses, 0, "community cards must never enter the chat parser, even before removal");
+    assert.equal(unreadCount(document), 1);
+});
+
+test("a live chat popup ignores an unrelated log that remains mounted ahead of its chat", async (t) => {
+    const { dom } = createPageDom(managerChat("현재 운영자", "팝업 채팅", "popup-message"));
+    t.after(() => closeChatToolsDom(dom));
+    dom.reconfigure({ url: "https://chzzk.naver.com/live/current-channel/chat" });
+    const document = dom.window.document;
+    document.querySelector("aside").id = "aside-chatting";
+    document.body.insertAdjacentHTML(
+        "afterbegin",
+        `<aside id="vod-aside" class="live_chatting_area"><div role="log">${managerChat("이전 채널", "이전 글", "old")}</div></aside>`
+    );
+    loadChatTools(dom);
+    await waitForCondition(() => moderatorRows(document).length > 0);
+    assert.deepEqual(collectedTexts(document), ["팝업 채팅"]);
+    assert.equal(document.querySelector("#vod-aside [data-bcct-moderator-collected]"), null);
+});
+
 test("a channel change never re-collects previous channel rows that the native list clears later", async (t) => {
     // 치지직은 URL을 먼저 바꾸고 이전 채널 목록을 연결 정리 때 비운다. 그 사이 재파싱이
     // 이전 채널 행을 새 채널 모아보기로 다시 수집하면 안 된다.

@@ -113,6 +113,7 @@
         getVideoViewportRect,
         isEditableTarget,
         isLiveRoute,
+        isVodRoute,
         isNativeAdBreakActive,
         isPlaybackRoute,
         isVisible,
@@ -1030,6 +1031,8 @@
     function seekVideoBy(video, deltaSeconds) {
         const current = Number.isFinite(video.currentTime) ? video.currentTime : 0;
         video.currentTime = clampSeekTime(video, current + deltaSeconds, deltaSeconds);
+        // The consumed keydown may never reach MAIN's pending timecode/quality restore.
+        if (isVodRoute()) video.dispatchEvent(new Event("cheese-spanner:vod-user-seek", { bubbles: true }));
         // The user's own skip ends the pause-resume restore; the time-shift guard re-arms at the new position.
         if (resumeRestoreState?.video === video) cancelResumeRestore({ clearSnapshot: true });
         syncLiveTimeShiftGuard(video, { allowCurrent: true });

@@ -527,7 +527,6 @@
                   view.root.isConnected &&
                   document.getElementById(CATEGORY_SUMMARY_ID) === view.root
                 : view === categoryAddView && isCurrentCategoryAdd(view)) ||
-            view.composing ||
             !view.root.contains(row.button) ||
             view[`${kind === "add" ? "result" : "selected"}Rows`].get(key) !== row ||
             !categoryState ||
@@ -587,7 +586,7 @@
 
     function handleCategoryAddKeydown(view, event) {
         if (event.key !== "Enter" || !event.isTrusted) return;
-        if (event.isComposing || event.keyCode === 229 || view.composing) {
+        if (event.isComposing || event.keyCode === 229) {
             // 한글 조합을 확정하는 Enter는 태그 추가로 쓰지 않는다. 확정 뒤 한 번 더 누르면 추가된다.
             view.compositionEnter = true;
             return;
@@ -672,7 +671,7 @@
         view.searchStatus = keyword ? "typing" : "idle";
         if (keyword.length > 100) view.searchStatus = "long";
         syncCategoryAdd();
-        if (!keyword || keyword.length > 100 || view.composing || !isCurrentCategoryAdd(view)) return;
+        if (!keyword || keyword.length > 100 || !isCurrentCategoryAdd(view)) return;
         const generation = categorySearchGeneration;
         view.timer = window.setTimeout(() => {
             view.timer = 0;
@@ -681,12 +680,7 @@
     }
 
     async function searchCategoryAdd(view, keyword, generation = categorySearchGeneration) {
-        if (
-            !isCurrentCategoryAdd(view) ||
-            view.composing ||
-            view.typed.trim() !== keyword ||
-            generation !== categorySearchGeneration
-        )
+        if (!isCurrentCategoryAdd(view) || view.typed.trim() !== keyword || generation !== categorySearchGeneration)
             return;
         const controller = new AbortController();
         view.controller = controller;
@@ -696,7 +690,6 @@
             generation === categorySearchGeneration &&
             !controller.signal.aborted &&
             isCurrentCategoryAdd(view) &&
-            !view.composing &&
             view.typed.trim() === keyword;
         let categories = [];
         let categoryStatus = "loading";
@@ -812,7 +805,7 @@
             }
             const pending = categoryPending.has(key);
             const selected = categoryKeys.has(key);
-            row.button.disabled = !categoryState || view.composing || pending || (mode === "add" && selected);
+            row.button.disabled = !categoryState || pending || (mode === "add" && selected);
             const buttonName = isTagExclusion(category) ? `${category.categoryValue} 태그` : category.categoryValue;
             row.button.setAttribute("aria-label", `${buttonName} ${mode === "add" ? "제외" : "제외 해제"}`);
             row.button.setAttribute("aria-busy", pending ? "true" : "false");
@@ -886,7 +879,7 @@
             root.setAttribute("aria-label", "제외한 카테고리");
             root.innerHTML =
                 '<span class="bcgt-category-summary-label">카테고리 제외</span><div class="bcgt-category-chips" data-category-selected></div><span class="bcgt-category-summary-status" data-category-store-status role="status"></span><button type="button" class="bcgt-category-button" data-category-store-retry hidden>제외 목록 다시 불러오기</button><button type="button" class="bcgt-category-button" data-category-add-open aria-expanded="false">+ 제외 추가</button>';
-            categorySummaryView = { root, selectedRows: new Map(), composing: false };
+            categorySummaryView = { root, selectedRows: new Map() };
             const button = root.querySelector("[data-category-add-open]");
             button.setAttribute("aria-controls", CATEGORY_ADD_ID);
             button.addEventListener("click", () => {
@@ -984,7 +977,6 @@
             tagResults: [],
             tagLimit: TAG_RESULTS_PER_PAGE,
             resultRows: new Map(),
-            composing: false,
             compositionEnter: false,
             addedTag: "",
             typed: "",
@@ -993,22 +985,14 @@
             searchStatus: "idle",
         };
         categoryAddView = view;
-        view.input.addEventListener("input", (event) => {
-            if (!event.isTrusted) return;
+        // 한글은 마지막 음절이 조합 중인 채로 입력이 멈출 수 있다. 바뀐 입력값으로 검색을 예약한다.
+        const updateSearchInput = (event) => {
+            if (!event.isTrusted || view.typed === view.input.value) return;
             view.typed = view.input.value;
             scheduleCategoryAddSearch(view);
-        });
-        view.input.addEventListener("compositionstart", (event) => {
-            if (!event.isTrusted) return;
-            view.composing = true;
-            scheduleCategoryAddSearch(view);
-        });
-        view.input.addEventListener("compositionend", (event) => {
-            if (!event.isTrusted) return;
-            view.typed = view.input.value;
-            view.composing = false;
-            scheduleCategoryAddSearch(view);
-        });
+        };
+        view.input.addEventListener("input", updateSearchInput);
+        view.input.addEventListener("compositionend", updateSearchInput);
         view.input.addEventListener("keydown", (event) => handleCategoryAddKeydown(view, event));
         view.input.addEventListener("keyup", (event) => {
             if (event.key === "Enter") view.compositionEnter = false;
@@ -1042,7 +1026,7 @@
         view.typed = "";
         view.input.value = "";
         view.searchStatus = "idle";
-        view.composing = false;
+        view.compositionEnter = false;
         view.resultsElement.replaceChildren();
         view.resultRows.clear();
         setCategoryStatusText(view.searchStatusElement, "");

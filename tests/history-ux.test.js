@@ -715,6 +715,16 @@ test("activity playback uses the verified broadcast segment in either direction 
     rows[200].duration = 119.5;
     assert.equal(await link(200, split + 119.4), "https://chzzk.naver.com/video/200?currentTime=119");
     assert.equal(await link(200, split + 119.5), null);
+    rows[100].duration = String(split);
+    rows[200].duration = "119.5";
+    assert.equal(await link(100, 42), "https://chzzk.naver.com/video/100?currentTime=42");
+    assert.equal(await link(100, split + 119.4), "https://chzzk.naver.com/video/200?currentTime=119");
+    assert.equal(await link(200, split + 119.5), null);
+    for (const invalid of ["", "unknown", "Infinity", true, [120]]) {
+        rows[200].duration = invalid;
+        assert.equal(await link(200, split), null);
+    }
+    rows[200].duration = 119.5;
     rows[100].nextVideo = { videoNo: 200, duration: split };
     assert.equal(await link(200, split + 1), null, "cyclic broadcast metadata cannot authorize a seek");
     rows[100].nextVideo = { videoNo: 50 };

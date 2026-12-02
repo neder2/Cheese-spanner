@@ -167,6 +167,14 @@ test("fast wait uses a trusted click on an enabled registered channel and follow
     const key = "betterchzzk:live-start-fast-wait";
     const wait = f.action(CHANNEL, "fastWait");
     const otherWait = f.action(SECOND, "fastWait");
+    const bolt = wait.querySelector('svg[aria-hidden="true"]');
+    assert.ok(bolt);
+    assert.equal(wait.querySelector(".bcls-fast-tip").textContent, "5초 주기 대기");
+    assert.deepEqual(
+        [...wait.closest("li").querySelectorAll("button")].map((button) => button.dataset.action),
+        ["fastWait", "notify", "autoOpen", "remove"],
+        "keyboard order follows the bolt, the notification controls, then unregister"
+    );
     f.setSend((message, reply) => {
         f.change({
             [key]:
@@ -184,6 +192,8 @@ test("fast wait uses a trusted click on an enabled registered channel and follow
         () => wait.getAttribute("aria-disabled") === "false" && wait.getAttribute("aria-pressed") === "true"
     );
     assert.deepEqual(f.sent[0].channel, { channelId: CHANNEL });
+    assert.equal(wait.querySelector("svg"), bolt);
+    assert.match(wait.getAttribute("aria-label"), /해제/);
     f.trustedClick(otherWait);
     assert.equal(f.sent.length, 1);
     f.trustedClick(wait);
@@ -192,6 +202,29 @@ test("fast wait uses a trusted click on an enabled registered channel and follow
         f.sent.map((msg) => msg.kind),
         ["start-wait", "stop-wait"]
     );
+});
+
+test("the fast-wait icon follows each channel's effective actions even before a stopped wait clears", async (t) => {
+    const registered = (notify, autoOpen) => ({ ...channel(), notify, autoOpen });
+    const f = fixture(t, { channels: [registered(false, false)] });
+    await f.open();
+    const wait = f.action(CHANNEL, "fastWait");
+    assert.equal(wait.hidden, true);
+    f.change({ [KEY]: [registered(true, false)] });
+    assert.equal(wait.hidden, false);
+    f.change({ "betterchzzk:live-start-fast-wait": { channelId: CHANNEL, expiresAt: Date.now() + 60000, retryAt: 0 } });
+    wait.focus();
+    f.change({ [KEY]: [registered(false, true)] });
+    assert.equal(wait.hidden, true, "auto-open is still disabled in the global options");
+    assert.equal(f.w.document.activeElement, f.action());
+    f.trustedClick(wait);
+    assert.equal(f.sent.length, 0);
+    f.change({ liveStartAutoOpenEnabled: true }, "sync");
+    assert.equal(wait.hidden, false);
+    f.change({ [KEY]: [registered(false, false)] });
+    assert.equal(wait.hidden, true);
+    await f.search();
+    assert.equal(f.action(SECOND, "fastWait").hidden, true, "an unregistered search result has no bolt");
 });
 
 test("one header button opens search on any page and never adds a channel-area button", async (t) => {
@@ -301,6 +334,14 @@ test("following channels load only on explicit selection or refresh, filter loca
     assert.equal(f.sent.length, 0);
     f.trustedClick(f.action(last.channelId));
     assert.equal(f.sent[0].kind, "set-notify");
+    f.type(rows[17].channel.channelName);
+    const retained = f.action(rows[17].channel.channelId);
+    f.type("");
+    assert.deepEqual(
+        Array.from(f.panel().querySelectorAll(".bcls-list:last-of-type .bcls-name"), (el) => el.textContent),
+        rows.slice(0, 32).map(({ channel }) => channel.channelName)
+    );
+    assert.equal(f.action(rows[17].channel.channelId), retained);
     const submit = f.panel().querySelector("form button");
     f.setFetch(async () => ({ code: 401 }));
     f.trustedClick(submit);

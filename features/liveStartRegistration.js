@@ -36,6 +36,7 @@
         removeRoute = null,
         removeStorageListener = null;
     const pending = new Set();
+    const FAST_WAIT_LABEL = "5초 주기 대기";
     let fastWait = null;
     let waitVersion = 0;
     const profileCache = new Map();
@@ -164,11 +165,14 @@
             row.avatar.append(image);
         }
     }
+    function hasEnabledAction(channel) {
+        return ACTIONS.some(({ key, option }) => channel?.[key] && options[option]);
+    }
     async function toggleFastWait(target, id) {
         if (!active || panel !== target || target.path !== location.pathname || !ready || pending.has(id)) return;
         const stop = fastWait?.channelId === id;
         const saved = channels.find((item) => item.channelId === id);
-        if (!stop && (fastWait || !ACTIONS.some((action) => saved?.[action.key] && options[action.option]))) return;
+        if (!hasEnabledAction(saved) || (!stop && fastWait)) return;
         const cycle = lifecycle;
         pending.add(id);
         render();
@@ -256,7 +260,8 @@
             toggle.dataset.action = action.key;
             const state = el("span", "bcls-state");
             state.setAttribute("aria-hidden", "true");
-            toggle.append(el("span", "", action.label), state);
+            toggle.append(el("span", "", action.key === "notify" ? "알림" : action.label), state);
+            toggle.title = action.label;
             toggle.addEventListener("click", (event) => {
                 if (!event.isTrusted) return;
                 register(target, channel, action);
@@ -273,38 +278,42 @@
             if (!event.isTrusted) return;
             register(target, channel, { kind: "remove" });
         });
-        controls.append(remove);
-        const wait = button("5초 빠른 대기");
+        const wait = button("", FAST_WAIT_LABEL);
         wait.className = "bcls-fast";
         wait.dataset.action = "fastWait";
         wait.dataset.channelId = channel.channelId;
+        wait.innerHTML =
+            '<svg aria-hidden="true" focusable="false" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="m14 2-10 12h7l-1 8 10-13h-7l1-7Z"/></svg>';
+        const tip = el("span", "bcls-fast-tip", FAST_WAIT_LABEL);
+        tip.setAttribute("aria-hidden", "true");
+        wait.append(tip);
         wait.addEventListener("click", (event) => {
             if (event.isTrusted) void toggleFastWait(target, channel.channelId);
         });
-        node.append(avatar, info, controls, wait);
+        node.append(avatar, info, wait, controls, remove);
         return { node, name, detail, actions, remove, wait, avatar, imageUrl: "" };
     }
     function updateRow(row, channel) {
         row.name.textContent = channel.channelName || channel.channelId;
-        row.name.title = row.name.textContent;
         row.detail.textContent =
             Number.isSafeInteger(channel.followerCount) && channel.followerCount >= 0
                 ? "팔로워 " + channel.followerCount.toLocaleString("ko-KR") + "명"
                 : "";
+        row.name.title = [row.name.textContent, row.detail.textContent].filter(Boolean).join(" · ");
         row.detail.title = row.detail.textContent;
         syncAvatar(row, normalizeChzzkImageUrl(channel.channelImageUrl) || profileCache.get(channel.channelId) || "");
         const saved = channels.find((item) => item.channelId === channel.channelId);
         const waiting = fastWait?.channelId === channel.channelId;
-        row.wait.hidden = !waiting && !ACTIONS.some((action) => saved?.[action.key] && options[action.option]);
+        const eligible = hasEnabledAction(saved);
+        if ((!eligible && document.activeElement === row.wait) || (!saved && document.activeElement === row.remove))
+            row.restoreFocus = true;
+        row.wait.hidden = !eligible;
         row.wait.setAttribute("aria-pressed", String(waiting));
-        row.wait.textContent = waiting ? "빠른 대기 해제" : "5초 빠른 대기";
-        row.wait.setAttribute("aria-label", (channel.channelName || channel.channelId) + " " + row.wait.textContent);
-        row.wait.title = "한 채널을 최대 1시간 동안 약 5초마다 확인해요.";
+        row.wait.setAttribute("aria-label", `${row.name.textContent} ${FAST_WAIT_LABEL} ${waiting ? "해제" : "시작"}`);
         row.wait.setAttribute(
             "aria-disabled",
             String(!ready || pending.has(channel.channelId) || (!!fastWait && !waiting))
         );
-        if (!saved && row.remove === document.activeElement) row.restoreFocus = true;
         row.remove.hidden = !saved;
         row.remove.disabled = !ready || pending.has(channel.channelId);
         row.remove.setAttribute("aria-label", (channel.channelName || channel.channelId) + " 등록 해제");
@@ -322,8 +331,7 @@
             );
         }
         if (row.restoreFocus && !pending.has(channel.channelId)) {
-            if (document.activeElement === row.remove || document.activeElement === document.body)
-                row.actions[0].toggle.focus();
+            if ([row.remove, row.wait, document.body].includes(document.activeElement)) row.actions[0].toggle.focus();
             row.restoreFocus = false;
         }
     }
@@ -449,7 +457,7 @@
         const disabled = ACTIONS.filter((action) => !options[action.option]).map((action) => action.label);
         target.hint.textContent = disabled.length
             ? "전체 " + disabled.join("·") + " 기능 꺼짐. 설정 ‘방송 알림’ 탭에서 켜고 저장 필요."
-            : "데스크톱 알림·자동 입장 개별 선택(즉시 저장).";
+            : "데스크톱 알림·자동 입장 개별 선택. (기본 60초 주기)";
         if (channels.length >= MAX_CHANNELS) target.hint.textContent += ` 등록 한도 ${MAX_CHANNELS}개에 도달했어요.`;
         if (fastWait) {
             const channel = channels.find((item) => item.channelId === fastWait.channelId);
@@ -484,13 +492,15 @@
             row.node.remove();
             target.rows.delete(id);
         }
+        let nextRow = target.list.firstElementChild;
         for (const channel of data) {
             let row = target.rows.get(channel.channelId);
             if (!row) {
                 row = createRow(target, channel);
                 target.rows.set(channel.channelId, row);
-                target.list.append(row.node);
             }
+            if (row.node !== nextRow) target.list.insertBefore(row.node, nextRow);
+            nextRow = row.node.nextElementSibling;
             updateRow(row, channel);
         }
         if (ready && !keyword && !target.following) void loadMissingProfiles(target);
@@ -600,7 +610,7 @@
         modes.append(searchMode, followingMode);
         const message = el("p", "bcls-message");
         message.setAttribute("role", "status");
-        node.append(top, hint, currentSection, modes, form, heading, empty, list, more, message);
+        node.append(top, currentSection, modes, form, heading, empty, list, more, hint, message);
         const target = {
             node,
             hint,
@@ -839,7 +849,7 @@
 #${ID}>button:hover,#${PANEL_ID} button:not(.bcls-remove):hover{border-color:currentColor;background-image:linear-gradient(var(--bct-hover),var(--bct-hover))}
 #${ID}>button:focus-visible,#${PANEL_ID} :is(button,input):focus-visible{outline:2px solid var(--bct-focus-ring);outline-offset:2px}
 #${ID}>button[aria-expanded="true"],#${PANEL_ID} button[aria-pressed="true"]{color:var(--bct-text);border-color:var(--bct-brand-border);background-color:var(--bct-brand-weak)}
-#${PANEL_ID}{position:fixed;z-index:var(--bct-z-dialog);box-sizing:border-box;overflow:auto;overscroll-behavior:contain;padding:16px;border:1px solid var(--bct-border);border-radius:var(--bct-radius-lg);box-shadow:var(--bct-shadow);background-color:var(--bct-surface);color:var(--bct-text);font-family:var(--bct-font);font-size:14px;font-style:normal;font-weight:400;line-height:1.5}
+#${PANEL_ID}{position:fixed;z-index:var(--bct-z-dialog);box-sizing:border-box;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-gutter:stable;padding:16px;border:1px solid var(--bct-border);border-radius:var(--bct-radius-lg);box-shadow:var(--bct-shadow);background-color:var(--bct-surface);color:var(--bct-text);font-family:var(--bct-font);font-size:14px;font-style:normal;font-weight:400;line-height:1.5}
 #${PANEL_ID} h2,#${PANEL_ID} h3,#${PANEL_ID} p{margin:0}
 #${PANEL_ID} h2{font-size:15px;font-weight:700}
 #${PANEL_ID} h3{font-size:13px;margin:16px 0 8px}
@@ -852,20 +862,36 @@
 #${PANEL_ID} .bcls-search label{grid-column:1/-1;font-size:13px;font-weight:600}
 #${PANEL_ID} input{box-sizing:border-box;min-width:0;width:100%;padding:8px 10px;border:1px solid var(--bct-border-strong);border-radius:var(--bct-radius-sm);background:var(--bct-surface-weak);color:inherit;font:inherit}
 #${PANEL_ID} .bcls-list{box-sizing:content-box;list-style:none;margin:-4px;padding:4px;max-height:245px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
-#${PANEL_ID} .bcls-row{display:grid;grid-template-columns:32px minmax(0,1fr) auto;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--bct-border-strong)}
+/* Reserve the bolt and remove columns even when their buttons are hidden. */
+#${PANEL_ID} .bcls-row{display:grid;grid-template-columns:auto minmax(0,1fr) 28px auto 24px;grid-template-areas:"avatar info wait actions remove";align-items:center;gap:6px;padding:7px 0;border-bottom:1px solid var(--bct-border-alpha-weaker);anchor-scope:--bcls-wait-button}
 #${PANEL_ID} .bcls-row:last-child{border-bottom:0}
-#${PANEL_ID} .bcls-actions{display:flex;align-items:center;gap:4px}
-#${PANEL_ID} .bcls-fast{grid-column:2/-1;justify-self:start;min-height:28px;padding:3px 8px;font-size:12px}
-#${PANEL_ID} .bcls-fast[aria-disabled="true"]{opacity:.55;cursor:default}
-#${PANEL_ID} .bcls-actions button{display:flex;align-items:center;justify-content:center;gap:4px;min-height:30px;padding:4px 6px;font-size:12px;white-space:nowrap;text-align:center}
-#${PANEL_ID} .bcls-actions .bcls-remove{position:relative;flex:none;width:16px;height:24px;min-height:24px;padding:0;border:0;border-radius:0;background:transparent;font-size:18px;font-weight:500;line-height:1}
-#${PANEL_ID} .bcls-actions .bcls-remove::before{content:"";position:absolute;inset:-4px}
-#${PANEL_ID} .bcls-state{flex:none;font-size:11px;font-weight:600}
-#${PANEL_ID} .bcls-avatar{width:32px;height:32px;flex:none;border-radius:50%;overflow:hidden;background-color:var(--bct-surface-weak)}
+#${PANEL_ID} .bcls-actions{grid-area:actions;display:flex;align-items:center;gap:3px}
+#${PANEL_ID} .bcls-actions button{display:inline-flex;align-items:center;justify-content:center;gap:3px;min-height:28px;padding:3px 6px;border:0;border-radius:var(--bct-radius-full);font-size:12px;font-weight:600}
+#${PANEL_ID} .bcls-fast,#${PANEL_ID} .bcls-remove{display:inline-flex;align-items:center;justify-content:center;width:28px;min-height:28px;padding:0;border:0;border-radius:var(--bct-radius-full);background:transparent;color:var(--bct-text-muted)}
+#${PANEL_ID} .bcls-fast{grid-area:wait;position:relative;anchor-name:--bcls-wait-button}
+#${PANEL_ID} .bcls-fast[aria-pressed="true"]{color:var(--bct-brand-text);background:var(--bct-brand-weak)}
+#${PANEL_ID} .bcls-fast[aria-pressed="true"] svg{fill:currentColor}
+#${PANEL_ID} .bcls-fast[aria-disabled="true"]{color:var(--bct-text-dim);cursor:default}
+#${PANEL_ID} .bcls-fast-tip{position:absolute;z-index:1;inset-inline-start:calc(100% + 4px);top:50%;transform:translateY(-50%);visibility:hidden;pointer-events:none;padding:4px 8px;border-radius:var(--bct-radius-sm);background:var(--bct-text);color:var(--bct-surface);font-size:12px;font-weight:500;line-height:1.45;white-space:nowrap}
+@supports (anchor-scope:--bcls-wait-button) and (position-visibility:anchors-visible){
+    #${PANEL_ID} .bcls-fast-tip{position:fixed;position-anchor:--bcls-wait-button;position-visibility:anchors-visible;inset:auto;left:anchor(center);bottom:anchor(top);transform:translate(-50%,-4px)}
+}
+#${PANEL_ID} .bcls-fast:is(:hover,:focus-visible) .bcls-fast-tip{visibility:visible}
+#${PANEL_ID} .bcls-remove{grid-area:remove;width:24px;font-size:17px;font-weight:400;line-height:1}
+#${PANEL_ID} .bcls-remove:hover{background:var(--bct-hover);color:var(--bct-text)}
+#${PANEL_ID} .bcls-state{inline-size:1em;text-align:center;font-size:11px;font-weight:500}
+#${PANEL_ID} .bcls-avatar{grid-area:avatar;width:28px;height:28px;border-radius:50%;overflow:hidden;background-color:var(--bct-surface-weak)}
 #${PANEL_ID} .bcls-avatar img{display:block;width:100%;height:100%;object-fit:cover}
-#${PANEL_ID} .bcls-info{flex:1;min-width:0}
-#${PANEL_ID} .bcls-name{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#${PANEL_ID} .bcls-detail{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:var(--bct-text-body)}
+#${PANEL_ID} .bcls-info{grid-area:info;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#${PANEL_ID} .bcls-name{font-size:13px;font-weight:600}
+#${PANEL_ID} .bcls-detail:not(:empty){margin-inline-start:5px;font-size:11px;color:var(--bct-text-muted)}
+@media(max-width:320px){
+    #${PANEL_ID}{padding-inline:10px}
+    #${PANEL_ID} .bcls-row{gap:3px}
+    #${PANEL_ID} .bcls-avatar{width:24px;height:24px}
+    #${PANEL_ID} .bcls-actions{gap:2px}
+    #${PANEL_ID} .bcls-actions button{gap:2px;padding-inline:3px}
+}
 #${PANEL_ID} button:disabled{opacity:.55;cursor:default}
 #${PANEL_ID} [hidden]{display:none!important}
 `;

@@ -3,7 +3,8 @@
  * <video> through captureStream() + MediaRecorder (MP4 when Chrome can encode it, otherwise WebM) until the
  * button is pressed again. Each chunk is streamed through our worker to a chosen directory or Chrome download.
  * - There is no duration limit. Only pending chunks stay in memory; stalled delivery stops further capture.
- * - It stops and saves when the page route changes, the main video element or its source is replaced, the
+ * - An active main recording follows the same video into PiP. It stops and saves on other playback routes,
+ *   when the main video element or its source is replaced, the
  *   recorder fails, the option is turned off, or the page is hidden for good. Leaving the page while
  *   recording asks the browser's leave-page confirmation first.
  * - A trusted press on the gear menu's folder row opens the extension's recording folder settings.
@@ -29,6 +30,7 @@
         injectStyleOnce,
         isLiveRoute,
         isPlaybackRoute,
+        isVideoInPictureInPicture,
         onReady,
         startPageChangeDetection,
         syncPlayerButtonTooltip,
@@ -63,6 +65,8 @@
     const MAX_QUEUED_BYTES = 16 * 1024 * 1024;
     const STATUS_MS = 5000;
     const SOURCE_EVENTS = ["emptied", "loadstart"];
+    const FRAME_EVENTS = ["loadstart", "loadeddata"];
+    const MAX_SOURCE_URLS = 64;
     const RECORD_ICON =
         '<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="4" fill="currentColor"/></svg>';
     const STOP_ICON =
@@ -98,6 +102,79 @@
     const enabled = () => options.videoRecorderEnabled === true;
     const currentFolder = () => settings.normalizeDownloadFolder(options.videoRecorderFolder, "");
     const pathKey = () => location.pathname.replace(/\/+$/, "");
+    const mediaRoute = () => {
+        const live = getLiveChannelIdFromPath();
+        if (live) return "/live/" + live;
+        const vod = getVodVideoNoFromPath();
+        return vod ? "/video/" + vod : "";
+    };
+    const mediaLoads = new WeakMap();
+    const acceptMediaRoute = root.utils.createMediaRouteGuard();
+    const sourceRoutes = new Map();
+    const streamRoutes = new WeakMap();
+    const mediaSource = (target) => target.srcObject || target.currentSrc || null;
+
+    function ownsMainFrame(target) {
+        const key = mediaRoute();
+        if (!key || target.readyState < HAVE_CURRENT_DATA) return false;
+        const source = mediaSource(target);
+        const routes = typeof source === "string" ? sourceRoutes : streamRoutes;
+        // A player may load while detached, then remount an already verified URL or MediaStream.
+        const player = target.closest(".pzp-pc") || getPlayerRoot(target);
+        if (source && routes.has(source)) {
+            return routes.get(source) === key && acceptMediaRoute(target, player, key, true);
+        }
+        const load = mediaLoads.get(target);
+        if (!load?.ready || load.key !== key || load.source !== source || load.player !== player) return false;
+        // Forgetting an earlier URL would let a different route claim it on a replacement player.
+        if (typeof source === "string" && sourceRoutes.size >= MAX_SOURCE_URLS) return false;
+        const accepted = acceptMediaRoute(target, player, key);
+        if (source) {
+            // A reconnect on the previous broadcast cannot prove ownership after remount either.
+            routes.set(source, accepted ? key : null);
+        }
+        return accepted;
+    }
+
+    // Listen from document start, including before an option is enabled: the first frame can predate its button.
+    function onMediaLoad(event) {
+        const target = event.target;
+        if (!event.isTrusted || !(target instanceof HTMLVideoElement)) return;
+        const key = mediaRoute();
+        const player = target.closest(".pzp-pc") || getPlayerRoot(target);
+        if (event.type === "loadstart") {
+            acceptMediaRoute(target, player, key);
+            mediaLoads.set(target, { key, player, source: mediaSource(target), ready: false });
+            return;
+        }
+        const load = mediaLoads.get(target);
+        if (
+            !key ||
+            !load ||
+            load.ready ||
+            load.key !== key ||
+            load.player !== player ||
+            (load.source && load.source !== mediaSource(target))
+        )
+            return;
+        // Keep the frame proof on its element even if a preceding main player is still being unmounted.
+        mediaLoads.set(target, { key, player, source: mediaSource(target), ready: true });
+        if (target === getMainVideoElement()) ownsMainFrame(target);
+    }
+
+    for (const type of FRAME_EVENTS) document.addEventListener(type, onMediaLoad, true);
+    if (isPlaybackRoute()) {
+        const initialVideo = getMainVideoElement();
+        if (initialVideo?.readyState >= HAVE_CURRENT_DATA) {
+            mediaLoads.set(initialVideo, {
+                key: mediaRoute(),
+                player: initialVideo.closest(".pzp-pc") || getPlayerRoot(initialVideo),
+                source: mediaSource(initialVideo),
+                ready: true,
+            });
+            ownsMainFrame(initialVideo);
+        }
+    }
 
     // ── Recording ──
 
@@ -155,16 +232,23 @@
             showStatus("영상 재생 후 녹화 버튼 다시 누르기", targetPlayer);
             return;
         }
+        if (!auxiliary && (!ownsMainFrame(targetVideo) || targetVideo !== getMainVideoElement())) {
+            showStatus("현재 방송 영상이 로드된 뒤 다시 눌러 주세요. 계속 표시되면 새로고침해 주세요.", targetPlayer);
+            return;
+        }
         let stream = null;
         let recorder = null;
-        try {
-            stream = targetVideo.captureStream();
-            if (!stream.getVideoTracks().length) throw new Error("no video track");
-            recorder = new MediaRecorder(stream, {
-                mimeType: format.mimeType,
+        function createEncoder(mimeType) {
+            return new MediaRecorder(stream, {
+                mimeType,
                 videoBitsPerSecond: videoBitsPerSecond(targetVideo.videoHeight),
                 audioBitsPerSecond: 160_000,
             });
+        }
+        try {
+            stream = targetVideo.captureStream();
+            if (!stream.getVideoTracks().length) throw new Error("no video track");
+            recorder = createEncoder(format.mimeType);
         } catch (_) {
             for (const track of stream?.getTracks?.() || []) track.stop();
             showStatus("녹화할 수 없는 영상", targetPlayer);
@@ -187,14 +271,16 @@
             route: null,
             writeFailed: false,
             startedAt: Date.now(),
-            path: location.pathname,
+            path: pathKey(),
             failed: false,
             stopping: false,
             timer: 0,
             metadataAbort: new AbortController(),
         };
-        recorder.addEventListener("dataavailable", (event) => {
-            if (!event.data?.size || session.writeFailed) return;
+        let receivedData = false;
+        function onData(event) {
+            if (event.currentTarget !== session.recorder || !event.data?.size || session.writeFailed) return;
+            receivedData = true;
             // Chrome may flush one large Blob after paused/hidden capture. Keep it as a Blob and
             // read only 64KiB at a time; the rest of the queue still has the ordinary backlog bound.
             const largeChunk = event.data.size > MAX_QUEUED_BYTES && !session.largeChunk;
@@ -230,30 +316,68 @@
                 session.failed = true;
                 stopRecording(session);
             }
-        });
-        recorder.addEventListener("error", () => {
-            session.failed = true;
-        });
-        recorder.addEventListener("stop", () => finishRecording(session), { once: true });
+        }
+
+        function retryEmptyMp4() {
+            // A supported H.264/AAC configuration can stop before producing any bytes.
+            // Only an empty output can safely take a different encoder's MP4 header.
+            if (receivedData || session.recorder !== recorder || format.extension !== "mp4") return false;
+            if (format.mimeType === "video/mp4" || !MediaRecorder.isTypeSupported("video/mp4")) return false;
+            if (recording !== session || session.stopping || session.writeFailed || !targetVideo.isConnected)
+                return false;
+            const samePlayback = session.path === pathKey();
+            const carried = !auxiliary && !isPlaybackRoute() && isVideoInPictureInPicture(targetVideo);
+            if ((!samePlayback && !carried) || stream.getTracks().some((track) => track.readyState === "ended"))
+                return false;
+            try {
+                const fallback = createEncoder("video/mp4");
+                session.recorder = fallback;
+                watchEncoder(fallback);
+                fallback.start(TIMESLICE_MS);
+                session.failed = false;
+                return true;
+            } catch (_) {
+                return false;
+            }
+        }
+
+        function watchEncoder(encoder) {
+            encoder.addEventListener("dataavailable", onData);
+            encoder.addEventListener("error", () => {
+                if (session.recorder === encoder) session.failed = true;
+            });
+            encoder.addEventListener(
+                "stop",
+                () => {
+                    if (session.recorder === encoder && !retryEmptyMp4()) void finishRecording(session);
+                },
+                { once: true }
+            );
+        }
+        watchEncoder(recorder);
         for (const track of stream.getTracks()) track.addEventListener("ended", () => stopRecording(session));
         for (const name of SOURCE_EVENTS) targetVideo.addEventListener(name, onSourceChange);
         recording = session;
         renderRecording();
+        const source = mediaSource(targetVideo);
+        const currentStart = () =>
+            recording === session &&
+            !session.stopping &&
+            active &&
+            session.path === pathKey() &&
+            targetVideo.isConnected &&
+            targetPlayer.contains(targetVideo) &&
+            source === mediaSource(targetVideo) &&
+            (Boolean(auxiliary) || (targetVideo === getMainVideoElement() && ownsMainFrame(targetVideo)));
         try {
             const fileName = await recordingFileName(session);
-            if (
-                session.stopping ||
-                recording !== session ||
-                !active ||
-                session.path !== location.pathname ||
-                !session.video.isConnected
-            ) {
+            if (!currentStart()) {
                 stopRecording(session);
                 return;
             }
             session.route = await sendRecorderMessage({ op: "start", fileName }, true);
             if (!session.route?.ok) throw new Error(session.route?.error || "download-unavailable");
-            if (!session.stopping && recording === session) {
+            if (currentStart()) {
                 if (session.route.destination !== "directory") {
                     const link = document.createElement("a");
                     link.href = session.route.url;
@@ -263,16 +387,25 @@
                 const opened = await sendRecorderMessage({ op: "ready", id: session.route.id });
                 if (!opened) throw new Error("download-unavailable");
             }
-            if (session.stopping || recording !== session || !active || !session.video.isConnected) {
+            if (!currentStart()) {
+                stopRecording(session);
                 await sendRecorderMessage({ op: "abort", id: session.route.id });
                 return;
             }
-            recorder.start(TIMESLICE_MS);
+            try {
+                recorder.start(TIMESLICE_MS);
+            } catch (error) {
+                if (!retryEmptyMp4()) throw error;
+            }
             session.preparing = false;
             session.startedAt = Date.now();
             window.addEventListener("beforeunload", onBeforeUnload);
             session.lastPulse = Date.now();
             session.timer = window.setInterval(() => {
+                if (!isPlaybackRoute() && !isVideoInPictureInPicture(session.video)) {
+                    stopRecording(session);
+                    return;
+                }
                 renderRecording();
                 if (Date.now() - session.lastPulse < 10_000) return;
                 session.lastPulse = Date.now();
@@ -286,19 +419,17 @@
             hideStatus();
             renderRecording();
         } catch (error) {
+            const reportFailure = currentStart();
             session.writeFailed = true;
-            if (session.route) void sendRecorderMessage({ op: "abort", id: session.route?.id });
+            if (session.route?.id) void sendRecorderMessage({ op: "abort", id: session.route.id });
             stopRecording(session);
-            showStatus(
-                error.message.startsWith("directory-")
-                    ? "저장 폴더 접근 실패. ‘녹화 저장 폴더’에서 다시 지정"
-                    : "녹화 시작 실패"
-            );
-        } finally {
-            if (session.preparing) {
-                for (const name of SOURCE_EVENTS) session.video.removeEventListener(name, onSourceChange);
-                for (const track of stream.getTracks()) track.stop();
-            }
+            if (reportFailure)
+                showStatus(
+                    error.message.startsWith("directory-")
+                        ? "저장 폴더 접근 실패. ‘녹화 저장 폴더’에서 다시 지정"
+                        : "녹화 시작 실패",
+                    targetPlayer
+                );
         }
     }
 
@@ -310,6 +441,7 @@
         for (const name of SOURCE_EVENTS) session.video.removeEventListener(name, onSourceChange);
         if (recording === session) {
             recording = null;
+            if (!isPlaybackRoute()) schedule();
             if (session.preparing && !finishing.size) window.removeEventListener("beforeunload", onBeforeUnload);
         }
         if (session.preparing) {
@@ -339,6 +471,11 @@
         renderRecording();
         try {
             await session.pending;
+            if (!session.sequence && !session.writeFailed) {
+                await sendRecorderMessage({ op: "abort", id: session.route.id });
+                showStatus("녹화 데이터가 없어 파일을 저장하지 못했어요");
+                return;
+            }
             const result = session.writeFailed
                 ? null
                 : await sendRecorderMessage({
@@ -416,7 +553,7 @@
         if (event.currentTarget !== button && !auxiliary) return;
         if (recording) {
             if (recording.video === (auxiliary?.video || video)) stopRecording();
-        } else void startRecording(auxiliary);
+        } else if (isPlaybackRoute()) void startRecording(auxiliary);
     }
 
     // ── Player UI ──
@@ -714,8 +851,10 @@
         if (!active) return;
         let nextVideo = null,
             nextPlayer = null;
-        if (isPlaybackRoute()) {
-            const candidate = getMainVideoElement();
+        const playback = isPlaybackRoute();
+        const carried = recording && !recording.auxiliary && isVideoInPictureInPicture(recording.video);
+        if (playback || carried) {
+            const candidate = carried ? recording.video : getMainVideoElement();
             const candidatePlayer = candidate ? getPlayerRoot(candidate) : null;
             if (candidatePlayer?.contains(candidate)) {
                 nextVideo = candidate;
@@ -729,7 +868,12 @@
             const expected = recording.auxiliary
                 ? auxiliary.find((item) => item.media.videoNo === recording.auxiliary.media.videoNo)?.video
                 : nextVideo;
-            if (!recording.video.isConnected || recording.video !== expected) stopRecording();
+            if (
+                !recording.video.isConnected ||
+                recording.video !== expected ||
+                (playback && pathKey() !== recording.path)
+            )
+                stopRecording();
         }
         if (nextPlayer !== player) {
             removeButton();
@@ -739,6 +883,7 @@
         }
         player = nextPlayer;
         video = nextVideo;
+        if (playback && video) ownsMainFrame(video);
         mountButton();
         syncAuxiliaryButtons(auxiliary);
         syncMenu();
@@ -749,7 +894,9 @@
         const key = pathKey();
         if (key === routeKey) return;
         routeKey = key;
-        if (recording) stopRecording();
+        // The route event precedes the site's pip_mode class change. Check the original video on DOM sync.
+        if (recording && (recording.preparing || recording.auxiliary || (isPlaybackRoute() && key !== recording.path)))
+            stopRecording();
         hideStatus();
         schedule();
     }
@@ -813,6 +960,7 @@
     root.videoRecorder = {
         stop() {
             disposed = true;
+            for (const type of FRAME_EVENTS) document.removeEventListener(type, onMediaLoad, true);
             stopUI();
         },
         isRecording: () => Boolean(recording),

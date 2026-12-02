@@ -49,7 +49,7 @@
     } = CheeseSpanner.utils;
 
     let featureOptions = normalizeOptions();
-    let lastUrl = location.href;
+    let lastPath = location.pathname;
     let attachedVideo = null;
     let session = null;
     let tickTimer = 0;
@@ -907,9 +907,9 @@
     }
 
     function handlePageChange() {
-        if (location.href === lastUrl) return;
-        const wasLive = Boolean(getLiveChannelIdFromPath(new URL(lastUrl).pathname));
-        lastUrl = location.href;
+        if (location.pathname === lastPath) return;
+        const wasLive = Boolean(getLiveChannelIdFromPath(lastPath));
+        lastPath = location.pathname;
         const channelChanged = session?.channelId && session.channelId !== getLiveChannelIdFromUrl();
 
         if (wasLive || channelChanged || !isEnabledForCurrentPage()) {

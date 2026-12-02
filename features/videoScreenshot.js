@@ -23,6 +23,8 @@
     const MAX_SOURCE_URLS = 32;
     const urlRoutes = new Map();
     const streamRoutes = new WeakMap();
+    const acceptMediaRoute = u.createMediaRouteGuard();
+    const initialRoute = routeKey(location.pathname);
     let loads = new WeakMap();
     const schedule = u.createThrottledDomSync(sync, 120);
 
@@ -119,6 +121,7 @@
         const src = video.currentSrc;
         const stream = video.srcObject;
         if (event.type === "loadstart") {
+            acceptMediaRoute(video, player, key);
             loads.set(video, { key, player, host: player.parentElement, src, stream, ready: false });
             return;
         }
@@ -131,6 +134,12 @@
         )
             return;
         if ((!src && !stream) || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
+        const sourceOwner = stream ? streamRoutes.get(stream) : urlRoutes.get(src);
+        if (sourceOwner !== undefined && sourceOwner !== key) return;
+        if (!acceptMediaRoute(video, player, key, sourceOwner === key)) {
+            claimSourceForRoute(video, null);
+            return;
+        }
         if (!claimSourceForRoute(video, key)) return;
         loads.set(video, { ...load, src, stream, ready: true });
     }
@@ -163,7 +172,13 @@
         markUnobservedSource(video);
         const player = video?.closest(".pzp-pc");
         const controls = player && controlsFor(player);
-        if (controls && binding?.video === video && binding.path === path && binding.button.parentElement === controls)
+        if (
+            controls &&
+            binding?.video === video &&
+            binding.player === player &&
+            binding.path === path &&
+            binding.button.parentElement === controls
+        )
             return;
         unmount();
         if (!controls) return;
@@ -324,7 +339,14 @@
 
     function update() {
         const enabled = !hidden && options.videoScreenshotEnabled;
-        if (enabled && !observer) markUnobservedSource(nativeVideo(routeKey(location.pathname)));
+        if (enabled && !observer) {
+            const video = nativeVideo(routeKey(location.pathname));
+            if (video && !loads.has(video) && video.readyState >= 2 && initialRoute) {
+                // First activation after navigation can expose the initial route's retained player.
+                acceptMediaRoute(video, video.closest(".pzp-pc"), initialRoute);
+            }
+            markUnobservedSource(video);
+        }
         for (const type of MEDIA_EVENTS) {
             if (enabled) document.addEventListener(type, onMedia, true);
             else document.removeEventListener(type, onMedia, true);
@@ -362,16 +384,35 @@
     }
 
     root.videoScreenshot = {};
-    window.addEventListener("pagehide", () => {
+    let suspendedFrame = null;
+    window.addEventListener("pagehide", (event) => {
+        suspendedFrame =
+            event.persisted && binding && hasOwnedFrame(binding)
+                ? { video: binding.video, load: loads.get(binding.video) }
+                : null;
         hidden = true;
         update();
     });
-    window.addEventListener("pageshow", () => {
+    window.addEventListener("pageshow", (event) => {
+        if (event.persisted && options.videoScreenshotEnabled && suspendedFrame) {
+            const { video, load } = suspendedFrame;
+            if (
+                load.key === routeKey(location.pathname) &&
+                nativeVideo(load.key) === video &&
+                video.closest(".pzp-pc") === load.player &&
+                load.player.parentElement === load.host &&
+                video.currentSrc === load.src &&
+                video.srcObject === load.stream
+            )
+                loads.set(video, load);
+        }
+        suspendedFrame = null;
         hidden = false;
         update();
     });
     u.bindFeatureOptions((next) => {
         options = next;
+        if (!options.videoScreenshotEnabled) suspendedFrame = null;
         update();
     });
     u.onReady(() => {

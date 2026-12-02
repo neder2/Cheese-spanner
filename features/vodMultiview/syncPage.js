@@ -671,6 +671,7 @@
             if (time >= video.duration) return;
             try {
                 player.currentTime = time;
+                video.dispatchEvent(new Event("cheese-spanner:vod-user-seek", { bubbles: true }));
             } catch {
                 // A replaced native source must not receive a retry or a playback toggle.
             }

@@ -885,16 +885,26 @@
                 clearWait(cell);
                 setCellState(cell, "ready");
             });
-            cell.observer.observe(cell.frame.contentDocument, { childList: true, subtree: true });
+            cell.observer.observe(cell.frame.contentDocument, {
+                childList: true,
+                subtree: true,
+                attributes: true,
+                attributeFilter: ["role"],
+            });
         } catch (_) {
             cell.observer = null;
         }
         cell.timer = setTimeout(() => {
             cell.timer = 0;
             if (!isCurrent(target, cell) || cell.state !== "loading") return;
-            clearWait(cell);
             if (!verifyCell(target, cell)) return;
-            setCellState(cell, hasNativeChat(cell) ? "ready" : "unverified");
+            if (hasNativeChat(cell)) {
+                clearWait(cell);
+                setCellState(cell, "ready");
+            } else {
+                // Keep watching this verified document until its log appears or the cell is retired.
+                setCellState(cell, "unverified");
+            }
         }, FRAME_CHAT_TIMEOUT_MS);
     }
     function loadFrame(target, cell) {

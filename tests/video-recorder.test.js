@@ -251,6 +251,12 @@ async function ready(h) {
     await waitForCondition(() => h.button(), { message: "record button was not mounted" });
 }
 
+function nativeLoad(h, video, source) {
+    Object.defineProperty(video, "currentSrc", { configurable: true, value: source });
+    dispatchTrusted(video, new h.w.Event("loadstart"));
+    dispatchTrusted(video, new h.w.Event("loadeddata"));
+}
+
 function chosenDirectory({ denied = false, failWrite = false, failClose = false } = {}) {
     const writes = [];
     const state = { closed: false, aborted: false };
@@ -542,6 +548,113 @@ test("a late title response after route changes does not create a file or start 
     assert.equal(h.recorderMessages().filter((message) => message.op === "start").length, 0);
 });
 
+test("a new recording waits for the new broadcast's media and accepts the original media on return", async (t) => {
+    const h = fixture(t);
+    await ready(h);
+    const video = h.doc.querySelector("video");
+    const firstPath = h.w.location.pathname;
+    const secondPath = "/live/" + "b".repeat(32);
+    const sourceA = "blob:https://chzzk.naver.com/source-a";
+    const sourceB = "blob:https://chzzk.naver.com/source-b";
+    const go = (path) => {
+        h.w.history.pushState({}, "", path);
+        h.w.dispatchEvent(new h.w.Event("popstate"));
+    };
+    nativeLoad(h, video, sourceA);
+    go(secondPath);
+    nativeLoad(h, video, "blob:https://chzzk.naver.com/a-reconnect");
+    h.click();
+    assert.equal(h.captures.length, 0);
+    assert.equal(h.downloads.length, 0);
+    go(firstPath);
+    nativeLoad(h, video, sourceA);
+    await h.start();
+    h.click();
+    await waitForCondition(() => h.downloads[0]?.done);
+
+    go(secondPath);
+    const replacement = h.doc.createElement("video");
+    h.prepareVideo(replacement);
+    video.replaceWith(replacement);
+    nativeLoad(h, replacement, sourceA);
+    await new Promise((resolve) => setTimeout(resolve, 220)); // Allow the 160 ms player discovery batch.
+    h.click();
+    assert.equal(h.captures.length, 1, "remounting the previous broadcast does not change its owner");
+    nativeLoad(h, replacement, "blob:https://chzzk.naver.com/a-reconnect");
+    h.click();
+    assert.equal(h.captures.length, 1, "a reconnect observed in A's retained player is still ambiguous after remount");
+    Object.defineProperty(replacement, "currentSrc", { configurable: true, value: sourceB });
+    dispatchTrusted(replacement, new h.w.Event("loadstart"));
+    h.click();
+    assert.equal(h.captures.length, 1, "the new source needs a decoded frame");
+    dispatchTrusted(replacement, new h.w.Event("loadeddata"));
+    await h.start();
+    assert.equal(h.captures.length, 2);
+    h.click();
+    await waitForCondition(() => h.downloads[1]?.done);
+});
+
+test("a detached remount can record its verified source but an unknown source cannot claim the route", async (t) => {
+    const h = fixture(t);
+    await ready(h);
+    const original = h.doc.querySelector("video");
+    const stream = {};
+    Object.defineProperty(original, "srcObject", { configurable: true, value: stream });
+    nativeLoad(h, original, "");
+    const replacement = h.doc.createElement("video");
+    h.prepareVideo(replacement);
+    // All load events happened outside the document. Only an already known source can identify the clip.
+    Object.defineProperty(replacement, "srcObject", { configurable: true, value: {} });
+    original.replaceWith(replacement);
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    h.click();
+    assert.equal(h.captures.length, 0);
+    Object.defineProperty(replacement, "srcObject", { configurable: true, value: stream });
+    await h.start();
+    assert.equal(h.captures.length, 1);
+    h.click();
+    await waitForCondition(() => h.downloads[0]?.done);
+});
+
+test("a full recording URL table retains the original broadcast's source ownership", async (t) => {
+    const h = fixture(t);
+    await ready(h);
+    const first = h.doc.querySelector("video");
+    for (let i = 0; i <= 64; i++) nativeLoad(h, first, `blob:source-${i}`);
+    h.w.history.pushState({}, "", "/live/" + "b".repeat(32));
+    h.w.dispatchEvent(new h.w.Event("popstate"));
+    const next = h.doc.createElement("video");
+    h.prepareVideo(next);
+    first.replaceWith(next);
+    nativeLoad(h, next, "blob:source-0");
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    h.click();
+    assert.equal(h.captures.length, 0);
+    assert.match(h.status().textContent, /새로고침/);
+});
+
+test("a candidate loaded during a player handoff becomes recordable when it is the main video", async (t) => {
+    const h = fixture(t);
+    await ready(h);
+    const original = h.doc.querySelector("video");
+    nativeLoad(h, original, "blob:https://chzzk.naver.com/old");
+    h.w.history.pushState({}, "", "/live/" + "b".repeat(32));
+    h.w.dispatchEvent(new h.w.Event("popstate"));
+    const next = h.doc.createElement("video");
+    h.prepareVideo(next);
+    original.after(next);
+    nativeLoad(h, next, "blob:https://chzzk.naver.com/new");
+    assert.equal(h.w.CheeseSpanner.utils.getMainVideoElement(), original);
+    h.click();
+    assert.equal(h.captures.length, 0);
+    original.remove();
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    await h.start();
+    assert.equal(h.captures.length, 1);
+    h.click();
+    await waitForCondition(() => h.downloads[0]?.done);
+});
+
 test("the record button streams MP4 to the download folder during recording and closes it on stop", async (t) => {
     const h = fixture(t);
     await ready(h);
@@ -668,6 +781,53 @@ test("without downloads permission a chosen folder is remembered but streaming u
     assert.deepEqual(h.downloads[0].suggestions, []);
 });
 
+test("the same main video records across in-page PiP, a competing preview and the trip back", async (t) => {
+    const h = fixture(t);
+    await ready(h);
+    const initialPath = h.w.location.pathname;
+    const host = h.doc.querySelector("main");
+    host.className = "chzzk_player type_live";
+    await h.start();
+    const [recorder] = h.recorders;
+    recorder.emit("before");
+    h.w.history.pushState(null, "", "/lives");
+    h.w.dispatchEvent(new h.w.Event("popstate"));
+    host.classList.add("pip_mode");
+    const preview = h.doc.createElement("video");
+    h.doc.body.prepend(preview);
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.equal(recorder.state, "recording");
+    assert.equal(h.button().getAttribute("aria-pressed"), "true");
+    recorder.emit("during");
+    preview.remove();
+    host.classList.remove("pip_mode");
+    h.w.history.pushState(null, "", initialPath);
+    h.w.dispatchEvent(new h.w.Event("popstate"));
+    recorder.emit("after");
+    h.click();
+    await waitForCondition(() => h.downloads[0].done);
+    assert.equal(h.text(0), "beforeduringaftertail");
+    assert.equal(h.recorders.length, 1);
+    assert.equal(h.captures.length, 1);
+    assert.equal(h.downloads.length, 1);
+});
+
+test("recording does not follow the home preview when the original PiP is closed", async (t) => {
+    const h = fixture(t);
+    await ready(h);
+    await h.start();
+    const host = h.doc.querySelector("main");
+    host.className = "chzzk_player pip_mode";
+    h.w.history.pushState(null, "", "/");
+    h.w.dispatchEvent(new h.w.Event("popstate"));
+    const preview = host.cloneNode(true);
+    host.replaceWith(preview);
+    await waitForCondition(() => h.downloads[0].done);
+    assert.equal(h.recorders.length, 1);
+    assert.equal(h.captures.length, 1);
+    assert.equal(h.text(0), "tail");
+});
+
 test("route, source, video replacement and option off each drain and finish the existing download", async (t) => {
     const h = fixture(t);
     await ready(h);
@@ -679,6 +839,13 @@ test("route, source, video replacement and option off each drain and finish the 
     assert.match(h.downloads[0].download, /^\d{4}-\d{2}-\d{2} 오늘 방송 - 테스트 스트리머\.mp4$/);
     assert.equal(h.text(0), "routetail");
     await waitForCondition(() => h.button());
+    const reusedVideo = h.doc.querySelector("video");
+    const verifiedVideo = h.doc.createElement("video");
+    h.prepareVideo(verifiedVideo);
+    reusedVideo.replaceWith(verifiedVideo);
+    nativeLoad(h, verifiedVideo, "blob:https://chzzk.naver.com/next");
+    verifiedVideo.replaceWith(reusedVideo);
+    nativeLoad(h, reusedVideo, "blob:https://chzzk.naver.com/next");
     await h.start();
     h.recorders[1].emit("source");
     h.doc.querySelector("video").dispatchEvent(new h.w.Event("emptied"));
@@ -689,6 +856,7 @@ test("route, source, video replacement and option off each drain and finish the 
     const replacement = h.doc.createElement("video");
     h.prepareVideo(replacement);
     h.doc.querySelector("video").replaceWith(replacement);
+    nativeLoad(h, replacement, "blob:https://chzzk.naver.com/replacement");
     await waitForCondition(() => h.downloads[2].done);
     assert.equal(h.text(2), "removedtail");
     assert.equal(h.recorders.length, 3);
@@ -736,6 +904,29 @@ test("cancelling download preparation does not later start recording", async (t)
     assert.ok(h.captures[0].every((track) => track.stopped));
 });
 
+test("a canceled start response cannot report a failure or detach the next recording's source listener", async (t) => {
+    const h = fixture(t);
+    await ready(h);
+    const sendMessage = h.chrome.runtime.sendMessage;
+    let firstStart;
+    h.chrome.runtime.sendMessage = (message, callback) => {
+        if (!firstStart && message.op === "start") firstStart = callback;
+        else sendMessage(message, callback);
+    };
+    h.click();
+    await waitForCondition(() => firstStart);
+    h.click();
+    await h.start();
+    firstStart({ ok: false, error: "recording-unavailable" });
+    await waitForAsyncCallbacks();
+    assert.equal(h.status()?.hidden ?? true, true);
+    assert.equal(h.recorders[1].state, "recording");
+    h.recorders[1].emit("new");
+    h.doc.querySelector("video").dispatchEvent(new h.w.Event("loadstart"));
+    await waitForCondition(() => h.downloads[0]?.done);
+    assert.equal(h.text(0), "newtail");
+});
+
 test("an encoder that fails to start cancels the opened download and releases capture", async (t) => {
     const h = fixture(t);
     await ready(h);
@@ -752,6 +943,63 @@ test("an encoder that fails to start cancels the opened download and releases ca
         false
     );
     assert.equal(h.status().textContent, "녹화 시작 실패");
+});
+
+test("an empty MP4 encoder can recover once in the same file without recapturing the player", async (t) => {
+    const h = fixture(t, { supported: [MP4, "video/mp4", WEBM] });
+    await ready(h);
+    await h.start();
+    const [preferred] = h.recorders;
+    preferred.state = "inactive";
+    preferred.emit("");
+    preferred.dispatchEvent(new h.w.Event("stop"));
+    const fallback = h.recorders[1];
+    assert.equal(fallback.options.mimeType, "video/mp4");
+    assert.equal(fallback.state, "recording");
+    assert.equal(fallback.stream, preferred.stream);
+    assert.equal(h.captures.length, 1);
+    assert.equal(h.downloads.length, 1);
+    fallback.emit("playable");
+    h.click();
+    await waitForCondition(() => h.downloads[0].done);
+    assert.equal(h.text(0), "playabletail");
+    assert.equal(h.recorderMessages().filter((m) => m.op === "start").length, 1);
+});
+
+test("empty MP4 retries end in failure, and user stops or encoders with data never restart", async (t) => {
+    for (const scenario of ["empty retry", "user stop", "already has data"]) {
+        await t.test(scenario, async (t) => {
+            const h = fixture(t, { supported: [MP4, "video/mp4"] });
+            await ready(h);
+            await h.start();
+            function end(recorder) {
+                recorder.state = "inactive";
+                recorder.emit("");
+                recorder.dispatchEvent(new h.w.Event("stop"));
+            }
+            const [first] = h.recorders;
+            if (scenario === "user stop") {
+                first.stop = () => end(first);
+                h.click();
+            } else {
+                if (scenario === "already has data") first.emit("original");
+                end(first);
+                if (scenario === "empty retry") end(h.recorders[1]);
+            }
+            assert.equal(h.recorders.length, scenario === "empty retry" ? 2 : 1);
+            if (scenario === "already has data") {
+                await waitForCondition(() => h.downloads[0].done);
+                assert.equal(h.text(0), "original");
+            } else {
+                await waitForCondition(() => h.downloads[0].failed);
+                assert.equal(
+                    h.recorderMessages().some((m) => m.op === "finish"),
+                    false
+                );
+                assert.match(h.status().textContent, /녹화 데이터/);
+            }
+        });
+    }
 });
 
 test("large media chunks are streamed in ordered bounded messages and download cancellation stops capture", async (t) => {

@@ -807,7 +807,7 @@
             });
             if (!res.ok) {
                 const error = new Error(`HTTP ${res.status}`);
-                if (res.status === 429) error.retryAfter = res.headers?.get("Retry-After");
+                error.retryAfter = res.headers?.get("Retry-After");
                 throw error;
             }
             return await res.json();
@@ -956,6 +956,23 @@
             throw new Error("인기 댓글 응답 형식 확인 불가.");
         }
         return content;
+    }
+
+    function forEachChzzkComment(rows, visit) {
+        const seen = new Set();
+        function walk(row) {
+            if (!row || typeof row !== "object" || seen.has(row)) return;
+            seen.add(row);
+            if (Array.isArray(row)) {
+                row.forEach(walk);
+                return;
+            }
+            const comment = row.comment || (row.commentType && row);
+            if (comment && typeof comment === "object") visit(comment, row);
+            if (Array.isArray(row.replyComments)) walk(row.replyComments);
+            if (Array.isArray(comment?.replyComments)) walk(comment.replyComments);
+        }
+        walk(rows);
     }
 
     function parseChzzkCommentPage(content, { offset = 0, pageSize = 10 } = {}) {
@@ -1179,6 +1196,7 @@
         fetchChzzkFollowingChannels,
         readChzzkChannelList,
         parseChzzkCommentPage,
+        forEachChzzkComment,
         parseTimecodeSeconds,
         commentTimecodes,
         validateChzzkCommentResponse,

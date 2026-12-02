@@ -201,6 +201,14 @@
         return pickLargestVisible(videos) || videos[0] || null;
     }
 
+    // Check the media already owned by the caller; browse pages can have larger preview videos.
+    function isVideoInPictureInPicture(video) {
+        return Boolean(
+            video?.isConnected &&
+            (document.pictureInPictureElement === video || video.closest(".chzzk_player.pip_mode"))
+        );
+    }
+
     // 광고 구간 신호(2026-11-05 공개 번들 기준): 라이브 프리롤 wrapper는 광고 동안만 마운트되고, 미드롤 wrapper는
     // 남아 있으면서 표시 여부(display)로 광고 구간을 나타낸다. 다시보기는 IMA·GV 광고 동안 본영상 pzp 루트에
     // pzp-pc--adbreak가 붙는다. 이 구간에는 화면의 영상이 광고라 재생·화면 단축키와 볼륨 휠을 소비하지 않고 넘긴다.
@@ -229,6 +237,20 @@
             return !!target.closest("input, textarea, select, [contenteditable='true'], [role='separator']");
         }
         return false;
+    }
+
+    // A new URL on the same player can be a reconnect of the previous broadcast.
+    // Allow a reused video to switch routes after its native player changes, or when
+    // the feature has already verified the current source on the destination route.
+    function createMediaRouteGuard() {
+        const owners = new WeakMap();
+        return (video, player, route, verifiedSource = false) => {
+            if (!player || !route) return false;
+            const previous = owners.get(video);
+            if (previous?.player === player && previous.route !== route && !verifiedSource) return false;
+            owners.set(video, { player, route });
+            return true;
+        };
     }
 
     function getPlayerRoot(video) {
@@ -592,6 +614,7 @@
         getVisibleArea,
         pickLargestVisible,
         getMainVideoElement,
+        isVideoInPictureInPicture,
         NATIVE_AD_MEDIA_SELECTOR,
         isNativeAdBreakActive,
         isLiveAdBreakActive,
@@ -604,6 +627,7 @@
         COMMENT_PHOTO_VIEWER_SELECTOR,
         PLAYER_SHORTCUT_PANEL_SELECTOR,
         getPlayerRoot,
+        createMediaRouteGuard,
         elementMatchesOrContains,
         mutationMatchesSelector,
         createThrottledDomSync,

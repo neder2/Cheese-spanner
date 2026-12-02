@@ -267,7 +267,7 @@
 #bcvm-toolbar .bcvm-timeline-axis time:last-child { text-align:end; }
 #bcvm-toolbar .bcvm-timeline-now { color:var(--bct-text); font-size:11px; font-variant-numeric:tabular-nums; }
 #bcvm-toolbar .bcvm-timeline-jump { justify-self:start; font-size:12px; }
-#bcvm-toolbar .bcvm-timeline-jump:disabled { cursor:default; color:var(--bct-text-muted); background:var(--bct-surface-weak); }
+#bcvm-toolbar .bcvm-timeline-jump[aria-disabled="true"] { cursor:default; color:var(--bct-text-muted); background:var(--bct-surface-weak); }
 @container bcvm-main (width < 860px) {
     #player_layout > .pzp-pc :is(#cheese-spanner-vod-broadcast-clock, .pzp-pc__vod-time) {
         position:absolute; bottom:calc(100% + 18px); margin:0;
@@ -1204,7 +1204,8 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
             !known ||
             !range.common ||
             range.common.start - current.mainInfo.media.startMs >= current.timelineVideo.duration * 1000;
-        if (current.timelineJump.disabled !== disabled) current.timelineJump.disabled = disabled;
+        if (current.timelineJump.getAttribute("aria-disabled") !== String(disabled))
+            current.timelineJump.setAttribute("aria-disabled", String(disabled));
         const second = known ? Math.floor(at / 1000) : null;
         if (current.timelineSecond === second) return;
         current.timelineSecond = second;
@@ -1277,6 +1278,7 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
         current.timelineNote = element("p", "bcvm-help");
         current.timelineNote.setAttribute("role", "status");
         current.timelineJump = button("공통 구간으로 이동", () => {
+            if (current.timelineJump.getAttribute("aria-disabled") === "true") return;
             if (view !== current || !current.open || !timeline.open || !current.timelineRange?.common) return;
             send(current.panel, {
                 action: "seek",
@@ -1286,7 +1288,7 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
             updateTimelineCursor(current);
         });
         current.timelineJump.className = "bcvm-timeline-jump";
-        current.timelineJump.disabled = true;
+        current.timelineJump.setAttribute("aria-disabled", "true");
         body.append(current.timelineNow, current.timelineList, current.timelineNote, current.timelineJump);
         timeline.append(summary, body);
         timeline.addEventListener("toggle", () => refreshTimeline(current), { signal: current.listeners.signal });

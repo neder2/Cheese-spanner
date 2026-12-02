@@ -747,6 +747,21 @@ test("a frame load alone is not success: the verified chat path and the native c
     assert.equal(f.requests.length, 0, "frames never call channel APIs");
 });
 
+test("a late native chat list clears the timeout notice without reloading its verified frame", async (t) => {
+    const f = fixture(t, { stored: layout([A]) });
+    await f.open();
+    const native = f.attachFrame(A, { chat: false });
+    const frame = f.frame(A);
+    native.load();
+    f.fire(CHAT_READY_DELAY);
+    assert.equal(f.cell(A).dataset.state, "unverified");
+    native.addLog();
+    await waitForCondition(() => f.cell(A).dataset.state === "ready");
+    assert.equal(f.action(A, "retry").hidden, true);
+    assert.equal(f.cell(A).querySelector(".bccmv-cell-note").hidden, true);
+    assert.equal(f.frame(A), frame);
+});
+
 test("a verified chat frame that moves to another address is hidden until it returns to its own chat", async (t) => {
     const f = fixture(t, { stored: layout([A, B, C]) });
     await f.open();

@@ -64,8 +64,6 @@
     const ROLE_RECHECK_MS = 100;
     const MAX_ROLE_RECHECKS = 2;
 
-    const CHAT_ROOT_FIND_THROTTLE_MS = 600;
-
     const ROW_REUSE_SIGNAL_ATTRIBUTES = [
         "data-key",
         "data-index",
@@ -101,17 +99,13 @@
         ...ROW_REUSE_SIGNAL_ATTRIBUTES,
     ];
 
-    const CHAT_ROOT_SELECTORS = [
-        "[role='log']",
-        "[role='list'][class*='chat']",
-        "[class*='live_chatting']",
-        "[class*='chatting'][class*='list']",
-        "[class*='chat'][class*='list']",
-        "[class*='chat_area']",
-        "[class*='chatting_area']",
-        "[class*='chat-room']",
-        "[class*='chatroom']",
-    ];
+    // Role-less lists in the older chat layout and the pinned-message layout are children of the chat aside.
+    const ROLELESS_LIVE_CHAT_LIST_SELECTOR = [
+        ":scope > [class*='_exist_fixed_message_']",
+        ":scope > ._container_sg7hy_1",
+        ":scope > [role='list'][class*='chat']",
+        ":scope > [class*='chat'][class*='list']",
+    ].join(",");
 
     // 2026-09-06 실측: _fixed_는 고정 메시지·미션 UI, _exist_fixed_message_는 목록 전체다.
     const NATIVE_FIXED_CHAT_SELECTOR = "#aside-chatting [class^='_fixed_'], #aside-chatting [class*=' _fixed_']";
@@ -167,8 +161,6 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     let forceReparseChatRows = true;
     let forceFullImmediateScan = true;
     let chatMutationBatchShouldSchedule = false;
-    let lastChatRootFindAt = 0;
-    let lastChatRootFindResult = null;
     let routeChannelId = "";
     let routeWithoutHash = "";
     let pageHidden = false;
@@ -707,9 +699,6 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     function resetChatProcessingState({ reparse = true } = {}) {
         clearBlindSourceRechecks();
         clearRoleRechecks();
-        // A lookup belongs to its route. An immediate SPA return must not inherit the exit's null result.
-        lastChatRootFindAt = 0;
-        lastChatRootFindResult = null;
         dirtyChatRows.clear();
         dirtyImmediateChatRows.clear();
         pendingChatParses = new WeakMap();
@@ -998,57 +987,17 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     }
 
     function findChatRoot() {
-        if (!isLiveRoute()) {
-            lastChatRootFindResult = null;
-            // Reuse the measured VOD-chat boundary; comments elsewhere on the page are not chat.
-            return (isKeywordFilterEnabled() || isNicknameHidden()) && isVodRoute()
-                ? document.querySelector("aside#vod-aside [role='log']")
-                : null;
+        if (isLiveRoute()) {
+            // The live URL can precede its DOM. Wait for the chat list while the previous channel's posts are mounted.
+            const panel =
+                document.querySelector("aside#aside-chatting") ||
+                document.querySelector("aside[class*='live_chatting']:not([id])");
+            if (!panel) return null;
+            return panel.querySelector("[role='log']") || panel.querySelector(ROLELESS_LIVE_CHAT_LIST_SELECTOR);
         }
-        const now = performance.now();
-        if (lastChatRootFindResult?.isConnected && now - lastChatRootFindAt < CHAT_ROOT_FIND_THROTTLE_MS) {
-            return lastChatRootFindResult;
-        }
-        if (
-            !lastChatRootFindResult &&
-            lastChatRootFindAt > 0 &&
-            now - lastChatRootFindAt < CHAT_ROOT_FIND_THROTTLE_MS
-        ) {
-            return null;
-        }
-        lastChatRootFindAt = now;
-
-        for (const selector of CHAT_ROOT_SELECTORS) {
-            const candidates = Array.from(document.querySelectorAll(selector)).filter((el) => {
-                if (!(el instanceof HTMLElement) || isOwnUi(el)) return false;
-                if (getAttr(el, "role") === "log") return true;
-                return getVisibleText(el) || el.children.length > 0;
-            });
-            if (candidates.length) {
-                lastChatRootFindResult = candidates[0];
-                return lastChatRootFindResult;
-            }
-        }
-
-        const rows = findChatRows(document.body).slice(0, 80);
-        const counts = new Map();
-        for (const row of rows) {
-            const parent = row.parentElement;
-            if (!parent || parent === document.body || isOwnUi(parent)) continue;
-            counts.set(parent, (counts.get(parent) || 0) + 1);
-        }
-
-        let best = null;
-        let bestCount = 1;
-        for (const [parent, count] of counts) {
-            if (count > bestCount) {
-                best = parent;
-                bestCount = count;
-            }
-        }
-
-        lastChatRootFindResult = best;
-        return lastChatRootFindResult;
+        return (isKeywordFilterEnabled() || isNicknameHidden()) && isVodRoute()
+            ? document.querySelector("aside#vod-aside [role='log']")
+            : null;
     }
 
     function getRowsToProcess(rootEl) {

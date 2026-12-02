@@ -747,6 +747,41 @@ test("live diagnostic copy lists video heights when the API also includes tracks
     assert.match(copied, /^재생 버퍼: 4\.0초$/m);
 });
 
+test("denied diagnostic copying explains how to copy the selection and a retry clears the notice", async (t) => {
+    const f = fixture(t);
+    let denied = false;
+    Object.defineProperty(f.w.navigator, "clipboard", {
+        value: {
+            async writeText() {
+                if (denied) throw new f.w.DOMException("Denied", "NotAllowedError");
+            },
+        },
+    });
+    f.open();
+    const copy = f.doc.querySelector("[data-bcsi-copy]");
+    const pressCopy = () => dispatchTrusted(copy, new f.w.MouseEvent("click", { bubbles: true }));
+    pressCopy();
+    await waitForCondition(() => copy.textContent === "복사됨");
+
+    denied = true;
+    pressCopy();
+    await waitForCondition(() => f.doc.querySelector("textarea"));
+    const field = f.doc.querySelector("textarea");
+    assert.equal(copy.textContent, "진단 복사");
+    const help = f.doc.getElementById(field.getAttribute("aria-describedby"));
+    assert.match(help?.textContent ?? "", /자동 복사를 허용하지 않았어요.*Ctrl\+C/);
+    assert.equal(f.doc.activeElement, field);
+    assert.equal(field.selectionStart, 0);
+    assert.equal(field.selectionEnd, field.value.length);
+    assert.equal(field.value.split("\n").length, 7);
+
+    denied = false;
+    pressCopy();
+    await waitForCondition(() => copy.textContent === "복사됨");
+    assert.equal(f.doc.querySelector("textarea"), null);
+    assert.equal(help.isConnected, false);
+});
+
 test("live source emptying keeps the panel and hides sampling gaps while VOD still closes", async (t) => {
     const f = fixture(t);
     f.open();

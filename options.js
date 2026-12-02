@@ -82,6 +82,7 @@ let hideMessageTimer = 0;
 let savedOptions = null;
 let saveInFlight = false;
 let optionsLoadState = storage ? "loading" : "ready";
+let initialOptionChanges = null;
 // A settings file restore owns the stored options from file selection until its panel closes.
 let externalBusy = false;
 // A save writes only the options the user set on this form (touched controls or values that differ from
@@ -545,7 +546,14 @@ function startSave(normalized, message, save = createSaveSnapshot(normalized)) {
 // Other option pages, Chzzk pages (through the worker) and settings files change stored options while this
 // form stays open. Untouched fields show the new value; a field the user set keeps the user's value.
 function applyStoredOptionChanges(changes, areaName) {
-    if (areaName !== "sync" || optionsLoadState !== "ready" || !savedOptions) return;
+    if (areaName !== "sync") return;
+    if (initialOptionChanges) {
+        for (const key of STORAGE_OPTION_KEYS) {
+            if (Object.hasOwn(changes || {}, key)) initialOptionChanges.set(key, changes[key].newValue);
+        }
+        return;
+    }
+    if (optionsLoadState !== "ready" || !savedOptions) return;
     const changedKeys = OPTION_KEYS.filter((key) => Object.hasOwn(changes || {}, key));
     if (!changedKeys.length) return;
     const raw = { ...savedOptions };
@@ -928,6 +936,8 @@ if (storage) {
     applyControlStates(readOptionsFromForm());
     globalThis.chrome?.storage?.onChanged?.addListener?.(applyStoredOptionChanges);
     function finishOptionsLoad(data, error) {
+        const changes = initialOptionChanges;
+        initialOptionChanges = null;
         if (error) {
             optionsLoadState = "failed";
             renderOptions(DEFAULT_OPTIONS, { state: "error" });
@@ -935,19 +945,24 @@ if (storage) {
             return;
         }
         optionsLoadState = "ready";
-        savedOptions = renderOptions(data);
-        migrateLegacyChatToolsOption(data, savedOptions);
+        const current = { ...data };
+        for (const [key, value] of changes) {
+            if (value === undefined) delete current[key];
+            else current[key] = value;
+        }
+        savedOptions = renderOptions(current);
+        migrateLegacyChatToolsOption(current, savedOptions);
     }
-    void withOptionsStorageLock(
-        () =>
-            new Promise((resolve) =>
-                storage.get(STORAGE_OPTION_KEYS, (data) => {
-                    const error = globalThis.chrome?.runtime?.lastError;
-                    resolve();
-                    finishOptionsLoad(data, error);
-                })
-            )
-    ).catch((error) => finishOptionsLoad(null, error));
+    void withOptionsStorageLock(() => {
+        initialOptionChanges = new Map();
+        return new Promise((resolve) =>
+            storage.get(STORAGE_OPTION_KEYS, (data) => {
+                const error = globalThis.chrome?.runtime?.lastError;
+                resolve();
+                finishOptionsLoad(data, error);
+            })
+        );
+    }).catch((error) => finishOptionsLoad(null, error));
 } else {
     savedOptions = renderOptions(DEFAULT_OPTIONS);
 }

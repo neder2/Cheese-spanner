@@ -795,9 +795,21 @@ test("audio compressor preserves its graph across SPA mini-player reparenting, r
     );
     assert.equal(contexts.length, 1, "showing the control again must reuse the user's active preference");
 
+    const pip = document.createElement("section");
+    pip.className = "chzzk_player type_live";
+    video.before(pip);
+    pip.append(video);
     dom.window.history.pushState({}, "", "/lives");
     dom.window.dispatchEvent(new dom.window.Event("cheese-spanner:routechange"));
-    await waitForAsyncCallbacks();
+    pip.classList.add("pip_mode");
+    const preview = document.createElement("video");
+    document.body.prepend(preview);
+    // Let the 240 ms throttled media sync see both the PiP and the competing preview.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal(document.getElementById("cheese-spanner-audio-compressor"), null);
+    assert.ok(sources.get(video).connections[0]?.threshold, "the PiP audio still runs through the compressor");
+    assert.equal(sources.has(preview), false);
+    preview.remove();
     assert.equal(context.closeCalls, 0, "the mini-player reuses the media element and still needs its audio graph");
     assert.equal(
         chrome.storage.local.data[AUDIO_COMPRESSOR_TABS_STORAGE_KEY].find((state) => state.tabId === dom.testTabId)

@@ -67,6 +67,8 @@
     const HOST_RETRY_INITIAL_MS = 250;
     const HOST_RETRY_MAX_MS = 3000;
 
+    const WIDGET_FONT_FAMILY =
+        '"Sandoll Nemony2", "Sandoll Nemony", "Apple SD Gothic Neo", "Apple SD Gothic NEO", "Malgun Gothic", "맑은 고딕", sans-serif';
     const CALENDAR_FOOT_INNER_WIDTH_PX = 208;
     const CALENDAR_FOOT_GAP_PX = 8;
     const CALENDAR_FOOT_NOTE_MAX_FONT_PX = 10;
@@ -252,7 +254,7 @@
   color:var(--bct-text);
   box-shadow:none;
   box-sizing:border-box;
-  font-family:inherit;
+  font-family:${WIDGET_FONT_FAMILY};
   line-height:1;
   white-space:nowrap;
   pointer-events:auto;
@@ -323,7 +325,7 @@
   display:none;
 }
 #${WIDGET_ID} .bcmb-calendar{
-  font-family:"Sandoll Nemony2", "Sandoll Nemony", "Apple SD Gothic Neo", "Apple SD Gothic NEO", "Malgun Gothic", "맑은 고딕", sans-serif;
+  font-family:${WIDGET_FONT_FAMILY};
   display:none;
   position:absolute;
   top:calc(100% + 8px);

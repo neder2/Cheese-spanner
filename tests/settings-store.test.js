@@ -438,6 +438,20 @@ test("content writes keep arrival order and a failed write does not block the ne
     assert.equal(h.sync.skipSeconds, 9);
 });
 
+test("legacy rewind chat opt-ins are ignored in stored settings and backup round trips", () => {
+    const oldOptions = { timeMachineChatEnabled: true, timeMachineLagLabelEnabled: false };
+    const effective = settings.normalizeOptions(oldOptions);
+    assert.equal(Object.hasOwn(effective, "timeMachineChatEnabled"), false);
+    assert.equal(effective.timeMachineLagLabelEnabled, false);
+
+    const { backup } = catalog.createBackup({ syncData: oldOptions });
+    assert.equal(Object.hasOwn(backup.sync.options, "timeMachineChatEnabled"), false);
+    const parsed = catalog.parseBackup(file({ options: oldOptions }));
+    assert.equal(parsed.ok, true);
+    assert.deepEqual(parsed.ignoredOptionKeys, ["timeMachineChatEnabled"]);
+    assert.deepEqual(parsed.backup.sync.options, { timeMachineLagLabelEnabled: false });
+});
+
 test("settings files are strict, report unknown option keys, and keep cross-option rules", () => {
     const valid = file({ options: { skipSeconds: 10, futureOption: true } });
     const parsed = catalog.parseBackup(JSON.stringify(valid));

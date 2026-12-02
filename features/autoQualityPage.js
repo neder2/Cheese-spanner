@@ -721,6 +721,13 @@
         document.addEventListener("mousedown", rememberUserMediaIntent, true);
         document.addEventListener("touchstart", rememberUserMediaIntent, true);
         window.addEventListener("keydown", rememberUserMediaIntent, true);
+        document.addEventListener("cheese-spanner:vod-user-seek", onVodUserSeek, true);
+    }
+
+    function onVodUserSeek(event) {
+        if (!isVodRoute() || event.target !== getMainVideo()) return;
+        cancelCommentTimelineSeekOnUserIntent(event);
+        rememberUserMediaIntent(event);
     }
 
     function isLiveRoute() {
@@ -744,6 +751,7 @@
         document.removeEventListener("mousedown", rememberUserMediaIntent, true);
         document.removeEventListener("touchstart", rememberUserMediaIntent, true);
         window.removeEventListener("keydown", rememberUserMediaIntent, true);
+        document.removeEventListener("cheese-spanner:vod-user-seek", onVodUserSeek, true);
     }
 
     function rememberQualityTarget(target) {

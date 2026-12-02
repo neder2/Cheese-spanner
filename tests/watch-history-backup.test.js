@@ -325,6 +325,21 @@ test("rounding differences and compacted range residuals remain exportable", () 
     assert.equal(api.summarizeBackup(backup).storedChats, 1);
 });
 
+test("v1 files retain the daily rounding allowance on a full wall-clock day", () => {
+    const { api, backup } = backupFixture();
+    const record = backup.records[0];
+    const session = record.watch.sessionDetails[0];
+    const date = "2026-09-27";
+    record.firstWatchedAt = session.enteredAt = Date.parse(date + "T00:00:00+09:00");
+    session.leftAt = session.enteredAt + 86_400_000 - 1;
+    session.watchedRanges = [];
+    record.watch.watchedSeconds = session.watchedSeconds = 86_400;
+    record.watch.dailySeconds = session.dailySeconds = { [date]: 86_401 };
+    assert.equal(api.validateBackup(backup, { now: NOW }).records[0].watch.dailySeconds[date], 86_401);
+    session.leftAt -= 2_000;
+    rejects(api, backup);
+});
+
 test("legacy date-only aggregates have a finite KST summary period", () => {
     const { api } = load();
     const backup = api.createBackup(

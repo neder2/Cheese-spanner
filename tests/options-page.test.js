@@ -514,7 +514,8 @@ test("options keeps following controls together and separates list filters from 
     const explorationSection = document.getElementById("tab-panel-explore");
     const filterSection = queryOption(document, "categoryToolsEnabled").closest(".settings-card");
     const followingRefreshSection = queryOption(document, "followingRefreshEnabled").closest(".settings-card");
-    const sidebarSection = queryOption(document, "sidebarCheeseFarmHidden").closest(".settings-card");
+    const sidebarBanners = queryOption(document, "sidebarCheeseFarmHidden");
+    const sidebarSection = sidebarBanners.closest(".settings-card");
 
     assert.equal(previewSection, explorationSection);
     assert.equal(followingRefreshSection, explorationSection);
@@ -524,7 +525,12 @@ test("options keeps following controls together and separates list filters from 
     assert.equal(queryOption(document, "videoSearchEnabled").closest(".settings-card").id, "tab-panel-vod");
     assert.equal(queryOption(document, "channelChatLinkEnabled").closest(".settings-card"), explorationSection);
     assert.equal(queryOption(document, "channelChatLinkEnabled").checked, true);
-    assert.equal(queryOption(document, "sidebarCheeseFarmHidden").checked, false);
+    assert.equal(sidebarBanners.checked, false);
+    assert.equal(sidebarBanners.closest("label").textContent.trim(), "좌측 광고 배너 제거");
+    assert.match(
+        document.getElementById(sidebarBanners.getAttribute("aria-describedby")).textContent,
+        /치즈팜·N커넥트/
+    );
     assert.equal(queryOption(document, "followingPinEnabled").checked, true);
     const listState = queryOption(document, "followingListStateEnabled");
     assert.equal(listState.checked, false);
@@ -1336,6 +1342,34 @@ test("denying only the video host permission keeps desktop notifications that ar
     assert.equal(chrome.testState.sync.liveStartNotificationsEnabled, true);
     assert.equal(document.getElementById("message").dataset.type, "error");
     assert.doesNotMatch(document.getElementById("message").textContent, /데스크톱 알림을 끈/);
+});
+
+test("option changes and deletions delivered during the initial read override its older snapshot", async (t) => {
+    const chrome = createFakeChrome({ sync: { chatNicknameHidden: false, skipSeconds: 57 } });
+    const dom = createDom("options.html", "options.html", chrome);
+    t.after(() => dom.window.close());
+    let finishRead;
+    chrome.storage.sync.get = (_keys, callback) => {
+        const snapshot = { ...chrome.testState.sync };
+        finishRead = () => callback(snapshot);
+    };
+    evalRepoScript(dom, "shared", "settings.js");
+    evalRepoScript(dom, "options.js");
+    await waitForCondition(() => finishRead);
+    chrome.testState.sync.chatNicknameHidden = true;
+    delete chrome.testState.sync.skipSeconds;
+    for (const listener of chrome.testState.storageChangeListeners) {
+        listener({ chatNicknameHidden: { newValue: true }, skipSeconds: { oldValue: 57 } }, "sync");
+        listener({ chatNicknameHidden: { newValue: false } }, "local");
+    }
+    finishRead();
+    const { document } = dom.window;
+    assert.equal(document.getElementById("notice").dataset.state, "saved");
+    assert.equal(queryOption(document, "chatNicknameHidden").checked, true);
+    assert.equal(
+        Number(queryOption(document, "skipSeconds").value),
+        dom.window.CheeseSpannerSettings.DEFAULT_OPTIONS.skipSeconds
+    );
 });
 
 test("options page shows initial storage read failures without overwriting existing sync options", async (t) => {

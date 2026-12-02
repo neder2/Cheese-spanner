@@ -1000,6 +1000,9 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
 
             const dialog = document.createElement("dialog");
             dialog.className = "bcvc-photo-viewer";
+            dialog.dataset.commentKey =
+                trigger.closest("[data-bcvc-list] > [data-bcvc-comment-key]")?.getAttribute("data-bcvc-comment-key") ||
+                "";
             dialog.setAttribute("aria-label", "댓글 사진 확대");
             const stage = document.createElement("div");
             stage.className = "bcvc-photo-stage";
@@ -1497,6 +1500,16 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
             view.appendChild(nativeActionHint);
             view.appendChild(createToolbar(state));
 
+            if (state.restrictionLimitReached) {
+                view.appendChild(
+                    createStateBlock(
+                        "삭제·숨김 댓글 확인 한도 도달. 새로고침 후 일반 댓글 조회 가능.",
+                        "새로고침",
+                        "retry-initial"
+                    )
+                );
+                return view;
+            }
             if (state.loading && !state.loaded) {
                 view.appendChild(createSkeletonList());
                 return view;
@@ -1587,12 +1600,20 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
             connectLoadMoreObserver();
         }
 
-        function appendRows(state, added) {
+        function appendRows(state, added, updated = []) {
             if (!isCommentsVisible()) return;
             const list = commentPanel.querySelector("[data-bcvc-list='1']");
             if (!(list instanceof HTMLElement) || !state.commentActive) {
                 renderState(state);
                 return;
+            }
+            if (updated.length) {
+                const replacements = new Map(updated.map((item) => [item.key, item]));
+                if (photoDialog && replacements.has(photoDialog.dataset.commentKey)) dismissPhotoViewer();
+                for (const element of Array.from(list.children)) {
+                    const item = replacements.get(element.getAttribute("data-bcvc-comment-key"));
+                    if (item) element.replaceWith(createCommentRow(item));
+                }
             }
             // 새 행이 없는 추가 페이지(이미 받은 댓글뿐)는 기존 행을 다시 그리지 않아 펼친 답글·본문을 보존해요.
             if (added.length) {

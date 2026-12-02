@@ -233,6 +233,60 @@ test("one donation view uses refreshed coverage and later live rows without dupl
     assert.match(document.getElementById("activitySummary").textContent, /0치즈 \(0회\)/);
 });
 
+test("refreshed donations preserve pruned daily totals without double-counting possible overlaps", async (t) => {
+    const purchase = snapshot().months[MONTH][0];
+    const date = "2026-09-18";
+    const entry = {
+        id: "live:100",
+        channelId: purchase.channelId,
+        channelName: purchase.channelName,
+        firstWatchedAt: purchase.at,
+        lastWatchedAt: purchase.at,
+        watchedSeconds: 60,
+        activityDaily: { [date]: { chatCount: 0, donationCount: 1, donationCheese: 1000 } },
+        activities: [],
+        activityCutoffAt: purchase.at,
+    };
+    const retained = [{ id: `viewer:${purchase.at}:10`, kind: "donation", at: purchase.at, amount: 1000, text: "" }];
+    const unknown = " · 계정 미확인 실시간 집계 1,000치즈 (1회)";
+    for (const [label, owner, activities, imported, confirmed, includeUnknown] of [
+        ["empty purchase month, no owner evidence", "viewer", [], [], "0치즈 (0회)", true],
+        ["another account's empty month, no owner evidence", "other-account", [], [], "0치즈 (0회)", true],
+        ["possible overlap", "viewer", [], [purchase], "1,000치즈 (1회)", true],
+        ["empty purchase month covers a known owner", "viewer", retained, [], "0치즈 (0회)", false],
+        ["empty month does not cover known other account", "other-account", retained, [], "1,000치즈 (1회)", false],
+    ]) {
+        await t.test(label, async (t) => {
+            const history = store.applyMutation(
+                { entries: { [entry.id]: { ...entry, activities } } },
+                {
+                    kind: "replaceDonationMonths",
+                    snapshot: snapshot({ owner, months: { [MONTH]: imported } }),
+                },
+                NOW
+            ).history;
+            const chrome = createFakeChrome({ local: { [store.STORAGE_KEY]: history } });
+            const dom = createDom("history.html", "history.html", chrome);
+            t.after(() => dom.window.close());
+            dom.window.Date.now = () => NOW;
+            for (const file of ["shared/data.js", "shared/donationHistory.js", "history.js"]) evalRepoScript(dom, file);
+            const doc = dom.window.document;
+            await waitForCondition(() => doc.getElementById("notice").dataset.state === "saved");
+            doc.getElementById("activityViewTab").click();
+            doc.getElementById("activityType").value = "donation";
+            dispatch(dom, doc.getElementById("activityType"), "change");
+            doc.getElementById("historyScope").value = "all";
+            dispatch(dom, doc.getElementById("historyScope"), "change");
+            const summary = "내 후원 " + confirmed + (includeUnknown ? unknown : "");
+            assert.equal(doc.getElementById("activitySummary").textContent, summary);
+            const description = doc.getElementById("donationImportDescription").textContent;
+            assert.equal(description.includes("별도 표시"), includeUnknown);
+            if (includeUnknown && !imported.length)
+                assert.match(doc.getElementById("activityList").textContent, /상세 없음/);
+        });
+    }
+});
+
 test("donation import reads complete monthly pages, retains empty text, and preserves genuine identical purchases", async () => {
     const calls = [],
         progress = [];

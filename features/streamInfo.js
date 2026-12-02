@@ -728,6 +728,7 @@
     async function copyDiagnostics(event) {
         if (!event.isTrusted) return;
         const button = event.currentTarget;
+        if (button.getAttribute("aria-busy") === "true") return;
         const region = panel;
         const text = diagnosticText();
         const target = video;
@@ -735,11 +736,13 @@
         const broadcast = liveId;
         const ad = isAdvertisement();
         if (!text) return;
-        region.querySelector("textarea")?.remove();
+        button.setAttribute("aria-busy", "true");
+        button.textContent = "진단 복사";
+        region.querySelector("[data-bcsi-copy-fallback]")?.remove();
         try {
             await navigator.clipboard.writeText(text);
             if (panel === region) button.textContent = "복사됨";
-        } catch {
+        } catch (error) {
             if (
                 panel !== region ||
                 panelRoute !== location.pathname ||
@@ -749,14 +752,26 @@
                 isAdvertisement() !== ad
             )
                 return;
+            const fallback = document.createElement("div");
+            fallback.dataset.bcsiCopyFallback = "";
+            const help = document.createElement("p");
+            help.id = `${ID}-copy-help`;
+            help.textContent =
+                error?.name === "NotAllowedError"
+                    ? "브라우저가 자동 복사를 허용하지 않았어요. 선택된 내용을 Ctrl+C(맥은 ⌘C)로 복사해 주세요."
+                    : "자동 복사에 실패했어요. 선택된 내용을 Ctrl+C(맥은 ⌘C)로 복사해 주세요.";
             const field = document.createElement("textarea");
             field.readOnly = true;
             field.rows = 7;
             field.setAttribute("aria-label", "직접 복사할 스트림 진단");
+            field.setAttribute("aria-describedby", help.id);
             field.value = text;
-            region.querySelector("header").after(field);
+            fallback.append(help, field);
+            region.querySelector("header").after(fallback);
             field.focus();
             field.select();
+        } finally {
+            button.removeAttribute("aria-busy");
         }
     }
 
@@ -972,6 +987,7 @@
 #${ID}{position:absolute;z-index:var(--bct-z-player-panel);inset-block-start:8px;inset-inline-end:8px;box-sizing:border-box;inline-size:400px;max-inline-size:calc(100% - 16px);max-block-size:calc(100% - 64px);overflow:auto;overscroll-behavior:contain;padding:0 16px 16px;border:1px solid var(--bct-border);border-radius:var(--bct-radius-lg);background:var(--bct-surface);color:var(--bct-text);font:13px/1.5 var(--bct-font);box-shadow:var(--bct-shadow);cursor:auto;user-select:text;--bcsi-delay:var(--bct-brand-text);--bcsi-buffer:var(--bct-text-muted)}
 #${ID} header{position:sticky;inset-block-start:0;z-index:1;background:inherit;display:flex;align-items:center;justify-content:space-between;gap:12px;padding-block:12px}#${ID} strong{font-size:15px;font-weight:700}
 #${ID} header strong{margin-inline-end:auto}#${ID} textarea{box-sizing:border-box;width:100%;font:inherit;color:inherit;background:var(--bct-surface);border:1px solid var(--bct-border)}
+#${ID}-copy-help{margin:0 0 8px;overflow-wrap:anywhere}
 #${ID} button{background:transparent;color:inherit;border:1px solid var(--bct-border-strong);border-radius:var(--bct-radius-md);min-height:32px;padding:4px 10px;font:inherit;cursor:pointer}
 #${ID} .bcsi-close{display:inline-grid;place-items:center;flex:none;min-height:28px;height:28px;width:28px;padding:0;border:0;border-radius:var(--bct-radius-sm)}
 #${ID} button:hover{background:var(--bct-hover)}

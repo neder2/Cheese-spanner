@@ -230,23 +230,34 @@
             watchedSeconds: integer(value.watchedSeconds, ctx),
             dailySeconds: daily(value.dailySeconds, ctx),
         };
-        if (
-            out.id !== out.id.trim() ||
-            out.leftAt < out.enteredAt ||
-            out.watchedSeconds > Math.ceil((out.leftAt - out.enteredAt) / 1000)
-        )
-            fail();
+        if (out.id !== out.id.trim() || out.leftAt < out.enteredAt) fail();
+        let exceedsWallTime = out.watchedSeconds > Math.ceil((out.leftAt - out.enteredAt) / 1000);
         for (const [date, seconds] of Object.entries(out.dailySeconds)) {
             if (seconds > 0 && (date < kstDate(out.enteredAt) || date > kstDate(out.leftAt))) fail();
             const start = dateStart(date, ctx);
             const available = Math.max(0, Math.min(out.leftAt, start + DAY_MS) - Math.max(out.enteredAt, start));
-            if (seconds > Math.ceil(available / 1000) + 1) fail();
+            if (seconds > Math.ceil(available / 1000) + 1) exceedsWallTime = true;
         }
         // The collector floors the session total and rounds each positive day's total independently.
         // For n represented days, sum(round(day)) - floor(sum(day)) cannot exceed ceil(n / 2).
         const positiveDailySeconds = Object.values(out.dailySeconds).filter((seconds) => seconds > 0);
         const dailyTotal = positiveDailySeconds.reduce((sum, seconds) => safeAdd(sum, seconds), 0);
-        if (dailyTotal - out.watchedSeconds > Math.ceil(positiveDailySeconds.length / 2)) fail();
+        const rounding = Math.ceil(positiveDailySeconds.length / 2);
+        if (dailyTotal - out.watchedSeconds > rounding) fail();
+        // A clock rollback compresses wall times but the collector measures play on a monotonic clock.
+        // Accept that excess only when bounded KST day totals independently account for the elapsed amount.
+        if (exceedsWallTime) {
+            const dayCount =
+                Math.floor((out.leftAt + KST_OFFSET_MS) / DAY_MS) -
+                Math.floor((out.enteredAt + KST_OFFSET_MS) / DAY_MS) +
+                1;
+            if (
+                positiveDailySeconds.some((seconds) => seconds > DAY_MS / 1000) ||
+                out.watchedSeconds > dayCount * (DAY_MS / 1000) ||
+                out.watchedSeconds - dailyTotal > rounding
+            )
+                fail();
+        }
         if (typeof value.closed !== "boolean") fail();
         spend(ctx, value.closed ? 4 : 5);
         if (retired) {

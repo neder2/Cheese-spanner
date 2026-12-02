@@ -423,17 +423,16 @@ test("video search mirrors the native pill font and colors while the comment pan
     assert.equal(declaration(rules, ".bcvs-comment-tooltip", "background"), "var(--bct-surface)");
 });
 
-test("monthly calendar uses the CHZZK Sandoll font while the profile widget inherits its host font", async (t) => {
+test("the monthly broadcast badge and calendar use the CHZZK Sandoll font", async (t) => {
     const page = await loadMonthlyPage(t);
     const widget = await waitFor(() => page.document.getElementById("cheese-spanner-monthly-broadcast-time"));
     const { rules } = assertSharedThemeContract(page.document, MONTHLY_STYLE_ID);
     assertSmallTextTokens(rules);
 
-    assert.equal(declaration(rules, "#cheese-spanner-monthly-broadcast-time", "font-family"), "inherit");
-    assert.equal(
-        declaration(rules, "#cheese-spanner-monthly-broadcast-time .bcmb-calendar", "font-family"),
-        '"Sandoll Nemony2", "Sandoll Nemony", "Apple SD Gothic Neo", "Apple SD Gothic NEO", "Malgun Gothic", "맑은 고딕", sans-serif'
-    );
+    const chzzkFont =
+        '"Sandoll Nemony2", "Sandoll Nemony", "Apple SD Gothic Neo", "Apple SD Gothic NEO", "Malgun Gothic", "맑은 고딕", sans-serif';
+    assert.equal(declaration(rules, "#cheese-spanner-monthly-broadcast-time", "font-family"), chzzkFont);
+    assert.equal(declaration(rules, "#cheese-spanner-monthly-broadcast-time .bcmb-calendar", "font-family"), chzzkFont);
     assert.equal(
         declaration(rules, "#cheese-spanner-monthly-broadcast-time .bcmb-calendar", "background"),
         "var(--bct-surface)"

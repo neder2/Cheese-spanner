@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createCategoryUI, category, state, settle, CATEGORY_KEY } = require("./helpers/category-exclusions-ui.js");
+const { dispatchTrusted } = require("./helpers/extension-page-fixture.js");
 const {
     createCategoryExclusionsStorage,
     createCategoryExclusionsWorker,
@@ -182,14 +183,23 @@ test("search composition, empty input and close cancel only search work without 
     input.value = "페이지가 입력한 검색어";
     input.dispatchEvent(new ui.window.Event("input", { bubbles: true }));
     assert.equal(ui.timers.size, 0);
-    ui.input("가", "compositionstart");
-    ui.input("게임");
+    ui.input("", "compositionstart");
     assert.equal(ui.timers.size, 0);
+    ui.input("게");
+    const firstTimer = [...ui.timers.keys()][0];
+    assert.ok(ui.timers.has(firstTimer));
+    ui.input("게임");
+    assert.equal(ui.timers.has(firstTimer), false);
+    assert.equal(ui.timers.size, 1, "only the latest edit waits for the search debounce");
     assert.equal(ui.searches.length, 0);
     assert.equal(ui.window.document.querySelector("[data-category-summary-remove]").disabled, false);
-    ui.input("게임", "compositionend");
     ui.runDelay();
     const pending = ui.searches[0];
+    assert.equal(new URL(pending.url).searchParams.get("keyword"), "게임");
+    ui.input("게임", "compositionend");
+    ui.input("게임");
+    assert.equal(ui.timers.size, 0, "confirming the same text does not restart its lookup");
+    assert.equal(pending.signal.aborted, false);
     assert.match(menu.querySelector("[data-category-search-status]").textContent, /카테고리 검색 중/);
     ui.input("");
     assert.equal(pending.signal.aborted, true);
@@ -206,6 +216,39 @@ test("search composition, empty input and close cancel only search work without 
     ui.open();
     assert.equal(menu.querySelector("[data-category-search]").value, "");
     assert.equal(ui.searches.length, 1);
+});
+
+test("a composing Hangul query offers selectable categories and the next separate Enter saves the typed tag", async (t) => {
+    const ui = await createCategoryUI(t);
+    const menu = ui.open();
+    const input = ui.input("", "compositionstart");
+    const game = category("GAME", "MapleStory", "메이플스토리");
+    input.value = "메이플";
+    dispatchTrusted(input, new ui.window.InputEvent("input", { bubbles: true, isComposing: true }));
+    ui.runDelay();
+    ui.searches[0].resolve(result([game]));
+    await settle();
+    const button = menu.querySelector('button[aria-label="메이플스토리 제외"]');
+    ui.trustedClick(button);
+    await settle();
+    assert.deepEqual(ui.worker.storage.local[CATEGORY_KEY].categories, [game]);
+
+    ui.input("검증용태그");
+    ui.trustedKey(input, "Enter", { isComposing: true, keyCode: 229 });
+    // Chromium can deliver the final composition event without the trusted flag.
+    input.value = "다른 값";
+    input.dispatchEvent(new ui.window.CompositionEvent("compositionend", { bubbles: true }));
+    ui.trustedKey(input, "Enter");
+    await settle();
+    assert.equal(ui.worker.storage.local[CATEGORY_KEY].categories.length, 1);
+    dispatchTrusted(input, new ui.window.KeyboardEvent("keyup", { key: "Enter", bubbles: true }));
+    ui.trustedKey(input, "Enter");
+    await settle();
+    assert.deepEqual(ui.worker.storage.local[CATEGORY_KEY].categories, [
+        game,
+        category("CHEESE_SPANNER_TAG", "검증용태그", "검증용태그"),
+    ]);
+    assert.equal(input.value, "");
 });
 
 test("category search distinguishes empty results, malformed response and timeout; the same input can retry", async (t) => {

@@ -1430,7 +1430,7 @@ async function resolveActivityReplay(entry, firstVideoNo, at) {
             videoNo: no,
             liveOpenDate: open,
             liveEndDate: pickString(raw.liveEndDate, raw.liveCloseDate),
-            duration: raw.duration,
+            duration: typeof raw.duration === "string" ? Number(raw.duration) : raw.duration,
             nextVideo: raw.nextVideo,
             newerVideoNo: normalizeChzzkVideoNo(raw.prevVideo?.videoNo),
         };
@@ -2239,11 +2239,11 @@ function getDonationView() {
     const rows = [];
     const groups = new Map();
     const cutoffs = new Map();
-    let incomplete = false;
-    const add = (id, count, amount) => {
-        const total = groups.get(id) || { count: 0, amount: 0 };
-        total.count += Number.isSafeInteger(count) && count > 0 ? count : 0;
-        total.amount += Number.isSafeInteger(amount) && amount > 0 ? amount : 0;
+    const emptyTotals = { count: 0, amount: 0, unknownCount: 0, unknownAmount: 0 };
+    const add = (id, count, amount, unknown = false) => {
+        const total = groups.get(id) || { ...emptyTotals };
+        total[unknown ? "unknownCount" : "count"] += Number.isSafeInteger(count) && count > 0 ? count : 0;
+        total[unknown ? "unknownAmount" : "amount"] += Number.isSafeInteger(amount) && amount > 0 ? amount : 0;
         groups.set(id, total);
     };
     for (const [month, imported] of Object.entries(importedDonations?.months || {})) {
@@ -2272,11 +2272,15 @@ function getDonationView() {
                 cutoff !== undefined &&
                 activity.at <= cutoff &&
                 String(activity.id || "").startsWith(`${importedDonations.owner}:`);
-            if (covered) continue;
-            rows.push({ ...activity, entry, channelId: entry.channelId, channelName: entry.channelName });
-            const daily = retained.get(date) || { count: 0, amount: 0 };
-            daily.count++;
-            daily.amount += activity.amount;
+            const daily = retained.get(date) || { count: 0, amount: 0, coveredCount: 0, coveredAmount: 0 };
+            if (covered) {
+                daily.coveredCount++;
+                daily.coveredAmount += activity.amount;
+            } else {
+                rows.push({ ...activity, entry, channelId: entry.channelId, channelName: entry.channelName });
+                daily.count++;
+                daily.amount += activity.amount;
+            }
             retained.set(date, daily);
         }
         for (const [date, daily] of Object.entries(entry.activityDaily || {})) {
@@ -2288,21 +2292,27 @@ function getDonationView() {
             } else {
                 const current = retained.get(date);
                 if (current) add(id, current.count, current.amount);
-                if (
-                    day.endMs > cutoff &&
-                    entry.activityCutoffAt > cutoff &&
-                    daily.donationCount > (current?.count || 0)
-                )
-                    incomplete = true;
+                const missingCount = daily.donationCount - (current?.count || 0) - (current?.coveredCount || 0);
+                if (missingCount <= 0) continue;
+                // Even an empty purchase month is authoritative for its owner. A profile aggregate
+                // without details cannot tell which account made the donations or when that day.
+                const missingAmount = daily.donationCheese - (current?.amount || 0) - (current?.coveredAmount || 0);
+                add(id, missingCount, missingAmount, true);
             }
         }
     }
     rows.sort((a, b) => b.at - a.at);
-    const totals = Array.from(groups.values()).reduce(
-        (sum, group) => ({ count: sum.count + group.count, amount: sum.amount + group.amount }),
-        { count: 0, amount: 0 }
-    );
-    return { rows, groups, incomplete, ...totals };
+    const totals = { ...emptyTotals };
+    for (const group of groups.values()) {
+        for (const key of Object.keys(totals)) totals[key] += group[key];
+    }
+    return { rows, groups, ...totals };
+}
+
+function formatDonationTotals({ amount, count, unknownAmount, unknownCount }) {
+    const summary = `내 후원 ${amount.toLocaleString()}치즈 (${count.toLocaleString()}회)`;
+    if (!unknownCount) return summary;
+    return `${summary} · 계정 미확인 실시간 집계 ${unknownAmount.toLocaleString()}치즈 (${unknownCount.toLocaleString()}회)`;
 }
 
 function renderRanking(donations) {
@@ -2351,8 +2361,7 @@ function renderRanking(donations) {
         const meta = [`${group.count}개 방송`];
         if (group.chatCount) meta.push(`내 채팅 ${group.chatCount.toLocaleString()}개`);
         const donated = donations.groups.get(group.id);
-        if (donated?.count)
-            meta.push(`내 후원 ${donated.amount.toLocaleString()}치즈 (${donated.count.toLocaleString()}회)`);
+        if (donated?.count || donated?.unknownCount) meta.push(formatDonationTotals(donated));
         appendText(copy, "history-activity-meta", meta.join(" · "));
         item.appendChild(copy);
         appendText(item, "history-ranking-time", formatDuration(group.seconds));
@@ -2418,10 +2427,10 @@ function renderActivity(donations) {
     const bounds = getHistoryScopeBounds();
     const isDonation = activityTypeEl.value === "donation";
     if (isDonation) {
-        document.getElementById("donationImportDescription").textContent = donations.incomplete
-            ? "갱신 이후 정리된 후원 상세 기록은 합계에서 빠질 수 있음. ‘후원 내역 갱신’으로 확인."
+        document.getElementById("donationImportDescription").textContent = donations.unknownCount
+            ? "상세가 정리된 실시간 집계는 계정과 중복 여부를 확인할 수 없어 별도 표시."
             : "갱신한 내역과 이후 새 후원을 중복 없이 표시. 채널명으로 검색 가능.";
-        activitySummaryEl.textContent = `내 후원 ${donations.amount.toLocaleString()}치즈 (${donations.count.toLocaleString()}회)`;
+        activitySummaryEl.textContent = formatDonationTotals(donations);
         const fragment = document.createDocumentFragment();
         appendActivityRows(
             fragment,
@@ -2438,7 +2447,10 @@ function renderActivity(donations) {
         if (!donations.rows.length) {
             const empty = document.createElement("li");
             empty.className = "history-empty";
-            empty.textContent = "이 조건에 보관된 후원 없음. ‘후원 내역 갱신’으로 확인.";
+            empty.textContent =
+                donations.count || donations.unknownCount
+                    ? "이 조건에 보관된 후원 상세 없음."
+                    : "이 조건에 보관된 후원 없음. ‘후원 내역 갱신’으로 확인.";
             fragment.appendChild(empty);
         }
         activityListEl.replaceChildren(fragment);
@@ -2454,7 +2466,7 @@ function renderActivity(donations) {
         },
         { chatCount: 0, donationCount: 0, donationCheese: 0 }
     );
-    activitySummaryEl.textContent = `수집된 내 채팅 ${totals.chatCount.toLocaleString()}개 · 내 후원 ${donations.amount.toLocaleString()}치즈 (${donations.count.toLocaleString()}회)`;
+    activitySummaryEl.textContent = `수집된 내 채팅 ${totals.chatCount.toLocaleString()}개 · ${formatDonationTotals(donations)}`;
     const rows = matching
         .flatMap((entry) =>
             getEntryActivitiesForScope(entry, activityTypeEl.value, bounds).map((activity) => ({ entry, activity }))

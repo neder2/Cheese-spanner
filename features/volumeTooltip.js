@@ -351,6 +351,7 @@
         isPlaybackRoute,
         isVisible,
         mutationMatchesSelector,
+        isVideoInPictureInPicture,
         onReady,
         runtimeSendMessage,
         startPageChangeDetection,
@@ -378,7 +379,11 @@
     const scheduleSync = createThrottledDomSync(syncState, 240);
     const auxiliaryTarget = () =>
         CheeseSpanner.vodMultiview?.getAuxiliaries().find(({ index }) => index === auxiliaryIndex);
-    const targetVideo = () => (auxiliary ? auxiliaryTarget()?.video : getMainVideoElement?.());
+    function targetVideo() {
+        if (auxiliary) return auxiliaryTarget()?.video;
+        if (activeVideo && isVideoInPictureInPicture(activeVideo)) return activeVideo;
+        return getMainVideoElement?.();
+    }
 
     function featureEnabled() {
         return Boolean(featureOptions.audioCompressorEnabled && (!auxiliary || featureOptions.vodMultiviewEnabled));
@@ -1077,7 +1082,7 @@
             return;
         }
         ensureButton();
-        if (!isPlaybackRoute()) {
+        if (!isPlaybackRoute() && (auxiliary || !graphs.has(video) || !isVideoInPictureInPicture(video))) {
             bypassActiveGraph();
             return;
         }
@@ -1116,7 +1121,16 @@
     function installRuntime() {
         if (runtimeInstalled) return;
         runtimeInstalled = true;
-        if (!removePageChangeDetection) removePageChangeDetection = startPageChangeDetection(syncState);
+        if (!removePageChangeDetection) {
+            removePageChangeDetection = startPageChangeDetection(() => {
+                if (isPlaybackRoute()) syncState();
+                else {
+                    removeButton();
+                    // The same video gets its PiP class after the route notification.
+                    scheduleSync();
+                }
+            });
+        }
         window.addEventListener("pagehide", handlePageHide, true);
         window.addEventListener("pageshow", handlePageShow, true);
         createMutationObserverSync({

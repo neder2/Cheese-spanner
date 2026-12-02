@@ -135,7 +135,6 @@
         // 일반 라이브·다시보기의 채팅 열 위치. 기본은 치지직 원래 배치(오른쪽)예요.
         chatPosition: { kind: "choice", values: ["right", "left"], default: "right" },
         chatTimestampEnabled: { kind: "bool", default: false, feature: true },
-        timeMachineChatEnabled: { kind: "bool", default: false, feature: true },
         vodChatTimestampEnabled: { kind: "bool", default: false, feature: true },
         // 로그인 계정의 작성자 해시로만 비교해요. 계정 해시는 저장하지 않아요(features/vodOwnChat.js).
         vodOwnChatHighlightEnabled: { kind: "bool", default: true, feature: true },
@@ -169,7 +168,7 @@
         videoSearchMaxPages: { kind: "int", default: 80, min: 1, max: 200 },
         videoSearchRenderBatchSize: { kind: "int", default: 80, min: 10, max: 300 },
         videoSearchCommentDelayMs: { kind: "int", default: 1000, min: 0, max: 5000 },
-        videoSearchCommentMaxVideos: { kind: "int", default: 60, min: 1, max: 200 },
+        videoSearchCommentMaxVideos: { kind: "int", default: 60, min: 1 },
         videoSearchCommentMaxPagesPerVideo: { kind: "int", default: 1, min: 1, max: 3 },
         categoryToolsEnabled: { kind: "bool", default: true, feature: true },
         globalLiveCountEnabled: { kind: "bool", default: false, feature: true },
@@ -317,7 +316,7 @@
     let optionsChangeListenerInstalled = false;
     const optionListeners = new Set();
 
-    function normalizeInteger(value, fallback, min, max) {
+    function normalizeInteger(value, fallback, min, max = Infinity) {
         const parsed = Number(value);
         if (!Number.isFinite(parsed)) return fallback;
         return Math.min(Math.max(Math.round(parsed), min), max);

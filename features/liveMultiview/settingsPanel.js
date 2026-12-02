@@ -1146,7 +1146,8 @@
             moveStatus.setAttribute("data-bcmv-move-status", "");
             moveStatus.setAttribute("role", "status");
             panel.append(moveStatus);
-            panel.append(el("h4", "bcmv-section-title", "화면 배치"), option, actions, presetSection());
+            panel.append(el("h4", "bcmv-section-title", "화면 배치"), option, actions);
+            if (!globalThis.chrome?.extension?.inIncognitoContext) panel.append(presetSection());
             for (const player of players.values()) updatePlayer(player);
             const status = el("p", "bcmv-notice", message);
             status.setAttribute("data-bcmv-notice", "");

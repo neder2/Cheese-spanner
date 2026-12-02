@@ -1907,18 +1907,55 @@ test("common interval jump seeks the owned main once and preserves pause, rate a
     f.main.volume = 0.35;
     f.main.muted = false;
     const button = timeline.querySelector(".bcvm-timeline-jump");
-    assert.equal(button.disabled, false);
+    assert.equal(button.getAttribute("aria-disabled"), "false");
+    const seekCommands = [];
+    f.document.addEventListener("cheese-spanner:vod-multiview:command", ({ detail }) => {
+        if (detail.action === "seek") seekCommands.push(detail.at);
+    });
+    button.focus();
     button.click();
     assert.deepEqual(f.main.seeks, [30]);
     assert.equal(f.main.paused, true);
     assert.equal(f.main.state.playbackRate, 1.5);
     assert.equal(f.main.volume, 0.35);
     assert.equal(f.main.muted, false);
-    assert.equal(button.disabled, true, "a pending native seek disables another jump");
+    assert.equal(button.getAttribute("aria-disabled"), "true");
+    assert.equal(button.disabled, false, "the pending button remains keyboard focusable");
+    assert.equal(f.document.activeElement, button);
+    button.click();
+    assert.equal(seekCommands.length, 1, "a pending native seek prevents a second jump command");
     f.main.seeked();
     assert.equal(timeline.querySelector(".bcvm-timeline-now").textContent, "현재 20:00:30");
-    assert.equal(button.disabled, false);
+    assert.equal(button.getAttribute("aria-disabled"), "false");
+    assert.equal(f.document.activeElement, button);
     assert.equal(f.main.playCalls, 0);
+});
+
+test("a common interval jump takes precedence over a previous comment timestamp", async (t) => {
+    const f = fixture(t);
+    f.apply(true);
+    f.open();
+    f.add(2);
+    await flush();
+    const timeline = f.document.querySelector(TIMELINE);
+    await toggleTimeline(timeline);
+    f.files(["features/autoQualityPage.js"]);
+    f.document.documentElement.setAttribute(QUALITY_STATE_ATTR, '{"enabled":true,"quality":"1080p"}');
+    f.w.dispatchEvent(new f.w.Event(QUALITY_STATE_EVENT));
+
+    const comment = f.document.createElement("button");
+    comment.textContent = "01:15";
+    f.document.body.append(comment);
+    comment.addEventListener("click", () => f.move(75));
+    comment.click();
+    assert.equal(f.main.video.currentTime, 75);
+
+    timeline.querySelector(".bcvm-timeline-jump").click();
+    f.main.seeked();
+    assert.equal(f.main.video.currentTime, 30);
+    // The first delayed comment seek runs 500 ms after the original click.
+    await new Promise((resolve) => setTimeout(resolve, 620));
+    assert.equal(f.main.video.currentTime, 30);
 });
 
 test("the last frame of the main replay still permits a jump to the shared interval", async (t) => {
@@ -1934,7 +1971,7 @@ test("the last frame of the main replay still permits a jump to the shared inter
     f.move(120);
     f.main.emit("ended");
     const jump = timeline.querySelector(".bcvm-timeline-jump");
-    assert.equal(jump.disabled, false);
+    assert.equal(jump.getAttribute("aria-disabled"), "false");
     assert.match(timeline.querySelector(".bcvm-timeline-now").textContent, /20:02:00/);
     jump.click();
     assert.deepEqual(f.main.seeks, [30]);
@@ -2048,18 +2085,18 @@ test("timeline distinguishes disjoint and unverified ranges and updates after re
     const timeline = f.document.querySelector(TIMELINE);
     await toggleTimeline(timeline);
     assert.match(timeline.textContent, /함께 겹치는 구간은 없습니다/);
-    assert.equal(timeline.querySelector(".bcvm-timeline-jump").disabled, true);
+    assert.equal(timeline.querySelector(".bcvm-timeline-jump").getAttribute("aria-disabled"), "true");
     assert.equal(timeline.querySelectorAll(".bcvm-timeline-overlap").length, 0);
     f.remove();
     assert.equal(timeline.querySelectorAll(".bcvm-timeline-point").length, 4);
     assert.equal(timeline.querySelectorAll(".bcvm-timeline-track").length, 1);
-    assert.equal(timeline.querySelector(".bcvm-timeline-jump").disabled, false);
+    assert.equal(timeline.querySelector(".bcvm-timeline-jump").getAttribute("aria-disabled"), "false");
     f.responses.set(4, detail(4, { liveOpenDate: null }));
     f.add(4);
     await flush();
     assert.equal(timeline.querySelectorAll(".bcvm-timeline-point").length, 4);
     assert.equal(timeline.querySelector('[data-video-no="4"]'), null);
-    assert.equal(timeline.querySelector(".bcvm-timeline-jump").disabled, true);
+    assert.equal(timeline.querySelector(".bcvm-timeline-jump").getAttribute("aria-disabled"), "true");
     assert.match(timeline.textContent, /방송 시각이 확인된 영상부터/);
     assert.ok(!timeline.innerHTML.includes("NaN"));
     assert.deepEqual(f.main.seeks, []);
@@ -2174,7 +2211,7 @@ test("closed timeline metadata cannot recreate rows after navigation", async (t)
     f.add(2);
     const timeline = f.document.querySelector(TIMELINE);
     await toggleTimeline(timeline);
-    assert.equal(timeline.querySelector(".bcvm-timeline-jump").disabled, true);
+    assert.equal(timeline.querySelector(".bcvm-timeline-jump").getAttribute("aria-disabled"), "true");
     assert.ok(!timeline.innerHTML.includes("NaN"));
     f.w.history.pushState({}, "", "/");
     await flush();

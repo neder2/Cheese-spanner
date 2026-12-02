@@ -1,8 +1,8 @@
 /**
- * features/sidebarCustomization.js — 치지직 사이드바의 치즈팜 메뉴와 팔로잉 채널 고정을 관리한다.
+ * features/sidebarCustomization.js — 치지직 사이드바의 배너 숨김과 팔로잉 채널 고정을 관리한다.
  *
  * 동작 위치: isolated world, chzzk.naver.com 전역의 #sidebar.
- * 하는 일: 옵션에 따라 사이드바의 /cheezefarm 메뉴와 선택한 구역을 숨기고, 팔로잉 새로고침 버튼 왼쪽에 고정
+ * 하는 일: 옵션에 따라 사이드바의 치즈팜·N커넥트 배너와 선택한 구역을 숨기고, 팔로잉 새로고침 버튼 왼쪽에 고정
  *   모드 토글을 붙인다. 고정된 채널명 옆에 상태 핀을 표시하고, 고정 모드에서 채널을 선택해 저장한다.
  *   CSS order로 고정 라이브는 최상단, 고정 오프라인은 오프라인 그룹 상단에 배치한다. 옵션을 켜면
  *   고정 오프라인도 최상단에 모은다. 접힌 목록의 네이티브 상위 5개 밖에 고정 채널이 있으면 치지직이
@@ -44,7 +44,10 @@
     const MAX_PIN_WRITE_ATTEMPTS = 3;
     const STYLE_ID = "cheese-spanner-sidebar-customization-style";
     const MODE_BUTTON_ID = "cheese-spanner-following-pin-mode";
-    const CHEESE_HIDDEN_ATTR = "data-bcsf-cheese-hidden";
+    const BANNERS_HIDDEN_ATTR = "data-bcsf-banners-hidden";
+    // 2026-11-29 치지직 홈에서 펼친 배너와 접힌 아이콘의 링크가 같음을 확인했다.
+    const BANNER_LINK_SELECTOR =
+        'a:is([href="/cheezefarm"], [href^="https://ncon.nexon.com?web_referer_service=chzzk"][href$="web_referer_session=side_bar"])';
     const SECTION_HIDDEN_ATTR = "data-bcsf-section-hidden";
     const OFFLINE_HIDDEN_ATTR = "data-bcsf-offline-hidden";
     const SECTION_OPTIONS = new Map([
@@ -101,8 +104,8 @@
 #sidebar [${SECTION_HIDDEN_ATTR}="1"]{
   display:none!important;
 }
-html[${CHEESE_HIDDEN_ATTR}="1"] #sidebar li:has(a[href="/cheezefarm"]),
-html[${CHEESE_HIDDEN_ATTR}="1"] #sidebar a[href="/cheezefarm"]{
+html[${BANNERS_HIDDEN_ATTR}] #sidebar li:has(${BANNER_LINK_SELECTOR}),
+html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
   display:none!important;
 }
 #sidebar [${LIST_ATTR}="1"]{
@@ -686,12 +689,9 @@ html[${CHEESE_HIDDEN_ATTR}="1"] #sidebar a[href="/cheezefarm"]{
         hiddenSections.clear();
     }
 
-    function applyCheeseFarmOption() {
-        if (featureOptions.sidebarCheeseFarmHidden) {
-            document.documentElement.setAttribute(CHEESE_HIDDEN_ATTR, "1");
-        } else {
-            document.documentElement.removeAttribute(CHEESE_HIDDEN_ATTR);
-        }
+    function applyBannerOption() {
+        // 기존 치즈팜 숨김 설정을 통합 옵션에 이어서 사용한다.
+        document.documentElement.toggleAttribute(BANNERS_HIDDEN_ATTR, featureOptions.sidebarCheeseFarmHidden);
     }
 
     function parseChannelHref(href) {
@@ -1424,7 +1424,7 @@ html[${CHEESE_HIDDEN_ATTR}="1"] #sidebar a[href="/cheezefarm"]{
 
     function applyOptions(options) {
         featureOptions = options;
-        applyCheeseFarmOption();
+        applyBannerOption();
         applySectionOptions();
         if (!featureOptions.followingPinEnabled) {
             pinModeEnabled = false;

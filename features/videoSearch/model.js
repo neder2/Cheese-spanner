@@ -7,14 +7,14 @@
     }
 
     function extractVideos(json) {
-        const content = json?.content ?? json;
-        const arr = pickArray(content);
+        const arr = Array.isArray(json) ? json : pickArray(json?.content ?? json);
         if (!arr) return [];
         return arr
             .map((v) => {
                 const videoNo = pickChzzkVideoNo(v);
+                if (!videoNo) return null;
                 const title = v.videoTitle ?? v.title ?? v.subject ?? "";
-                if (!videoNo || !title) return null;
+                if (!title) return null;
                 const readCount = v.readCount ?? v.videoReadCount ?? v.viewCount ?? null;
                 const readCountNumber =
                     readCount === null || readCount === undefined || readCount === "" ? null : Number(readCount);
@@ -32,6 +32,7 @@
                     watchTimeline: v.watchTimeline || null,
                     progressRatio: getWatchProgressRatio(v.watchTimeline, v.duration),
                     type: v.videoType || v.type || "",
+                    tags: Array.isArray(v.tags) ? v.tags.filter((tag) => typeof tag === "string" && tag.trim()) : [],
                     commentActive: v.commentActive !== false,
                     commentTexts: [],
                     commentNorm: "",
@@ -43,22 +44,24 @@
             .filter(Boolean);
     }
 
+    // A later page can hide a previously indexed BEST comment. Keep identities until the scan finishes.
+    function indexCommentRows(rows, index) {
+        root.utils.forEachChzzkComment(rows, (comment) => {
+            const id = String(comment.commentId ?? "");
+            if (comment.deleted === true || comment.hideByCleanBot === true) {
+                if (id) index.set(id, null);
+            } else if (typeof comment.content === "string" && (!id || !index.has(id))) {
+                index.set(id || Symbol(), comment.content);
+            }
+        });
+    }
+
     function collectCommentTexts(value, out = []) {
-        if (!value) return out;
-        if (Array.isArray(value)) {
-            for (const item of value) collectCommentTexts(item, out);
-            return out;
+        const index = new Map();
+        indexCommentRows(value, index);
+        for (const text of index.values()) {
+            if (text !== null) out.push(text);
         }
-        if (typeof value !== "object") return out;
-
-        const comment = value.comment;
-        if (comment && typeof comment === "object" && typeof comment.content === "string") {
-            out.push(comment.content);
-        } else if (typeof value.content === "string" && value.commentType) {
-            out.push(value.content);
-        }
-
-        if (Array.isArray(value.replyComments)) collectCommentTexts(value.replyComments, out);
         return out;
     }
 
@@ -87,10 +90,7 @@
     }
 
     function extractCommentTexts(content) {
-        const texts = [];
-        collectCommentTexts(content?.bestComments, texts);
-        collectCommentTexts(content?.comments?.data, texts);
-        return uniqueCommentTexts(texts);
+        return uniqueCommentTexts(collectCommentTexts([content?.bestComments, content?.comments?.data]));
     }
 
     function filterVideosByNormalizedQuery(videos, normalizedQuery, { includeComments = true } = {}) {
@@ -219,6 +219,7 @@
         pickPublishDate,
         extractVideos,
         collectCommentTexts,
+        indexCommentRows,
         cleanCommentText,
         uniqueCommentTexts,
         extractCommentTexts,

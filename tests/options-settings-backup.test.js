@@ -115,6 +115,29 @@ const fileValue = {
     local: {},
 };
 
+test("a settings export that fits the byte limit round-trips without indentation overhead", async (t) => {
+    const h = await setup(t);
+    const catalog = h.dom.window.CheeseSpannerSettingsBackup;
+    const registered = {
+        channelId: "a".repeat(32),
+        channelName: "등록 채널",
+        notify: true,
+        autoOpen: false,
+        channelImageUrl: "https://nng-phinf.pstatic.net/",
+    };
+    const backup = { ...fileValue, local: { liveStartChannels: [registered] } };
+    registered.channelImageUrl += "a".repeat(catalog.MAX_FILE_BYTES - Buffer.byteLength(JSON.stringify(backup)));
+    assert.ok(Buffer.byteLength(JSON.stringify(backup, null, 2)) > catalog.MAX_FILE_BYTES);
+    h.replies.push({ ok: true, backup, omitted: [] });
+    h.document.getElementById("exportSettingsFile").click();
+    await waitForCondition(() => h.downloads[0]?.name);
+    const blob = h.downloads[0].blob;
+    assert.equal(blob.size, catalog.MAX_FILE_BYTES);
+    const parsed = catalog.parseBackup(await blob.text());
+    assert.ok(parsed.ok);
+    assert.deepEqual(plain(parsed.backup), backup);
+});
+
 test("export downloads the worker's file and import shows a preview before any write", async (t) => {
     const h = await setup(t);
     h.replies.push({ ok: true, backup: { ...fileValue, createdAt: Date.UTC(2026, 9, 8, 3, 4) }, omitted: [] });

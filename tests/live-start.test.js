@@ -438,6 +438,19 @@ test("fast wait respects Retry-After and coalesces repeated alarms, including af
     assert.equal(wake.notifications.length, 1);
 });
 
+test("fast wait honors a service-unavailable response's retry deadline", async () => {
+    const m = monitor();
+    await flush();
+    await m.send("start-wait", { channelId: CHANNEL });
+    m.setFetch(() => new Response("", { status: 503, headers: { "Retry-After": "300" } }));
+    await m.fastTick();
+    const requests = m.requests.length;
+    await m.fastTick(299999);
+    assert.equal(m.requests.length, requests);
+    await m.fastTick(1);
+    assert.equal(m.requests.length, requests + 1);
+});
+
 test("fast wait expires, cancels on browser restart or loss of rules, and ignores late results after stopping", async () => {
     const m = monitor();
     await flush();
@@ -497,6 +510,25 @@ test("a discarded waiting tab is loaded again for a new broadcast instead of con
     assert.equal(m.opened.length, 0, "no duplicate tab");
     assert.deepEqual(m.reloaded, [7]);
     assert.equal(m.focused.length, 0, "background auto-entry does not take focus");
+});
+
+test("automatic entry and notification clicks reuse the simple player but not a chat-only tab", async () => {
+    const url = `https://chzzk.naver.com/live/${CHANNEL}`;
+    const m = monitor({
+        tabs: [
+            { id: 6, windowId: 1, url: url + "/chat" },
+            { id: 7, windowId: 2, url: url + "/simple/?from=following#player" },
+        ],
+    });
+    await flush();
+    m.setResponse(snapshot(11, true));
+    await m.tick();
+    assert.deepEqual(m.opened, []);
+    assert.deepEqual(m.focused, []);
+    m.chrome.notifications.onClicked.emit(m.notifications[0].id);
+    await flush();
+    assert.deepEqual(m.focused, [{ id: 7, active: true }]);
+    assert.deepEqual(m.opened, []);
 });
 
 test("a check that takes longer than five seconds does not make the next one-minute alarm skip", async () => {

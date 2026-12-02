@@ -422,6 +422,51 @@ test("reward auto collect retires a stalled list and ignores its body after poll
     assert.deepEqual(claims, ["available"]);
 });
 
+test("a stalled claim expires independently and later rewards and polls continue", async () => {
+    const calls = [];
+    let expire, poll, signal, finishFirst;
+    const dom = createRewardDom(
+        {},
+        {
+            fetchImpl: async (url, init) => {
+                if (init.method !== "PUT") {
+                    calls.push("GET");
+                    return createJsonResponse({
+                        content: { claims: ["first", "second"].map((claimId) => ({ claimId, claimType: "FOLLOW" })) },
+                    });
+                }
+                const id = String(url).split("/").at(-1);
+                calls.push(id);
+                if (id === "first" && !finishFirst) {
+                    signal = init.signal;
+                    return new Promise((resolve) => {
+                        finishFirst = resolve;
+                    });
+                }
+                return createJsonResponse({});
+            },
+        }
+    );
+    const setTimer = dom.window.setTimeout.bind(dom.window);
+    dom.window.setTimeout = (fn, delay, ...args) => {
+        if (delay === 12000) expire = fn;
+        return setTimer(fn, delay, ...args);
+    };
+    const setInterval = dom.window.setInterval.bind(dom.window);
+    dom.window.setInterval = (fn, delay, ...args) => {
+        if (delay === 30000) poll = fn;
+        return setInterval(fn, delay, ...args);
+    };
+    await waitForCondition(() => finishFirst && poll && expire);
+    expire();
+    await waitForCondition(() => calls.includes("second"));
+    assert.equal(signal.aborted, true);
+    finishFirst(createJsonResponse({}));
+    poll();
+    await waitForCondition(() => calls.length === 5);
+    assert.deepEqual(calls, ["GET", "first", "second", "GET", "first"]);
+});
+
 test("a repeatedly rejected claim does not block later rewards or retry a successful one", async () => {
     const attempts = [];
     const dom = createRewardDom(

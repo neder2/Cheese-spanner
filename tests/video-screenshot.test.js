@@ -85,6 +85,13 @@ async function fixture(t, initial = {}, path = "/live/current") {
         h.video.replaceWith(next);
         h.video = next;
     };
+    h.remountPlayer = async () => {
+        const previous = h.video.closest(".pzp-pc");
+        const next = previous.cloneNode(false);
+        next.append(h.video, previous.querySelector(".pzp-pc__bottom-buttons-right").cloneNode(false));
+        previous.replaceWith(next);
+        await waitForCondition(() => h.button()?.closest(".pzp-pc") === next);
+    };
     w.fetch = async (url, init) => {
         assert.equal(init.credentials, "omit");
         h.requests.push(url);
@@ -271,11 +278,36 @@ test("route change invalidates a pending filename and blocks the previous connec
     h.media("loadeddata");
     h.click();
     assert.equal(h.draws.length, 1, "loadeddata alone cannot stamp the old load as the new route");
+    h.currentSrc = "blob:old-player-reconnect";
+    h.loadFrame();
+    h.click();
+    assert.equal(h.draws.length, 1, "a reconnect in the previous player cannot become the new route's frame");
+    await h.remountPlayer();
+    h.loadFrame();
+    h.click();
+    assert.equal(h.draws.length, 1, "moving the unverified reconnect source cannot establish ownership");
+    h.currentSrc = "blob:new-player";
     h.loadFrame();
     h.click();
     await waitForCondition(() => h.downloads.length);
     assert.match(h.downloads[0], /라이브 another - 스트리머 정보 없음/);
     assert.match(h.requests[1], /channels\/another\/live-detail/);
+});
+
+test("a BFCache return keeps only the same verified video, source and player", async (t) => {
+    const h = await fixture(t, { videoScreenshotEnabled: true });
+    const transition = (type) => h.w.dispatchEvent(new h.w.PageTransitionEvent(type, { persisted: true }));
+    transition("pagehide");
+    assert.equal(h.button(), null);
+    transition("pageshow");
+    h.click();
+    await waitForCondition(() => h.downloads.length === 1);
+    transition("pagehide");
+    h.currentSrc = "blob:changed-while-frozen";
+    transition("pageshow");
+    h.click();
+    assert.equal(h.draws.length, 1);
+    assert.match(h.status(), /새로고침/);
 });
 
 test("turning the option off and pagehide cancel delayed PNG encoding", async (t) => {
@@ -328,6 +360,7 @@ test("re-enabling on route B rejects A's drawable source and an unverified repla
     h.loadFrame();
     h.click();
     assert.deepEqual(h.draws, [], "the same source on the same element belonged to A before the option toggled");
+    await h.remountPlayer();
     h.currentSrc = "blob:another";
     h.video.dispatchEvent(new h.w.Event("loadstart"));
     h.media("loadeddata");
@@ -388,6 +421,11 @@ test("first enabling on B cannot claim A's already drawable source even if that 
     h.currentSrc = "blob:new-b-source";
     h.loadFrame();
     h.click();
+    assert.equal(h.draws.length, 0, "the unobserved player could have reconnected its old broadcast");
+    await h.remountPlayer();
+    h.currentSrc = "blob:verified-b-player";
+    h.loadFrame();
+    h.click();
     await waitForCondition(() => h.downloads.length);
     assert.equal(h.draws[0].video, h.video);
     assert.match(h.downloads[0], /라이브 another/);
@@ -440,6 +478,23 @@ test("a replacement video on B rejects A's reattached stream object, then saves 
     await waitForCondition(() => h.downloads.length);
     assert.equal(h.draws[0].video, h.video);
     assert.equal(h.copies.length, 1);
+    assert.match(h.downloads[0], /라이브 another/);
+});
+
+test("a reused player can switch to a source previously verified on the destination route", async (t) => {
+    const h = await fixture(t, { videoScreenshotEnabled: true });
+    const original = h.video;
+    h.w.history.pushState({}, "", "/live/another");
+    h.w.dispatchEvent(new h.w.Event("popstate"));
+    h.replaceMain();
+    h.currentSrc = "blob:verified-b";
+    h.loadFrame();
+    h.video.replaceWith(original);
+    h.video = original;
+    h.loadFrame();
+    h.click();
+    await waitForCondition(() => h.downloads.length === 1);
+    assert.equal(h.draws[0].video, original);
     assert.match(h.downloads[0], /라이브 another/);
 });
 

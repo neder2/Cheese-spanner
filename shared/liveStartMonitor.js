@@ -134,7 +134,7 @@
         try {
             const parsed = new URL(url);
             return parsed.origin === "https://chzzk.naver.com"
-                ? parsed.pathname.match(/^\/live\/([a-f0-9]{32})\/?$/i)?.[1].toLowerCase() || ""
+                ? parsed.pathname.match(/^\/live\/([a-f0-9]{32})(?:\/simple)?\/?$/i)?.[1].toLowerCase() || ""
                 : "";
         } catch (_) {
             return "";

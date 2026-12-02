@@ -1,17 +1,22 @@
-/** 전체 방송의 현재 활성 목록만 사이트 QueryClient로 다시 조회한다. MAIN, 권한·직접 요청 없음. */
+/** 전체 방송의 활성 쿼리를 다시 조회하고 목록에 남은 라이브 썸네일을 갱신한다. */
 (() => {
     const FLAG = "__cheeseSpannerLiveListRefreshInstalled";
     const ID = "cheese-spanner-live-list-refresh";
-    const LABEL = "현재 정렬 기준으로 방송 목록과 시청자 수 새로고침";
-    const SORT_SELECTOR = ':is(#POPULAR, #LATEST, #RECOMMEND)[role="tab"]';
+    const LABEL = "현재 정렬 기준으로 방송 목록, 시청자 수, 썸네일 새로고침";
+    const SORT_SELECTOR = ':is(#POPULAR, #UNPOPULAR, #LATEST, #RECOMMEND)[role="tab"]';
+    const THUMBNAIL_SELECTOR =
+        'a[class*="_thumbnail_"][href^="/live/"] > img[src^="https://livecloud-thumb.akamaized.net/"]:not([srcset])';
+    const LIVE_THUMBNAIL_PATH =
+        /^\/chzzk\/livecloud\/KR\/stream\/\d+\/live\/\d+\/record\/\d+\/thumbnail\/image_\d+\.jpg$/;
     if (window[FLAG]) return;
     window[FLAG] = true;
     let button = null;
     let anchor = null;
     let frame = 0;
+    let thumbnailFrame = 0;
     let observer = null;
     let generation = 0;
-    let busy = false;
+    let pendingRevision = null;
     let cooldown = 0;
     let listRevision = 0;
     let stopQueryWatch = null;
@@ -47,8 +52,19 @@
         return anchor?.closest('[role="tablist"]')?.querySelector(`${SORT_SELECTOR}[aria-selected="true"]`)?.id;
     }
 
+    function syncRefreshButton() {
+        if (!button) return;
+        button.disabled = pendingRevision !== null || Boolean(cooldown);
+        if (button.disabled) button.setAttribute("data-refreshing", "1");
+        else button.removeAttribute("data-refreshing");
+    }
+
     function clearRefreshFeedback() {
         listRevision++;
+        pendingRevision = null;
+        syncRefreshButton();
+        if (thumbnailFrame) cancelAnimationFrame(thumbnailFrame);
+        thumbnailFrame = 0;
         stopQueryWatch?.();
         stopQueryWatch = null;
         if (button) button.title = LABEL;
@@ -64,8 +80,29 @@
             clearRefreshFeedback();
     }
 
+    function refreshThumbnails(list, thumbnails) {
+        const date = String(Date.now());
+        for (const { image, link, href, src } of thumbnails) {
+            if (
+                image.parentElement !== link ||
+                !list.contains(link) ||
+                link.getAttribute("href") !== href ||
+                image.getAttribute("src") !== src ||
+                !image.matches(THUMBNAIL_SELECTOR)
+            )
+                continue;
+            // The native card keeps its date parameter when the underlying thumbnail URL is unchanged.
+            const url = new URL(src);
+            const previousDate = url.searchParams.get("date");
+            if (!LIVE_THUMBNAIL_PATH.test(url.pathname) || !/^\d{13}$/.test(previousDate) || previousDate === date)
+                continue;
+            url.searchParams.set("date", date);
+            image.src = url.href;
+        }
+    }
+
     async function refresh() {
-        if (busy || location.pathname !== "/lives" || !anchor?.isConnected) return;
+        if (pendingRevision !== null || cooldown || location.pathname !== "/lives" || !anchor?.isConnected) return;
         clearRefreshFeedback();
         const current = button;
         const token = generation;
@@ -79,20 +116,12 @@
             location.pathname === "/lives" &&
             current.isConnected &&
             stillActive();
-        let settled = false;
-        const release = () => {
-            if (token !== generation || !settled || cooldown) return;
-            busy = false;
-            current.disabled = false;
-            current.removeAttribute("data-refreshing");
-        };
-        busy = true;
-        current.disabled = true;
-        current.setAttribute("data-refreshing", "1");
+        pendingRevision = listToken;
         cooldown = window.setTimeout(() => {
             cooldown = 0;
-            release();
+            syncRefreshButton();
         }, 1000);
+        syncRefreshButton();
         try {
             const client = getClient(anchor);
             const cache = client?.getQueryCache();
@@ -113,11 +142,27 @@
                 if (event.query && event.query.queryKey?.[0] !== "all-lives") return;
                 if (!stillActive()) clearRefreshFeedback();
             });
+            const list = anchor.closest("section");
+            const thumbnails = Array.from(list?.querySelectorAll(THUMBNAIL_SELECTOR) ?? [], (image) => ({
+                image,
+                link: image.parentElement,
+                href: image.parentElement.getAttribute("href"),
+                src: image.getAttribute("src"),
+            }));
             await client.refetchQueries(
                 { queryKey: query.queryKey, exact: true, type: "active" },
                 { throwOnError: true, cancelRefetch: false }
             );
             if (!canReport()) return;
+            if (thumbnails.length) {
+                // Let the site render the refetched list before touching images it reused.
+                thumbnailFrame = requestAnimationFrame(() => {
+                    thumbnailFrame = requestAnimationFrame(() => {
+                        thumbnailFrame = 0;
+                        if (canReport() && anchor?.closest("section") === list) refreshThumbnails(list, thumbnails);
+                    });
+                });
+            }
             current.title = "방송 목록 새로고침 완료";
             window.dispatchEvent(new CustomEvent("cheese-spanner:live-list-refreshed"));
         } catch (_) {
@@ -125,8 +170,10 @@
                 current.title = "방송 목록 새로고침 실패. 다시 시도";
             }
         } finally {
-            settled = true;
-            release();
+            if (pendingRevision === listToken) {
+                pendingRevision = null;
+                syncRefreshButton();
+            }
         }
     }
 
@@ -135,7 +182,6 @@
         clearRefreshFeedback();
         if (cooldown) clearTimeout(cooldown);
         cooldown = 0;
-        busy = false;
         button?.remove();
         button = anchor = null;
     }

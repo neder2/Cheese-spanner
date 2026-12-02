@@ -496,8 +496,9 @@
                 action: "export",
                 ...(includeExclusions ? { includeExclusions: true } : {}),
             });
-            const text = JSON.stringify(response.backup, null, 2);
-            const blob = new Blob([text], { type: "application/json" });
+            const jsonType = { type: "application/json" };
+            let blob = new Blob([JSON.stringify(response.backup, null, 2)], jsonType);
+            if (blob.size > catalog.MAX_FILE_BYTES) blob = new Blob([JSON.stringify(response.backup)], jsonType);
             if (blob.size > catalog.MAX_FILE_BYTES) throw failure("too-large");
             const url = URL.createObjectURL(blob);
             const link = document.createElement("a");
