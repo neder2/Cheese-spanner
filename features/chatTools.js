@@ -162,14 +162,16 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     let forceFullImmediateScan = true;
     let chatMutationBatchShouldSchedule = false;
     let routeChannelId = "";
-    let routeWithoutHash = "";
+    let routePath = "";
     let pageHidden = false;
     let keywordPhrases = [];
     let moderatorSnapshot = [];
 
     const scheduleSync = createThrottledDomSync(syncChatTools, CHAT_SYNC_THROTTLE_MS);
     const panel = namespace.createPanel({
-        onNavigate: (id, recordId) => store.navigate(id, recordId),
+        onNavigate: (id, recordId) => {
+            if (isCurrentChatRoot(chatRoot) && routePath === location.pathname) store.navigate(id, recordId);
+        },
         onRead: (ids) => store.markRead(ids),
         onRequestSync: scheduleSync,
     });
@@ -368,7 +370,8 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     }
 
     function syncImmediateChatRows(rootEl = chatRoot) {
-        if (!needsImmediateChatRead() || pageHidden || !rootEl?.isConnected) return;
+        if (!needsImmediateChatRead() || pageHidden || !isCurrentChatRoot(rootEl) || routePath !== location.pathname)
+            return;
         if (!isLiveRoute() && !isVodRoute()) return;
         // Hide before paint and retain complete candidates until the collection batch or their removal.
         const rows = forceFullImmediateScan
@@ -875,12 +878,8 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
 
     function collectDirtyChatRowsFromMutations(mutations) {
         chatMutationBatchShouldSchedule = false;
-        const rootEl = chatRoot?.isConnected ? chatRoot : null;
-        if (!(rootEl instanceof Element)) {
-            requestFullChatScan({ reparse: false });
-            chatMutationBatchShouldSchedule = true;
-            return;
-        }
+        if (!isCurrentChatRoot(chatRoot) || routePath !== location.pathname) return;
+        const rootEl = chatRoot;
 
         const mutationList = Array.from(mutations || []);
         collectDetachedModeratorCandidates(
@@ -986,6 +985,10 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         return filterNestedCandidateRows(expandedRows, rootEl);
     }
 
+    function isCurrentChatRoot(node) {
+        return !!node?.isConnected && findChatRoot() === node;
+    }
+
     function findChatRoot() {
         if (isLiveRoute()) {
             // The live URL can precede its DOM. Wait for the chat list while the previous channel's posts are mounted.
@@ -1032,23 +1035,20 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     }
 
     function syncChatTools() {
-        if (!isFeatureEnabled() || pageHidden) {
+        if (!isFeatureEnabled() || pageHidden || routePath !== location.pathname) {
             store.cancelPending();
             return;
         }
 
-        const rootEl = chatRoot?.isConnected ? chatRoot : findChatRoot();
+        const rootEl = findChatRoot();
         if (!rootEl) {
             store.cancelPending();
             return;
         }
         if (chatRoot !== rootEl) {
-            if (isKeywordFilterEnabled()) {
-                // A queued scan can beat reconnect delivery. Observe before hiding, then collect in its next batch.
-                startObserver();
-                return;
-            }
-            adoptObservedChatRoot(rootEl);
+            // A queued scan can beat reconnect delivery. Observe the new list before processing it.
+            startObserver();
+            return;
         }
 
         panel.installStyles();
@@ -1088,6 +1088,8 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         if (observer) observer.disconnectAll?.();
         observer = createMutationObserverSync({
             target: findChatRoot,
+            isCurrentTarget: isCurrentChatRoot,
+            targetAttributeFilter: ["role", "id"],
             options: {
                 childList: true,
                 subtree: true,
@@ -1125,7 +1127,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         removeModeratorBox();
         resetChatProcessingState({ reparse: true });
         // 수집 기록을 비우기 전에 은퇴시켜야 이전 채널에서 확인한 ID도 함께 넘어간다.
-        if (retiredRows) store.retireRows(retiredRows);
+        if (retiredRows) store.retireRows(retiredRows, routeChannelId);
         if (clearMessages) clearModeratorState();
         startObserver();
         scheduleSync();
@@ -1133,13 +1135,11 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
 
     function handlePageChange() {
         const channelId = getLiveChannelIdFromPath();
-        // A fragment alone keeps the broadcast, its collection and its read state.
-        const nextRoute = location.pathname + location.search;
-        if (channelId && channelId === routeChannelId && nextRoute === routeWithoutHash) return;
-        routeWithoutHash = nextRoute;
-        // 치지직은 URL을 먼저 바꾸고 이전 채널 목록은 채팅 연결을 정리할 때 비운다.
-        // 채널이 바뀐 시점의 행은 이전 채널 것이므로 재파싱에서 다시 수집하지 않게 넘긴다.
-        // 채널 이동마다 이전 세대를 바꾸므로 나중에 돌아온 채널의 메시지는 다시 수집된다.
+        // Search parameters and fragments do not change this chat surface or its collection.
+        if (routePath === location.pathname) return;
+        routePath = location.pathname;
+        // The old list can remain after the route changes. Retire uncertain rows, while allowing
+        // a message already confirmed by the current native chat client.
         let retiredRows = null;
         if (channelId !== routeChannelId) {
             retiredRows = chatRoot?.isConnected ? findChatRows(chatRoot) : [];
@@ -1159,14 +1159,14 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         purgeLegacyModeratorCache();
         if (!removePageChangeDetection) {
             routeChannelId = getLiveChannelIdFromPath();
-            routeWithoutHash = location.pathname + location.search;
+            routePath = location.pathname;
             removePageChangeDetection = startPageChangeDetection(handlePageChange);
         }
         if (!observer) startObserver();
         scheduleSync();
     }
 
-    function uninstallRuntime() {
+    function uninstallRuntime({ preserveMessages = false } = {}) {
         scheduleSync.cancel();
         if (observer) {
             observer.disconnectAll?.();
@@ -1182,7 +1182,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         store.resetRoot();
         store.clearPageMessages();
         resetChatProcessingState({ reparse: true });
-        removeInjectedUi();
+        removeInjectedUi({ clearMessages: !preserveMessages });
     }
 
     function applyOptions(options) {
@@ -1266,13 +1266,15 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     onReady(() => {
         if (isFeatureEnabled()) installRuntime();
     });
-    window.addEventListener("pagehide", () => {
+    window.addEventListener("pagehide", (event) => {
         pageHidden = true;
-        uninstallRuntime();
+        uninstallRuntime({ preserveMessages: event.persisted === true });
     });
     window.addEventListener("pageshow", () => {
         pageHidden = false;
-        if (isFeatureEnabled()) installRuntime();
+        if (!isFeatureEnabled()) return;
+        if (routePath && routePath !== location.pathname) handlePageChange();
+        installRuntime();
     });
     Object.assign(namespace, {
         WELCOME_MESSAGE_STYLE_TEXT,

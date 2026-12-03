@@ -292,6 +292,23 @@ test("a new tab with a folded section never shows its rows or opens the list whi
     assert.equal(chrome.state.writes.length, 0);
 });
 
+test("the first rows stay hidden when the saved full list's button mounts later", async (t) => {
+    const chrome = createChrome({ saved: { section: true, list: true } });
+    const page = createPage(t, chrome, { delayed: true, moreAvailable: false });
+    await until(() => page.dom.window.CheeseSpanner.followingListState.canExpandForFolder());
+    page.mount();
+    const list = page.document.querySelector("ul");
+    await until(() => page.document.getElementById("cheese-spanner-following-initial-view"));
+    assert.equal(page.dom.window.getComputedStyle(list).display, "none");
+    assert.equal(page.clicks.list, 0);
+    page.model.moreAvailable = true;
+    page.render();
+    await until(() => page.model.list && !page.document.getElementById("cheese-spanner-following-initial-view"));
+    assert.equal(page.dom.window.getComputedStyle(page.document.querySelector("ul")).display, "block");
+    assert.equal(page.clicks.list, 1);
+    assert.equal(chrome.state.writes.length, 0);
+});
+
 const followings = "https://api.chzzk.naver.com/service/v1/channels/followings";
 const liveList = followings + "/live";
 const fullList = followings + "?page=0&size=505&sortType=FOLLOW";
@@ -350,9 +367,28 @@ test("returning from wide mode waits for both native reads before expanding once
     await wait(70);
     assert.equal(page.model.list, false, "no temporary expansion on the first set of five rows");
     timings.finish(liveList);
+    await wait(340);
+    assert.equal(page.model.list, false, "a confirmed second read keeps restoration on hold");
     timings.finish(fullList);
     await until(() => page.model.list);
     assert.equal(page.clicks.list, 2, "one initial click and one click on return");
+    assert.equal(chrome.state.writes.length, 0);
+});
+
+test("returning from wide mode with one native read restores without waiting for the request timeout", async (t) => {
+    const chrome = createChrome({ saved: { list: true } });
+    const timings = resourceTimings();
+    const page = createPage(t, chrome, { timings, url: "https://chzzk.naver.com/live/test" });
+    await until(() => page.model.list);
+    page.document.getElementById("sidebar").remove();
+    await wait();
+    page.document.body.insertAdjacentHTML("afterbegin", '<aside id="sidebar"></aside>');
+    timings.finish(liveList);
+    page.model.list = false;
+    page.mount();
+    timings.finish(fullList);
+    await until(() => page.model.list);
+    assert.equal(page.clicks.list, 2);
     assert.equal(chrome.state.writes.length, 0);
 });
 

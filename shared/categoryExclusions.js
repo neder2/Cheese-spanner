@@ -96,8 +96,12 @@
     }
 
     function normalizeState(value) {
+        const fields = ["version", "revision", "categories"];
+        const hasApplied = isRecord(value) && Object.hasOwn(value, "applied");
+        if (hasApplied) fields.push("applied");
         if (
-            !hasFields(value, ["version", "revision", "categories"]) ||
+            !hasFields(value, fields) ||
+            (hasApplied && typeof value.applied !== "boolean") ||
             value.version !== VERSION ||
             !Number.isSafeInteger(value.revision) ||
             value.revision < 0 ||
@@ -116,7 +120,9 @@
             seen.add(key);
             categories.push(category);
         }
-        return { version: VERSION, revision: value.revision, categories };
+        const state = { version: VERSION, revision: value.revision, categories };
+        if (hasApplied) state.applied = value.applied;
+        return state;
     }
 
     function isTrustedSender(sender, runtime) {
@@ -156,6 +162,12 @@
         if (!hasFields(message, ["type", "version", "operation"])) return failed("invalid-request");
         const operation = message.operation;
         if (operation?.kind === "get" && hasFields(operation, ["kind"])) return { operation: { kind: "get" } };
+        if (
+            operation?.kind === "setApplied" &&
+            hasFields(operation, ["kind", "applied"]) &&
+            typeof operation.applied === "boolean"
+        )
+            return { operation: { kind: "setApplied", applied: operation.applied } };
         if (operation?.kind === "add" && hasFields(operation, ["kind", "category"])) {
             const category = hasFields(operation.category, CATEGORY_FIELDS) && normalizeCategory(operation.category);
             if (category) return { operation: { kind: "add", category } };
@@ -223,22 +235,23 @@
             if (!state) return failed("invalid-stored-state");
             if (operation.kind === "get") return succeeded(state);
 
-            const key = categoryKey(operation.kind === "add" ? operation.category : operation);
-            const index = state.categories.findIndex((category) => categoryKey(category) === key);
-            if (operation.kind === "add") {
-                if (index >= 0) return succeeded(state);
-                if (state.categories.length >= MAX_CATEGORIES) return failed("limit-reached");
-            } else if (index < 0) return succeeded(state);
+            const next = { ...state, revision: state.revision + 1 };
+            if (operation.kind === "setApplied") {
+                if ((state.applied ?? true) === operation.applied) return succeeded(state);
+                next.applied = operation.applied;
+            } else {
+                const key = categoryKey(operation.kind === "add" ? operation.category : operation);
+                const index = state.categories.findIndex((category) => categoryKey(category) === key);
+                if (operation.kind === "add") {
+                    if (index >= 0) return succeeded(state);
+                    if (state.categories.length >= MAX_CATEGORIES) return failed("limit-reached");
+                    next.categories = [...state.categories, operation.category];
+                } else {
+                    if (index < 0) return succeeded(state);
+                    next.categories = state.categories.filter((_, position) => position !== index);
+                }
+            }
             if (state.revision === Number.MAX_SAFE_INTEGER) return failed("storage-write-failed");
-
-            const next = {
-                version: VERSION,
-                revision: state.revision + 1,
-                categories:
-                    operation.kind === "add"
-                        ? [...state.categories, operation.category]
-                        : state.categories.filter((_, position) => position !== index),
-            };
             const written = await storageCall("set", { [STORAGE_KEY]: next });
             return written.ok ? succeeded(next) : written;
         }

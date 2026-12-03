@@ -156,6 +156,7 @@
     let categoryStateRestored = false;
     const CATEGORY_ADD_ID = "cheese-spanner-category-add-panel";
     const CATEGORY_SUMMARY_ID = "cheese-spanner-category-exclusions";
+    const CATEGORY_APPLY_KEY = Symbol("setApplied");
     const TAG_RESULTS_PER_PAGE = 50;
     let categorySummaryHost = null;
     let categoryAddView = null;
@@ -337,7 +338,12 @@
     }
 
     function hasCategoryExclusions() {
-        return isCategoryExclusionRoute() && categoryState !== null && categoryKeys.size > 0;
+        return (
+            isCategoryExclusionRoute() &&
+            categoryState !== null &&
+            categoryState.applied !== false &&
+            categoryKeys.size > 0
+        );
     }
 
     function categoryErrorText(error) {
@@ -539,6 +545,7 @@
             kind === "add"
                 ? { kind, category: normalizeCategory(category) }
                 : { kind, categoryType: category.categoryType, categoryId: category.categoryId };
+        if (kind === "add" && document.activeElement === row.button) view.input.focus({ preventScroll: true });
         commitCategoryOperation(key, operation);
     }
 
@@ -877,9 +884,34 @@
             root.id = CATEGORY_SUMMARY_ID;
             root.className = "bcgt-category-summary";
             root.setAttribute("aria-label", "제외한 카테고리");
-            root.innerHTML =
-                '<span class="bcgt-category-summary-label">카테고리 제외</span><div class="bcgt-category-chips" data-category-selected></div><span class="bcgt-category-summary-status" data-category-store-status role="status"></span><button type="button" class="bcgt-category-button" data-category-store-retry hidden>제외 목록 다시 불러오기</button><button type="button" class="bcgt-category-button" data-category-add-open aria-expanded="false">+ 제외 추가</button>';
-            categorySummaryView = { root, selectedRows: new Map() };
+            root.innerHTML = `<span class="bcgt-category-summary-label">카테고리 제외</span>
+<div class="bcgt-category-chips" data-category-selected></div>
+<span class="bcgt-category-summary-status" data-category-store-status role="status"></span>
+<button type="button" class="bcgt-category-button" data-category-store-retry hidden>제외 목록 다시 불러오기</button>
+<div class="bcgt-category-actions">
+  <button type="button" class="bcgt-category-button" data-category-add-open aria-label="카테고리·태그 제외 항목 추가" title="제외 항목 추가" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M8 3v10M3 8h10"/></svg></button>
+  <button type="button" class="bcgt-category-switch" role="switch" aria-label="저장한 제외 목록 적용" title="저장한 제외 목록 적용" aria-checked="true"><span aria-hidden="true"></span></button>
+</div>`;
+            const applySwitch = root.querySelector(".bcgt-category-switch");
+            categorySummaryView = { root, applySwitch, selectedRows: new Map() };
+            applySwitch.addEventListener("click", (event) => {
+                if (
+                    !event.isTrusted ||
+                    !isCategoryExclusionRoute() ||
+                    categorySummaryView?.applySwitch !== applySwitch ||
+                    document.getElementById(CATEGORY_SUMMARY_ID) !== root ||
+                    !root.contains(applySwitch) ||
+                    !categoryStateRestored ||
+                    !categoryState ||
+                    categoryPending.has(CATEGORY_APPLY_KEY)
+                )
+                    return;
+                closeCategoryAdd();
+                commitCategoryOperation(CATEGORY_APPLY_KEY, {
+                    kind: "setApplied",
+                    applied: categoryState.applied === false,
+                });
+            });
             const button = root.querySelector("[data-category-add-open]");
             button.setAttribute("aria-controls", CATEGORY_ADD_ID);
             button.addEventListener("click", () => {
@@ -903,6 +935,12 @@
         placeCategorySummary(view.root, bar, findHost);
         const selected = categoryState?.categories || [];
         view.root.hidden = false;
+        setAttributeIfChanged(view.applySwitch, "aria-checked", String(categoryState?.applied !== false));
+        setAttributeIfChanged(
+            view.applySwitch,
+            "aria-disabled",
+            String(!categoryStateRestored || categoryPending.has(CATEGORY_APPLY_KEY))
+        );
         syncCategoryRows(view, view.root.querySelector(".bcgt-category-chips"), selected, "remove");
         for (const row of view.selectedRows.values()) {
             row.button.removeAttribute("data-category-remove");
@@ -1388,6 +1426,7 @@
 #${BAR_ID}:has(.bcgt-live-count:not([hidden])){flex-wrap:wrap;}
 .bcgt-category-summary{flex:0 0 100%;width:100%;min-width:0;display:flex;flex-wrap:wrap;align-items:center;gap:6px 8px;padding:6px 0;box-sizing:border-box;font-family:var(--bct-font);font-size:12px;line-height:18px;font-weight:400;--bcgt-chip-bg:var(--bct-brand);--bcgt-chip-text:var(--bct-on-brand);}
 .bcgt-category-summary[hidden]{display:none;}
+.bcgt-category-summary:has(.bcgt-category-switch[aria-checked="false"]){--bcgt-chip-bg:var(--bct-surface-base);--bcgt-chip-text:var(--bct-text-body);}
 .bcgt-category-summary[data-placement="sort-line"]{flex:0 1 auto;width:auto;max-width:100%;margin-left:auto;justify-content:flex-end;padding:0;}
 .bcgt-category-summary[data-placement="sort-line"] .bcgt-category-chips{justify-content:flex-end;}
 .bcgt-category-summary-label{flex:0 0 auto;color:var(--bcgt-text);font-size:12px;}
@@ -1399,11 +1438,30 @@
 .bcgt-category-summary .bcgt-category-button:hover{background:color-mix(in srgb,var(--bcgt-chip-text) 28%,transparent);}
 .bcgt-category-summary .bcgt-category-button:disabled{opacity:0.6;cursor:default;}
 .bcgt-category-summary .bcgt-category-button:focus-visible{outline:2px solid var(--bcgt-chip-text);outline-offset:1px;}
-.bcgt-category-summary :is([data-category-add-open],[data-category-store-retry]){position:static;width:auto;height:22px;padding:0 10px;border:1px solid var(--bcgt-border-strong);border-radius:var(--bct-radius-full);background:transparent;color:var(--bcgt-text-strong);font-weight:400;line-height:20px;white-space:nowrap;}
-.bcgt-category-summary [data-category-add-open]{margin-left:auto;border-color:var(--bcgt-accent);}
-.bcgt-category-summary :is([data-category-add-open],[data-category-store-retry])::after{content:none;}
-.bcgt-category-summary :is([data-category-add-open],[data-category-store-retry]):hover{background:var(--bct-brand-weak);}
-.bcgt-category-summary :is([data-category-add-open],[data-category-store-retry]):focus-visible{outline:2px solid var(--bcgt-focus);outline-offset:2px;}
+.bcgt-category-summary [data-category-store-retry]{position:static;width:auto;height:22px;padding:0 10px;border:1px solid var(--bcgt-border-strong);border-radius:var(--bct-radius-full);background:transparent;color:var(--bcgt-text-strong);font-weight:400;line-height:20px;white-space:nowrap;}
+.bcgt-category-summary [data-category-store-retry]::after{content:none;}
+.bcgt-category-summary [data-category-store-retry]:hover{background:var(--bct-brand-weak);}
+.bcgt-category-actions{display:inline-flex;align-items:center;flex:0 0 auto;gap:10px;margin-left:auto;}
+.bcgt-category-summary [data-category-add-open]{width:24px;height:24px;background:var(--bct-brand-weak);color:color-mix(in srgb,var(--bcgt-accent) 75%,var(--bcgt-text-strong));transition:background-color 120ms ease,scale 90ms ease;}
+.bcgt-category-summary [data-category-add-open]:is(:hover,[aria-expanded="true"]){background:color-mix(in srgb,var(--bcgt-accent) 16%,var(--bct-brand-weak));}
+.bcgt-category-summary [data-category-add-open]:active{scale:0.96;}
+.bcgt-category-switch{position:relative;display:inline-flex;align-items:center;justify-content:flex-end;box-sizing:border-box;height:26px;min-width:0;margin:0;padding:0 0 0 11px;border:0;border-radius:4px;background:transparent;font:inherit;cursor:pointer;}
+.bcgt-category-switch::before{content:"";position:absolute;left:0;width:1px;height:14px;background:var(--bcgt-border-strong);}
+.bcgt-category-switch > span{position:relative;display:block;box-sizing:border-box;width:28px;height:16px;border:1px solid var(--bcgt-text);border-radius:var(--bct-radius-full);background:var(--bct-surface-base);}
+.bcgt-category-switch > span::after{content:"";position:absolute;top:2px;left:2px;width:10px;height:10px;border-radius:50%;background:var(--bct-text-body);}
+.bcgt-category-switch[aria-checked="true"] > span{border-color:var(--bcgt-accent);background:var(--bct-brand);}
+.bcgt-category-switch[aria-checked="true"] > span::after{transform:translateX(12px);background:var(--bct-on-brand);}
+.bcgt-category-switch[aria-disabled="true"]{opacity:0.6;cursor:default;}
+.bcgt-category-summary :is([data-category-add-open],[data-category-store-retry],.bcgt-category-switch):focus-visible{outline:2px solid var(--bcgt-focus);outline-offset:2px;}
+@media(prefers-reduced-motion:reduce){
+  .bcgt-category-summary [data-category-add-open]{transition:none;}
+  .bcgt-category-summary [data-category-add-open]:active{scale:1;}
+}
+@media(pointer:coarse){
+  .bcgt-category-actions{min-height:44px;padding-inline-start:10px;}
+  .bcgt-category-summary [data-category-add-open]::after{inset:-10px;}
+  .bcgt-category-switch{min-width:44px;min-height:44px;}
+}
 .bcgt-category-summary [hidden]{display:none;}
 .bcgt-category-summary-status{font-size:12px;color:var(--bcgt-text);}
 
@@ -2569,7 +2627,7 @@
         delete card.__bcgtDomFields;
     }
 
-    function createCardEntry(card, id, meta = null) {
+    function createCardEntry(card, id, link, meta = null) {
         const domText = meta?.id
             ? normSpace([getCardDomText(card), buildMetaSearchText(meta)].join(" "))
             : getCardDomText(card);
@@ -2577,6 +2635,7 @@
         return {
             id,
             card,
+            link,
             order: Number(card.getAttribute(ORDER_ATTR)) || 0,
             domText,
         };
@@ -2604,7 +2663,7 @@
 
     // 같은 방송 id의 카드는 한 entry로 추적한다. 원본 카드가 추가 카드보다 우선하고,
     // 원본끼리 겹치면 뒤 카드를 duplicates에 남겨 첫 카드의 표시 판정을 함께 받게 한다.
-    function addCardEntry(entries, byCard, indexById, card, id) {
+    function addCardEntry(entries, byCard, indexById, card, id, link) {
         if (byCard.has(card)) return;
         const index = indexById.get(id);
         if (index === undefined) {
@@ -2612,7 +2671,7 @@
             setAttributeIfChanged(card, CARD_ATTR, "1");
             byCard.add(card);
             indexById.set(id, entries.length);
-            entries.push(createCardEntry(card, id));
+            entries.push(createCardEntry(card, id, link));
             return;
         }
         const primary = entries[index];
@@ -2626,7 +2685,7 @@
         if (isInjectedCard(primary.card) && !isInjectedCard(card)) {
             // 추가 카드로 보이던 방송의 원본 카드가 뒤 페이지로 붙으면 추가 카드를 지우고 원본을 판정한다.
             primary.card.remove();
-            entries[index] = { ...createCardEntry(card, id), duplicates: primary.duplicates };
+            entries[index] = { ...createCardEntry(card, id, link), duplicates: primary.duplicates };
             return;
         }
         (primary.duplicates ||= []).push(card);
@@ -2635,11 +2694,11 @@
     function getExistingCardEntries(route, entries, byCard, indexById) {
         for (const card of Array.from(document.querySelectorAll(`[${CARD_ATTR}="1"]`))) {
             if (!(card instanceof HTMLElement) || !card.isConnected) continue;
-            const href = readCardHrefs(card).find((item) => getItemId(route, item));
-            if (!href) continue;
-            const id = getItemId(route, href);
+            const { anchors, hrefs } = readCardLinks(card);
+            const index = hrefs.findIndex((href) => getItemId(route, href));
+            const id = getItemId(route, hrefs[index]);
             if (!id) continue;
-            addCardEntry(entries, byCard, indexById, card, id);
+            addCardEntry(entries, byCard, indexById, card, id, anchors[index]);
         }
         return entries;
     }
@@ -2658,7 +2717,7 @@
             if (!id) continue;
             const card = findGridChild(grid, link);
             if (!card) continue;
-            addCardEntry(entries, byCard, indexById, card, id);
+            addCardEntry(entries, byCard, indexById, card, id, link);
         }
         return entries;
     }
@@ -3182,6 +3241,20 @@
 
     function channelHrefForId(channelId) {
         return typeof channelId === "string" && /^[a-f0-9]{32}$/i.test(channelId) ? `/${channelId}` : "";
+    }
+
+    function setInjectedChannelHref(anchor, href) {
+        if (href) {
+            anchor.setAttribute("href", href);
+            return;
+        }
+        anchor.removeAttribute("href");
+        for (const attr of ["aria-label", "title"]) {
+            if (/채널로 이동$/.test(normSpace(anchor.getAttribute(attr)))) anchor.removeAttribute(attr);
+        }
+        for (const label of anchor.querySelectorAll(".blind, [class*='blind']")) {
+            if (/채널로 이동$/.test(normSpace(label.textContent))) label.remove();
+        }
     }
 
     function contentHref(route, meta) {
@@ -3724,8 +3797,29 @@
     function syncCardBadges(route, rows) {
         const elapsedEnabled = areLiveElapsedBadgesEnabled() && route?.tab === "lives";
         const followerEnabled = areFollowerBadgesEnabled();
-        const elapsedTargets = elapsedEnabled ? prepareLiveElapsedBadges(rows) : null;
-        const followerTargets = followerEnabled ? prepareFollowerBadges(route, rows) : null;
+        const currentRows = [];
+        const reusedCards = [];
+        if (elapsedEnabled || followerEnabled) {
+            for (const row of rows) {
+                const { card, id, link } = row.entry;
+                if (!card.isConnected) continue;
+                // Re-read the tracked link after an await without enumerating all the links again.
+                if (
+                    card.getAttribute(CARD_ID_ATTR) === id &&
+                    card.contains(link) &&
+                    getItemId(route, link?.getAttribute("href")) === id
+                )
+                    currentRows.push(row);
+                else reusedCards.push(card);
+            }
+        }
+        const elapsedTargets = elapsedEnabled ? prepareLiveElapsedBadges(currentRows) : null;
+        const followerTargets = followerEnabled ? prepareFollowerBadges(route, currentRows) : null;
+        for (const card of reusedCards) {
+            delete card.__bcgtProfileImage;
+            removeFollowerBadge(card);
+            removeLiveElapsedBadge(card);
+        }
         if (elapsedTargets) writeLiveElapsedBadges(elapsedTargets);
         else clearLiveElapsedBadges();
         if (followerTargets) writeFollowerBadges(followerTargets);
@@ -3788,7 +3882,7 @@
                     .sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length)[0];
                 if (textTarget) setText(textTarget, channelName);
             }
-            anchor.setAttribute("aria-label", `${channelName} 채널로 이동`);
+            if (anchor.hasAttribute("href")) anchor.setAttribute("aria-label", `${channelName} 채널로 이동`);
             if (anchor.hasAttribute("title")) anchor.setAttribute("title", channelName);
             for (const label of anchor.querySelectorAll(".blind, [class*='blind']")) {
                 if (/채널로 이동/.test(normSpace(label.textContent))) setText(label, `${channelName} 채널로 이동`);
@@ -3931,8 +4025,7 @@
                 anchor.setAttribute("href", itemHref);
                 if (isChannelAnchor) channelAnchors.push(anchor);
             } else if (href.match(/^\/[a-f0-9]{32}/i) || isChannelAnchor) {
-                if (channelHref) anchor.setAttribute("href", channelHref);
-                else anchor.removeAttribute("href");
+                setInjectedChannelHref(anchor, channelHref);
                 channelAnchors.push(anchor);
             }
         }
@@ -4027,8 +4120,7 @@
             if (getItemId(route, href)) {
                 anchor.setAttribute("href", itemHref);
             } else if (href.match(/^\/[a-f0-9]{32}/i) || /channel|profile/i.test(anchor.className)) {
-                if (channelHref) anchor.setAttribute("href", channelHref);
-                else anchor.removeAttribute("href");
+                setInjectedChannelHref(anchor, channelHref);
             }
         }
 
@@ -4191,7 +4283,8 @@
         let builtCount = 0;
 
         for (const meta of metadata.values()) {
-            if (!meta.id || renderedIds.has(meta.id) || !contentHref(route, meta)) continue;
+            const href = contentHref(route, meta);
+            if (!meta.id || renderedIds.has(meta.id) || !href) continue;
             if (!passesMetaFilters(meta, terms)) continue;
             if (existingCount + builtCount >= injectedRenderLimit) {
                 pendingInjectedRender = true;
@@ -4199,7 +4292,7 @@
             }
             const card = buildInjectedCard(route, template, meta);
             fragment.appendChild(card);
-            injectedEntries.push(createCardEntry(card, meta.id, meta));
+            injectedEntries.push(createCardEntry(card, meta.id, card.querySelector(`a[href="${href}"]`), meta));
             renderedIds.add(meta.id);
             builtCount++;
 

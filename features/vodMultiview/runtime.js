@@ -36,6 +36,7 @@
     const CHAT_HEADER_TARGETS = `${SIDEBAR}, ${SIDEBAR_HEADER}, ${CHAT_MENU}, #${CHAT_BUTTON_ID}`;
     const COMMAND = "cheese-spanner:vod-multiview:command";
     const STATUS = "cheese-spanner:vod-multiview:status";
+    const SOLO_STATUS = "cheese-spanner:vod-multiview:solo-status";
     const AUDIO_REFERENCE = "cheese-spanner:vod-multiview:audio-reference";
     const REFERENCE = "cheese-spanner:vod-multiview:reference";
     const AUXILIARY = "cheese-spanner:vod-multiview:auxiliary";
@@ -62,7 +63,6 @@
     };
     const RETRY = new Set(["lookup-error", "load-error", "preparing"]);
     let enabled = false;
-    let compressorOption = false;
     let hidden = false;
     let view = null;
     let observer = null;
@@ -157,6 +157,7 @@
 #bcvm-toolbar .bcvm-add-tabs { display:flex; gap:4px; padding:3px; border-radius:var(--bct-radius-md); background:var(--bct-surface-weak); }
 #bcvm-toolbar .bcvm-add-tabs button { flex:1; min-width:0; border-color:transparent; background:transparent; color:var(--bct-text-muted); }
 #bcvm-toolbar .bcvm-add-tabs button[aria-selected="true"] { background:var(--bct-surface); color:var(--bct-brand-text); border-color:var(--bct-border); font-weight:700; }
+#bcvm-toolbar .bcvm-restore-audio { min-width:0; max-width:100%; white-space:normal; overflow-wrap:anywhere; }
 #bcvm-toolbar .bcvm-add-pane { display:grid; gap:8px; min-width:0; }
 #bcvm-toolbar .bcvm-following-filter { display:grid; grid-template-columns:minmax(0, 1fr) auto; gap:6px; }
 #bcvm-toolbar .bcvm-results img { flex:none; }
@@ -207,7 +208,9 @@
 #bcvm-toolbar .bcvm-channel[hidden] + .bcvm-title { color:var(--bct-text); font:inherit; font-weight:600; }
 #bcvm-toolbar .bcvm-solo { margin:4px 0 0; }
 #bcvm-toolbar .bcvm-solo[aria-pressed="true"] { color:var(--bct-brand-text); }
-#bcvm-toolbar .bcvm-solo[aria-disabled="true"] { color:var(--bct-text-muted); }
+#bcvm-toolbar .bcvm-solo[aria-disabled="true"] { color:var(--bct-text-muted); cursor:not-allowed; }
+#bcvm-toolbar .bcvm-solo-hint { display:block; margin-top:2px; color:var(--bct-text-muted); font-size:12px; overflow-wrap:anywhere; }
+#bcvm-toolbar .bcvm-solo-hint:empty { display:none; }
 #bcvm-toolbar .bcvm-entry-actions { display:flex; align-items:center; gap:2px; }
 #bcvm-toolbar :is(.bcvm-remove,.bcvm-sync) { display:inline-flex; align-items:center; justify-content:center; flex:none; width:28px; height:28px; min-height:28px; margin:0; padding:0; border:0; background:transparent; color:var(--bct-text-body); }
 #bcvm-toolbar :is(.bcvm-remove,.bcvm-sync):hover { background:var(--bct-hover); color:var(--bct-text); }
@@ -479,7 +482,7 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
         ];
     }
 
-    function soloReason(players, selected) {
+    function soloReason(players) {
         if (players.length < 2) return "보조 영상을 추가하세요.";
         if (
             document.hidden ||
@@ -494,100 +497,51 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
             )
         )
             return "모든 영상이 재생된 뒤 사용할 수 있어요.";
-        const target = players.find(({ row }) => row.solo === selected)?.video;
-        if (!target || target.muted || !target.volume) return "이 영상의 음소거와 볼륨을 먼저 조절하세요.";
-        if (
-            players.some(
-                ({ video }) =>
-                    video !== target &&
-                    !video.muted &&
-                    video.volume > 0 &&
-                    !CheeseSpanner.mainAudioOutput?.available(video)
-            )
-        )
-            return "다른 영상의 음소거를 켜거나 해당 영상에서 컴프레서를 먼저 사용하세요.";
         return "";
     }
 
     function syncSoloButtons(current) {
-        if (!current.mainEntry || (!current.open && !current.solo)) return;
+        if (!current.mainEntry) return;
         const players = soloPlayers(current);
+        const unavailable = soloReason(players);
         for (const { row } of players) {
             const button = row.solo;
-            const active = current.solo?.button === button;
-            const reason = active ? "" : soloReason(players, button);
+            const active = current.solo === button;
+            const reason = active ? "" : unavailable;
             button.hidden = players.length < 2;
             button.setAttribute("aria-pressed", String(active));
             button.setAttribute("aria-disabled", String(!!reason));
             const label = active ? "단독 듣기 취소" : "이 영상만 듣기";
             if (button.textContent !== label) button.textContent = label;
             button.title = reason || button.textContent;
+            const hint = button.hidden ? "" : reason;
+            if (row.soloHint.textContent !== hint) row.soloHint.textContent = hint;
             button.setAttribute(
                 "aria-label",
-                [row.channel.textContent || row.title.textContent, button.textContent, reason]
-                    .filter(Boolean)
-                    .join(" · ")
+                [row.channel.textContent || row.title.textContent, button.textContent].filter(Boolean).join(" · ")
             );
         }
     }
 
     function clearSolo(current) {
-        const solo = current.solo;
-        if (!solo) return;
-        current.solo = null;
-        solo.listeners.abort();
-        solo.monitor.disconnect();
-        for (const release of solo.releases) release();
-        syncSoloButtons(current);
+        if (current.solo) send(current.panel, { action: "solo-stop" });
     }
 
     function toggleSolo(current, button, event) {
         if (!event.isTrusted || view !== current || route !== videoNoFromUrl(location.href) || !current.running) return;
-        if (current.solo?.button === button) return clearSolo(current);
+        if (current.solo === button) return clearSolo(current);
         const players = soloPlayers(current);
-        const reason = soloReason(players, button);
-        if (reason || [...current.entries.values()].some((entry) => !readAuxAudio(current, entry))) {
+        const reason = soloReason(players);
+        const target = players.find(({ row }) => row.solo === button)?.row;
+        if (reason || !target) {
             current.notice.textContent = reason || "연결된 영상을 확인한 뒤 다시 선택하세요.";
             return;
         }
-        clearSolo(current);
-        const cancel = () => clearSolo(current);
-        const listeners = new AbortController();
-        const monitor = new MutationObserver((records) => {
-            const next = soloPlayers(current);
-            if (
-                route !== videoNoFromUrl(location.href) ||
-                next.length !== players.length ||
-                next.some(({ video }, i) => !video?.isConnected || video !== players[i].video) ||
-                records.some(
-                    (record) => record.attributeName === "src" && players.some(({ video }) => video === record.target)
-                )
-            )
-                cancel();
+        send(current.panel, {
+            action: "solo-start",
+            request: target === current.mainEntry ? null : target.request,
         });
-        const releases = [];
-        const solo = (current.solo = { button, listeners, monitor, releases });
-        monitor.observe(current.host, {
-            subtree: true,
-            childList: true,
-            attributes: true,
-            attributeFilter: ["src", "data-bcvm-video-no"],
-        });
-        for (const { row, video } of players) {
-            for (const name of ["volumechange", "play", "pause", "ended", "seeking", "emptied", "loadstart", "error"])
-                video.addEventListener(name, cancel, { signal: listeners.signal });
-            if (row.solo === button || video.muted || video.volume === 0) continue;
-            const release = CheeseSpanner.mainAudioOutput?.hold(video, cancel);
-            if (!release || current.solo !== solo) {
-                release?.();
-                cancel();
-                current.notice.textContent = "다른 영상의 오디오 연결을 확인한 뒤 다시 선택하세요.";
-                return;
-            }
-            releases.push(release);
-        }
-        current.notice.textContent = "";
-        syncSoloButtons(current);
+        current.notice.textContent = current.solo === button ? "" : "영상의 소리 상태를 확인한 뒤 다시 선택하세요.";
     }
 
     function replayIdentity(info) {
@@ -755,8 +709,11 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
         const solo = button("이 영상만 듣기", (event) => toggleSolo(current, solo, event));
         solo.className = "bcvm-solo";
         solo.hidden = true;
-        row.append(heading, solo);
-        return { row, heading, role, channel, title, solo };
+        const soloHint = element("span", "bcvm-solo-hint");
+        soloHint.id = "bcvm-solo-hint-" + no;
+        solo.setAttribute("aria-describedby", soloHint.id);
+        row.append(heading, solo, soloHint);
+        return { row, heading, role, channel, title, solo, soloHint };
     }
 
     function setListInfo(entry, info) {
@@ -823,6 +780,7 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
         entry.tile = createTile(screen, subNo, `보조 다시보기 ${subNo}`, entry.title.href);
         const removeEntry = (event) => {
             if (view !== current || current.entries.get(subNo) !== entry) return;
+            clearSolo(current);
             if (event.isTrusted) rememberRemovedAudio(current, entry);
             else forgetRemovedAudio(current);
             const remembered = rememberedReplays.get(current.mainId);
@@ -2414,22 +2372,7 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
         const refreshSolo = () => syncSoloButtons(current);
         for (const name of ["volumechange", "playing", "pause", "canplay", "ended", "emptied"])
             host.addEventListener(name, refreshSolo, { capture: true, signal });
-        CheeseSpanner.mainAudioOutput?.changes?.addEventListener(
-            "change",
-            () => {
-                clearSolo(current);
-                refreshSolo();
-            },
-            { signal }
-        );
-        document.addEventListener(
-            "visibilitychange",
-            () => {
-                if (document.hidden) clearSolo(current);
-                refreshSolo();
-            },
-            { signal }
-        );
+        document.addEventListener("visibilitychange", refreshSolo, { signal });
         current.list.append(current.mainEntry.row);
         searchPane.append(form, current.results);
         current.audioUndoButton = button("", (event) => restoreRemovedAudio(current, event));
@@ -2445,6 +2388,16 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
             )
         );
         toolbar.append(heading, current.notice, searchSection, createTimeline(current), listSection, layoutSection);
+        panel.addEventListener(SOLO_STATUS, (event) => {
+            if (view !== current || typeof event.detail?.active !== "boolean") return;
+            const { active, request } = event.detail;
+            const entry =
+                request === null
+                    ? current.mainEntry
+                    : [...current.entries.values()].find((item) => item.request === request);
+            current.solo = active ? entry?.solo || null : null;
+            syncSoloButtons(current);
+        });
         panel.addEventListener(STATUS, (event) => {
             if (view !== current || !Object.hasOwn(MESSAGES, event.detail?.status)) return;
             const entry = [...current.entries.values()].find(
@@ -2696,8 +2649,6 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
     document.addEventListener(AUXILIARY, syncClocks);
 
     bindFeatureOptions((options) => {
-        if (view && compressorOption !== options.audioCompressorEnabled) clearSolo(view);
-        compressorOption = options.audioCompressorEnabled;
         enabled = options.vodMultiviewEnabled === true;
         clockEnabled = enabled && options.vodBroadcastClockEnabled !== false;
         if (enabled && !unsubscribe) unsubscribe = startPageChangeDetection(reconcile);

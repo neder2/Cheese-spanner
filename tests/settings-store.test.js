@@ -1126,7 +1126,12 @@ test("settings files export exclusions only by choice and merge against the conf
     const preview = await send("preview", opted);
     assert.deepEqual(preview.summary.categoryExclusions, { current: 2, added: 1, duplicates: 2 });
     const concurrent = model.createTagExclusion("concurrent");
-    h.emitRemote("local", key, { ...initial, revision: 8, categories: [...initial.categories, concurrent] });
+    h.emitRemote("local", key, {
+        ...initial,
+        revision: 8,
+        applied: false,
+        categories: [...initial.categories, concurrent],
+    });
     const reconfirm = (await send("apply", { ...opted, fingerprint: preview.fingerprint })).result;
     assert.equal(reconfirm.status, "reconfirm");
     assert.equal(reconfirm.summary.categoryExclusions.current, 3);
@@ -1134,6 +1139,7 @@ test("settings files export exclusions only by choice and merge against the conf
     assert.deepEqual(h.local[key], {
         version: 1,
         revision: 9,
+        applied: false,
         categories: [tag, category, concurrent, model.createTagExclusion("other")],
     });
     assert.equal((await send("preview", opted)).changes, 0);

@@ -269,7 +269,9 @@
             controls.append(toggle);
             return { ...action, toggle, state };
         });
-        const remove = button("×", "등록 해제");
+        const remove = button("", "등록 해제");
+        remove.innerHTML =
+            '<svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5h10M6 2.5h4M4 4.5l.5 9h7l.5-9M6.5 7v4M9.5 7v4"/></svg>';
         remove.className = "bcls-remove";
         remove.dataset.channelId = channel.channelId;
         remove.dataset.action = "remove";
@@ -393,29 +395,25 @@
         target.searchError = "";
         target.limit = 32;
         render();
-        const current = () =>
-            active && panel === target && target.controller === controller && !controller.signal.aborted;
-        try {
-            const result = await fetchChzzkFollowingChannels({ signal: controller.signal });
-            if (!current()) return;
-            if (result.status === "ok") {
-                target.results = result.channels.map(({ id, name, image }) => ({
-                    channelId: id.toLowerCase(),
-                    channelName: name,
-                    channelImageUrl: image,
-                }));
-            } else
-                target.searchError =
-                    result.status === "login-required"
-                        ? "치지직에 로그인한 뒤 새로고침해 주세요."
-                        : "팔로잉 목록을 불러오지 못했어요. 새로고침해 주세요.";
-        } finally {
-            if (current()) {
-                target.searching = false;
-                target.controller = null;
-                render();
-            }
+        const result = await fetchChzzkFollowingChannels({ signal: controller.signal }).catch(() => ({
+            status: "lookup-error",
+        }));
+        if (!active || panel !== target || target.controller !== controller || controller.signal.aborted) return;
+        if (result.status === "ok") {
+            target.results = result.channels.map(({ id, name, image }) => ({
+                channelId: id.toLowerCase(),
+                channelName: name,
+                channelImageUrl: image,
+            }));
+        } else {
+            target.searchError =
+                result.status === "login-required"
+                    ? "치지직에 로그인한 뒤 새로고침해 주세요."
+                    : "팔로잉 목록을 불러오지 못했어요. 새로고침해 주세요.";
         }
+        target.searching = false;
+        target.controller = null;
+        render();
     }
 
     function setMode(target, following) {
@@ -650,9 +648,16 @@
         followingMode.addEventListener("click", (event) => {
             if (event.isTrusted) setMode(target, true);
         });
-        more.addEventListener("click", () => {
+        more.addEventListener("click", (event) => {
+            const hadFocus = document.activeElement === more;
+            const previousCount = list.childElementCount;
             target.limit += 32;
             render();
+            if (hadFocus && (more.hidden || event.detail === 0)) {
+                const firstAdded = list.children[previousCount];
+                if (firstAdded) firstAdded.tabIndex = -1;
+                (firstAdded || input).focus();
+            }
         });
         input.addEventListener("input", () => {
             if (target.following) {
@@ -679,6 +684,11 @@
         input.addEventListener("keydown", (event) => {
             if (event.key === "Enter" && event.isComposing) event.preventDefault();
         });
+        const stopSpaceShortcut = (event) => {
+            if (event.code === "Space" || event.key === " ") event.stopPropagation();
+        };
+        node.addEventListener("keydown", stopSpaceShortcut);
+        node.addEventListener("keyup", stopSpaceShortcut);
         document.body.append(node);
         entry.button.setAttribute("aria-expanded", "true");
         render();
@@ -857,10 +867,15 @@
 #${PANEL_ID} .bcls-top button{display:inline-grid;place-items:center;width:28px;height:28px;min-height:28px;padding:0;border:0;border-radius:var(--bct-radius-sm);background:transparent}
 #${PANEL_ID} .bcls-hint,#${PANEL_ID} .bcls-message{font-size:12px;overflow-wrap:anywhere;margin-top:10px;color:var(--bct-text-body)}
 #${PANEL_ID} .bcls-message:empty{display:none}
-#${PANEL_ID} .bcls-modes{display:flex;gap:6px;margin-top:16px}
-#${PANEL_ID} .bcls-search{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;margin-top:16px}
+#${PANEL_ID} .bcls-modes{display:flex;gap:4px;margin-top:16px;padding:3px;border-radius:var(--bct-radius-md);background:var(--bct-surface-weak)}
+#${PANEL_ID} .bcls-modes button{flex:1;min-width:0;min-height:30px;padding:4px 8px;border:1px solid transparent;border-radius:var(--bct-radius-sm);background:transparent;color:var(--bct-text-muted);font-size:13px;font-weight:400}
+#${PANEL_ID} .bcls-modes button[aria-pressed="true"]{border-color:var(--bct-brand-text);background-color:var(--bct-brand-weak);color:var(--bct-text);font-weight:700}
+#${PANEL_ID} .bcls-search{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;margin-top:8px}
 #${PANEL_ID} .bcls-search label{grid-column:1/-1;font-size:13px;font-weight:600}
-#${PANEL_ID} input{box-sizing:border-box;min-width:0;width:100%;padding:8px 10px;border:1px solid var(--bct-border-strong);border-radius:var(--bct-radius-sm);background:var(--bct-surface-weak);color:inherit;font:inherit}
+#${PANEL_ID} .bcls-search input{box-sizing:border-box;min-width:0;width:100%;height:36px;padding:6px 8px;border:1px solid var(--bct-border-strong);border-radius:var(--bct-radius-sm);background:var(--bct-surface-weak);color:inherit;font:inherit;font-size:12px}
+#${PANEL_ID} .bcls-search button{min-height:30px;padding:4px 8px;border-radius:var(--bct-radius-sm);font-size:12px}
+#${PANEL_ID} .bcls-search button[type="submit"]{border:0;background:var(--bct-brand);color:var(--bct-on-brand);font-weight:600}
+#${PANEL_ID} .bcls-search button[type="submit"]:not(:disabled):hover{background:var(--bct-brand-hover)}
 #${PANEL_ID} .bcls-list{box-sizing:content-box;list-style:none;margin:-4px;padding:4px;max-height:245px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
 /* Reserve the bolt and remove columns even when their buttons are hidden. */
 #${PANEL_ID} .bcls-row{display:grid;grid-template-columns:auto minmax(0,1fr) 28px auto 24px;grid-template-areas:"avatar info wait actions remove";align-items:center;gap:6px;padding:7px 0;border-bottom:1px solid var(--bct-border-alpha-weaker);anchor-scope:--bcls-wait-button}
@@ -877,8 +892,8 @@
     #${PANEL_ID} .bcls-fast-tip{position:fixed;position-anchor:--bcls-wait-button;position-visibility:anchors-visible;inset:auto;left:anchor(center);bottom:anchor(top);transform:translate(-50%,-4px)}
 }
 #${PANEL_ID} .bcls-fast:is(:hover,:focus-visible) .bcls-fast-tip{visibility:visible}
-#${PANEL_ID} .bcls-remove{grid-area:remove;width:24px;font-size:17px;font-weight:400;line-height:1}
-#${PANEL_ID} .bcls-remove:hover{background:var(--bct-hover);color:var(--bct-text)}
+#${PANEL_ID} .bcls-remove{grid-area:remove;width:24px;color:var(--bct-danger)}
+#${PANEL_ID} .bcls-remove:hover{background:var(--bct-hover)}
 #${PANEL_ID} .bcls-state{inline-size:1em;text-align:center;font-size:11px;font-weight:500}
 #${PANEL_ID} .bcls-avatar{grid-area:avatar;width:28px;height:28px;border-radius:50%;overflow:hidden;background-color:var(--bct-surface-weak)}
 #${PANEL_ID} .bcls-avatar img{display:block;width:100%;height:100%;object-fit:cover}

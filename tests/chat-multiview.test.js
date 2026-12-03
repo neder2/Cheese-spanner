@@ -2133,6 +2133,17 @@ test("content scripts and the dynamic ad script stay in the top frame, so chat f
                     assert.match(injection, /world:\s*"ISOLATED",\s*files:\s*\["vendor\/hls\.light\.min\.js"\]/);
                     continue;
                 }
+                if (file === path.join("shared", "recordingDownloads.js")) {
+                    assert.match(call[1], /^\s*tabId:\s*sender\.tab\.id,\s*documentIds:\s*\[sender\.documentId\]\s*$/);
+                    const injection = source.slice(call.index, call.index + 450);
+                    assert.match(injection, /world:\s*"MAIN",\s*func:\s*readRecorderFrame,\s*args:\s*\[path, source\]/);
+                    assert.match(source, /function readRecorderFrame\(path, source\)/);
+                    assert.match(source, /CheeseSpannerSettings\.isChzzkTopFrameSender\(sender, runtimeId\)/);
+                    assert.match(source, /typeof sender\.documentId === "string"/);
+                    assert.match(source, /if \(!isRecorderSender\(sender, chrome\.runtime\?\.id\)\) return/);
+                    assert.match(source, /entry\.frameId === 0\s*&&\s*entry\.documentId === sender\.documentId/);
+                    continue;
+                }
                 assert.equal(file, path.join("shared", "followingFoldersRecovery.js"));
                 assert.match(call[1], /^\s*tabId\s*:\s*id\s*,\s*documentIds\s*:\s*\[\s*probe\.documentId\s*\]\s*$/);
                 assert.match(

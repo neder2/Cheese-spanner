@@ -4,7 +4,12 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { JSDOM } = require("jsdom");
 const { createFakeChrome, waitForCondition } = require("./helpers/extension-page-fixture.js");
-const { assertUsesSharedTheme, colorLiterals, computedThemeValue } = require("./helpers/bct-theme-assertions.js");
+const {
+    assertUsesSharedTheme,
+    colorLiterals,
+    computedThemeValue,
+    cssBlocks,
+} = require("./helpers/bct-theme-assertions.js");
 const read = (file) => fs.readFileSync(path.join(__dirname, "..", file), "utf8");
 const CHANNEL = "a".repeat(32),
     SECOND = "b".repeat(32);
@@ -309,7 +314,7 @@ test("a late channel detail response cannot populate a reopened panel on a diffe
 
 test("following channels load only on explicit selection or refresh, filter locally and reuse the action writer", async (t) => {
     const f = fixture(t);
-    const rows = Array.from({ length: 35 }, (_, i) => ({
+    const rows = Array.from({ length: 70 }, (_, i) => ({
         channel: { ...channel((i + 1).toString(16).padStart(32, "0")), channelName: "팔로잉 " + i },
     }));
     const invalid = { channel: { ...channel(), channelId: [CHANNEL] } };
@@ -324,7 +329,14 @@ test("following channels load only on explicit selection or refresh, filter loca
     assert.equal(new URL(f.requests[0].url).pathname, "/service/v1/channels/followings");
     const more = [...f.panel().querySelectorAll("button")].find((el) => el.textContent === "더 보기");
     assert.equal(more.hidden, false);
+    more.focus();
     more.click();
+    assert.equal(more.hidden, false);
+    assert.equal(f.w.document.activeElement, f.action(rows[32].channel.channelId).closest("li"));
+    more.focus();
+    more.click();
+    assert.equal(more.hidden, true);
+    assert.equal(f.w.document.activeElement, f.action(rows[64].channel.channelId).closest("li"));
     const last = rows.at(-1).channel;
     assert.ok(f.action(last.channelId));
     f.type(last.channelName);
@@ -350,6 +362,24 @@ test("following channels load only on explicit selection or refresh, filter loca
     f.setFetch(async () => ({ code: 200, content: { followingList: [] } }));
     f.trustedClick(submit);
     await waitForCondition(() => f.panel().textContent.includes("팔로잉한 채널이 없어요"));
+});
+
+test("space stays in the alert dialog without cancelling its default keyboard action", async (t) => {
+    const f = fixture(t);
+    await f.open();
+    const received = [];
+    f.w.document.addEventListener("keydown", (event) => received.push(event.code));
+    f.w.document.addEventListener("keyup", (event) => received.push(event.code));
+    const button = f.panel().querySelector(".bcls-modes button:last-child");
+    for (const target of [button, f.input()]) {
+        target.focus();
+        for (const type of ["keydown", "keyup"]) {
+            const event = new f.w.KeyboardEvent(type, { key: " ", code: "Space", bubbles: true, cancelable: true });
+            assert.equal(target.dispatchEvent(event), true);
+        }
+    }
+    button.dispatchEvent(new f.w.KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true }));
+    assert.deepEqual(received, ["Tab"]);
 });
 
 test("switching away cancels following requests and unregistered channels stay disabled at the limit", async (t) => {
@@ -380,6 +410,39 @@ test("switching away cancels following requests and unregistered channels stay d
     assert.equal(f.action().disabled, true);
     assert.match(f.panel().textContent, /등록 한도 32개/);
     assert.equal(f.sent.length, 0);
+});
+
+test("following lookup handles fetch rejection on tab switch and panel close, then allows retry", async (t) => {
+    const f = fixture(t);
+    await f.open();
+    f.setFetch(
+        (_url, { signal }) =>
+            new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }))
+    );
+    const [search, following] = f.panel().querySelectorAll(".bcls-modes button");
+    f.trustedClick(following);
+    const first = f.requests.at(-1);
+    f.trustedClick(search);
+    assert.equal(first.signal.aborted, true);
+    f.trustedClick(following);
+    const second = f.requests.at(-1);
+    assert.notEqual(first, second);
+    await new Promise(setImmediate);
+    assert.equal(f.panel().querySelector(":scope > .bcls-list").getAttribute("aria-busy"), "true");
+    f.trigger().click();
+    assert.equal(second.signal.aborted, true);
+    await new Promise(setImmediate);
+    assert.equal(f.panel(), null);
+
+    await f.open();
+    f.setFetch(async () => {
+        throw new Error("offline");
+    });
+    f.trustedClick(f.panel().querySelector(".bcls-modes button:last-child"));
+    await waitForCondition(() => f.panel().textContent.includes("팔로잉 목록을 불러오지 못했어요"));
+    f.setFetch(async () => ({ code: 200, content: { followingList: [{ channel: channel() }] } }));
+    f.trustedClick(f.panel().querySelector("form button"));
+    await waitForCondition(() => f.action());
 });
 
 test("registration removal deletes both channel actions and stays synchronized with search and settings", async (t) => {
@@ -758,6 +821,11 @@ test("the header entry and panel use the shared theme and the shared bundled Pre
     const hint = f.panel().querySelector(".bcls-hint");
     const pressed = f.action(CHANNEL, "notify");
     const idle = f.action(CHANNEL, "autoOpen");
+    const selectedTab = f.panel().querySelector('.bcls-modes button[aria-pressed="true"]');
+    const selectedTabRule = cssBlocks(style.textContent).find(({ selector }) =>
+        selector.endsWith('.bcls-modes button[aria-pressed="true"]')
+    );
+    assert.match(selectedTabRule.declarations, /border-color:var\(--bct-brand-text\)/);
     assert.equal(pressed.getAttribute("aria-pressed"), "true");
     for (const [label, mark, expected] of [
         ["default dark", () => {}, ["#1c1d1f", "#ffffff", "#c9cedc", "#ffffff", "#00ffa326", "#ffffff", "#202224"]],
@@ -784,6 +852,8 @@ test("the header entry and panel use the shared theme and the shared bundled Pre
             expected,
             label
         );
+        assert.equal(value(selectedTab, "color"), value(root, "--bct-text"));
+        assert.equal(value(selectedTab, "background-color"), value(root, "--bct-brand-weak"));
         assert.equal(value(f.panel(), "box-shadow"), value(root, "--bct-shadow"), `${label} shares the popover shadow`);
     }
 });

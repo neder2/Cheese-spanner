@@ -216,6 +216,217 @@ test("clipboard-only submits during the click and does not download or look up m
     assert.deepEqual(h.downloads, []);
 });
 
+test("a native live reload during PNG encoding reports the interrupted action once and permits a fresh capture", async (t) => {
+    for (const [action, output] of [
+        ["file", "PNG 파일 저장"],
+        ["clipboard", "클립보드 복사"],
+        ["both", "PNG 파일 저장 및 복사"],
+    ]) {
+        const h = await fixture(t, { videoScreenshotEnabled: true, videoScreenshotAction: action });
+        h.delayEncoding = true;
+        h.click();
+        const finishOldEncoding = h.finishEncoding;
+        h.media("emptied");
+        const notice = h.doc.getElementById(ID + "-status");
+        assert.ok(notice);
+        assert.equal(notice.getAttribute("role"), "status");
+        assert.match(h.status(), new RegExp(output + "에 실패"));
+        assert.match(h.status(), /다시 로드.*카메라 버튼/);
+        h.currentSrc = "blob:new-quality";
+        h.loadFrame();
+        assert.equal(h.doc.getElementById(ID + "-status"), notice);
+        assert.deepEqual(h.downloads, []);
+        assert.deepEqual(h.requests, []);
+
+        h.delayEncoding = false;
+        h.click();
+        await waitForCondition(() => h.status().includes(action === "clipboard" ? "복사했습니다" : "다운로드 요청"));
+        const retryStatus = h.status();
+        finishOldEncoding();
+        await waitForAsyncCallbacks();
+        assert.equal(h.status(), retryStatus);
+        assert.equal(h.downloads.length, action === "clipboard" ? 0 : 1);
+        if (action !== "file") await assert.rejects(h.copies[0][0].data["image/png"]);
+    }
+});
+
+test("a live source change while looking up the filename reports only the outstanding file save", async (t) => {
+    const h = await fixture(t, { videoScreenshotEnabled: true, videoScreenshotAction: "both" });
+    let finishLookup;
+    h.pendingResponse = new Promise((resolve) => {
+        finishLookup = resolve;
+    });
+    h.click();
+    await waitForCondition(() => h.requests.length === 1);
+    assert.equal((await h.copies[0][0].data["image/png"]).type, "image/png");
+    h.currentSrc = "blob:new-quality"; // The asynchronous lookup can finish before the load event is delivered.
+    finishLookup();
+    await waitForCondition(() => h.status().includes("PNG 파일 저장에 실패"));
+    assert.doesNotMatch(h.status(), /복사/);
+    assert.deepEqual(h.downloads, []);
+});
+
+test("a same-VOD reload delivers the frame drawn at the press for every capture action", async (t) => {
+    for (const action of ["file", "clipboard", "both"]) {
+        const h = await fixture(t, { videoScreenshotEnabled: true, videoScreenshotAction: action }, "/video/123");
+        h.width = 1280;
+        h.height = 720;
+        h.delayEncoding = true;
+        h.click();
+        const videoAtClick = h.video;
+        h.readyState = 0;
+        h.media("emptied");
+        h.currentSrc = "blob:new-quality";
+        h.width = 1920;
+        h.height = 1080;
+        h.media("loadstart");
+        assert.equal(h.status(), "");
+
+        h.finishEncoding();
+        await waitForCondition(() => h.status().includes(action === "clipboard" ? "복사했습니다" : "다운로드 요청"));
+        assert.deepEqual(h.draws, [{ video: videoAtClick, args: [0, 0], width: 1280, height: 720 }]);
+        assert.deepEqual(
+            h.requests,
+            action === "clipboard" ? [] : ["https://api.chzzk.naver.com/service/v2/videos/123"]
+        );
+        assert.deepEqual(h.downloads, action === "clipboard" ? [] : ["2026-11-28 지난 방송 - 테스트 (00-23-45).png"]);
+        assert.equal(h.copies.length, action === "file" ? 0 : 1);
+        if (action === "both") assert.equal(await h.copies[0][0].data["image/png"], h.urls[0]);
+
+        h.readyState = 4;
+        h.click();
+        assert.equal(h.draws.length, 1, "the replacement source still needs its own verified decoded frame");
+    }
+});
+
+test("an outstanding VOD filename lookup survives a player redraw on the same video number", async (t) => {
+    const h = await fixture(t, { videoScreenshotEnabled: true, videoScreenshotAction: "both" }, "/video/123");
+    let finishLookup;
+    h.pendingResponse = new Promise((resolve) => {
+        finishLookup = resolve;
+    });
+    h.click();
+    await waitForCondition(() => h.requests.length === 1);
+    const blob = await h.copies[0][0].data["image/png"];
+    h.currentSrc = "blob:other-quality";
+    h.media("emptied");
+    h.replaceMain();
+    await h.remountPlayer();
+    h.w.history.replaceState({}, "", "/video/123/?currentTime=10");
+    h.w.dispatchEvent(new h.w.Event("popstate"));
+    h.loadFrame();
+    finishLookup();
+    await waitForCondition(() => h.downloads.length === 1);
+    assert.equal(h.draws.length, 1);
+    assert.deepEqual(h.urls, [blob]);
+    assert.match(h.status(), /다운로드 요청.*복사했습니다/);
+});
+
+test("an actual PNG encoding failure is still reported after a same-VOD reload", async (t) => {
+    const h = await fixture(t, { videoScreenshotEnabled: true }, "/video/123");
+    h.delayEncoding = true;
+    h.emptyBlob = true;
+    h.click();
+    h.currentSrc = "blob:new-quality";
+    h.loadFrame();
+    h.finishEncoding();
+    await waitForCondition(() => h.status().includes("PNG로 만들 수 없"));
+    assert.deepEqual(h.downloads, []);
+    assert.deepEqual(h.requests, []);
+});
+
+test("returning to the same VOD cannot revive a capture after visiting another video", async (t) => {
+    for (const stage of ["encoding", "filename"]) {
+        const h = await fixture(t, { videoScreenshotEnabled: true, videoScreenshotAction: "both" }, "/video/123");
+        let finishLookup;
+        if (stage === "encoding") h.delayEncoding = true;
+        else
+            h.pendingResponse = new Promise((resolve) => {
+                finishLookup = resolve;
+            });
+        h.click();
+        if (stage === "filename") await waitForCondition(() => h.requests.length === 1);
+        h.media("emptied");
+        for (const path of ["/video/456", "/video/123"]) {
+            h.w.history.pushState({}, "", path);
+            h.w.dispatchEvent(new h.w.Event("popstate"));
+        }
+        if (stage === "encoding") {
+            h.finishEncoding();
+            await assert.rejects(h.copies[0][0].data["image/png"]);
+        } else finishLookup();
+        await waitForAsyncCallbacks();
+        assert.deepEqual(h.downloads, []);
+        assert.equal(h.status(), "");
+    }
+});
+
+test("disabling capture or leaving the document discards a frozen VOD frame", async (t) => {
+    for (const transition of ["option", "pagehide"]) {
+        const h = await fixture(t, { videoScreenshotEnabled: true, videoScreenshotAction: "both" }, "/video/123");
+        h.delayEncoding = true;
+        h.click();
+        h.media("emptied");
+        if (transition === "option") {
+            await h.options({ videoScreenshotEnabled: false });
+            await h.options({ videoScreenshotEnabled: true });
+        } else {
+            h.w.dispatchEvent(new h.w.PageTransitionEvent("pagehide", { persisted: true }));
+            h.w.dispatchEvent(new h.w.PageTransitionEvent("pageshow", { persisted: true }));
+        }
+        h.finishEncoding();
+        await assert.rejects(h.copies[0][0].data["image/png"]);
+        await waitForAsyncCallbacks();
+        assert.deepEqual(h.requests, []);
+        assert.deepEqual(h.downloads, []);
+        assert.equal(h.status(), "");
+    }
+});
+
+test("a reload after handing off the outputs preserves the actual clipboard result", async (t) => {
+    for (const action of ["clipboard", "both"]) {
+        const h = await fixture(t, { videoScreenshotEnabled: true, videoScreenshotAction: action });
+        let finishCopy;
+        h.w.navigator.clipboard.write = async ([item]) => {
+            await item.data["image/png"];
+            await new Promise((resolve) => {
+                finishCopy = resolve;
+            });
+        };
+        h.click();
+        await waitForCondition(() => finishCopy && (action === "clipboard" || h.downloads.length === 1));
+        h.media("loadstart");
+        assert.equal(h.status(), "");
+        finishCopy();
+        await waitForCondition(() => h.status().includes("복사했습니다"));
+        assert.equal(h.downloads.length, action === "clipboard" ? 0 : 1);
+    }
+});
+
+test("a retry after reload can finish before an earlier clipboard acknowledgement", async (t) => {
+    const h = await fixture(t, { videoScreenshotEnabled: true, videoScreenshotAction: "clipboard" });
+    let finishOldCopy;
+    const clipboard = h.w.navigator.clipboard;
+    const originalWrite = clipboard.write;
+    clipboard.write = async ([item]) => {
+        await item.data["image/png"];
+        await new Promise((resolve) => {
+            finishOldCopy = resolve;
+        });
+    };
+    h.click();
+    await waitForCondition(() => typeof finishOldCopy === "function");
+    h.currentSrc = "blob:new-quality";
+    h.loadFrame();
+    clipboard.write = originalWrite;
+    h.copyDenied = true;
+    h.click();
+    await waitForCondition(() => h.status().includes("차단"));
+    finishOldCopy();
+    await waitForAsyncCallbacks();
+    assert.match(h.status(), /차단/);
+});
+
 test("ad, DRM, unavailable video, tainted canvas, transparent or black frame and encoding failure each stop export", async (t) => {
     const h = await fixture(t, { videoScreenshotEnabled: true });
     h.video.parentElement.classList.add("pzp-pc--adbreak");
@@ -271,6 +482,7 @@ test("route change invalidates a pending filename and blocks the previous connec
     finish();
     await waitForAsyncCallbacks();
     assert.deepEqual(h.downloads, []);
+    assert.equal(h.status(), "", "a capture on the previous route does not report failure on the new broadcast");
     h.click();
     assert.match(h.status(), /새로고침/);
     assert.equal(h.draws.length, 1);
@@ -310,6 +522,23 @@ test("a BFCache return keeps only the same verified video, source and player", a
     assert.match(h.status(), /새로고침/);
 });
 
+test("re-enabling capture restores an unchanged verified frame but waits after a media load while disabled", async (t) => {
+    const h = await fixture(t, { videoScreenshotEnabled: true });
+    h.click();
+    await waitForCondition(() => h.downloads.length === 1);
+    await h.options({ videoScreenshotEnabled: false });
+    await h.options({ videoScreenshotEnabled: true });
+    h.click();
+    await waitForCondition(() => h.downloads.length === 2);
+
+    await h.options({ videoScreenshotEnabled: false });
+    h.loadFrame();
+    await h.options({ videoScreenshotEnabled: true });
+    h.click();
+    assert.match(h.status(), /새로고침/);
+    assert.equal(h.draws.length, 2);
+});
+
 test("turning the option off and pagehide cancel delayed PNG encoding", async (t) => {
     const h = await fixture(t, { videoScreenshotEnabled: true, videoScreenshotAction: "both" });
     h.delayEncoding = true;
@@ -326,6 +555,7 @@ test("turning the option off and pagehide cancel delayed PNG encoding", async (t
     await waitForAsyncCallbacks();
     assert.deepEqual(h.downloads, []);
     assert.deepEqual(h.requests, []);
+    assert.equal(h.status(), "");
     h.w.dispatchEvent(new h.w.Event("pageshow"));
     assert.ok(h.button());
 });

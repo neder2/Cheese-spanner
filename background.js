@@ -166,12 +166,13 @@ function enqueueCompressorState(task) {
             if (compressorStartupPending) {
                 if (hasCompressorSessionStorage() && !compressorSessionCleanupStored) {
                     await storeCompressorStartupGuard();
-                    if (generation !== compressorSessionGeneration) continue;
+                } else if (data[COMPRESSOR_CLEANUP_KEY] !== true) {
+                    await storageLocalSet({ [COMPRESSOR_CLEANUP_KEY]: true });
                 }
+                if (generation !== compressorSessionGeneration) continue;
                 // Preserve the legacy choice in the same write that retires old session IDs.
-                const cleanup = { [COMPRESSOR_TABS_KEY]: [] };
+                const cleanup = { [COMPRESSOR_TABS_KEY]: [], [COMPRESSOR_CLEANUP_KEY]: false };
                 if (initializePreference) cleanup[COMPRESSOR_PREFERENCE_KEY] = preference;
-                if (data[COMPRESSOR_CLEANUP_KEY] === true) cleanup[COMPRESSOR_CLEANUP_KEY] = false;
                 await storageLocalSet(cleanup);
                 if (generation !== compressorSessionGeneration) continue;
                 if (hasCompressorSessionStorage()) {
@@ -209,16 +210,13 @@ function storageCompressorSession(kind, pending) {
 }
 
 async function storeCompressorStartupGuard() {
-    if (hasCompressorSessionStorage()) {
-        try {
+    try {
+        if (hasCompressorSessionStorage()) {
             await storageCompressorSession("set", true);
             compressorSessionCleanupStored = true;
-        } catch (error) {
-            // Keep the startup signal across worker restarts even when session storage fails.
-            await storageLocalSet({ [COMPRESSOR_CLEANUP_KEY]: true });
-            throw error;
         }
-    } else {
+    } finally {
+        // Extension reload clears session storage before a failed cleanup can be retried.
         await storageLocalSet({ [COMPRESSOR_CLEANUP_KEY]: true });
     }
     compressorStartupGuardPending = false;

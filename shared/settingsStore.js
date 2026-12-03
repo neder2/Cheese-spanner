@@ -351,6 +351,8 @@
                             return {
                                 status: "failed",
                                 stage: stage.name,
+                                attempted: Object.keys(values).map((key) => `${stage.area}:${key}`),
+                                hadEarlierWrites: applied.length > 0,
                                 rolledBack: conflicted.length === 0 && failed.length === 0,
                                 conflicted,
                                 failed,

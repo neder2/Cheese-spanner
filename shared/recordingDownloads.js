@@ -41,6 +41,87 @@
         );
     }
 
+    // Serialized by chrome.scripting for the sender's MAIN document. It must not close over worker state.
+    function readRecorderFrame(path, source) {
+        if (location.pathname !== path) return null;
+        const vod = path.startsWith("/video/");
+        const videoSelector = "video.webplayer-internal-video";
+        const hostSelector = vod ? "#player_layout.chzzk_player.type_vod" : ".chzzk_player.type_live";
+        const videos = Array.from(document.querySelectorAll(`${hostSelector} ${videoSelector}`)).filter(
+            (video) => video.currentSrc === source && !video.srcObject && !video.closest("[data-bcmv-video]")
+        );
+        if (videos.length !== 1) return null;
+        const video = videos[0];
+        const host = video.closest(hostSelector);
+        if (video.readyState < 2 || !host || host.matches(".pip_mode, .miniplayer")) return null;
+        const fiberKey = Object.getOwnPropertyNames(host).find((key) => key.startsWith("__reactFiber$"));
+        const fiber = host[fiberKey];
+        if (!fiber) return null;
+        const owners = new Map();
+        for (let peer = fiber, depth = 0; peer && depth < 10; peer = peer.return, depth++) {
+            for (const candidate of [peer, peer.alternate]) {
+                for (let hook = candidate?.memoizedState, index = 0; hook && index < 48; hook = hook.next, index++) {
+                    for (const player of [hook.memoizedState, hook.memoizedState?.current]) {
+                        const root = player?.shadowRoot;
+                        if (
+                            root instanceof Element &&
+                            root.parentElement === host &&
+                            root.querySelector(videoSelector) === video &&
+                            typeof player.constructor?.upgrade === "function"
+                        ) {
+                            const hooks = owners.get(player) || [];
+                            hooks.push(hook);
+                            owners.set(player, hooks);
+                        }
+                    }
+                }
+            }
+        }
+        if (owners.size !== 1) return null;
+        const [[player, hooks]] = owners;
+        const provider = player.srcObject;
+        const root = player.shadowRoot;
+        const core = player._corePlayer;
+        const controller = core?.player?._mediaController;
+        if (
+            !provider ||
+            provider.player !== core ||
+            controller?._hls?.media !== video ||
+            root.matches(".pzp-pc--adbreak")
+        )
+            return null;
+        let id = null;
+        if (vod && provider.protocol === "vod3:") {
+            const declared = /^vod3:\/\/2099:[\w-]+@([\w-]+)\?env=real(?:&[^#]*)?(?:#.*)?$/.exec(player.src)?.[1];
+            if (provider.data?.["@nvod:videoId"] === declared) id = declared;
+        } else if (provider.protocol === "live:") {
+            const meta = provider.data?.meta;
+            id = vod ? (meta?.liveRewind === true ? meta.videoId : null) : meta?.liveId;
+        }
+        const reader = Object.getOwnPropertyDescriptor(window, "__cheeseSpannerRecorderOwnsFrame");
+        if (
+            typeof id !== "string" ||
+            !(vod ? /^[A-Za-z0-9_-]{1,128}$/ : /^[1-9]\d{0,15}$/).test(id) ||
+            typeof reader?.value !== "function" ||
+            reader.writable ||
+            reader.configurable ||
+            reader.value(video, path, player, provider, id, source) !== true ||
+            location.pathname !== path ||
+            !host.contains(video) ||
+            host[fiberKey] !== fiber ||
+            !hooks.some((hook) => hook.memoizedState === player || hook.memoizedState?.current === player) ||
+            video.currentSrc !== source ||
+            video.srcObject ||
+            player.shadowRoot !== root ||
+            player.srcObject !== provider ||
+            player._corePlayer !== core ||
+            core.player?._mediaController !== controller ||
+            controller._hls?.media !== video
+        )
+            return null;
+        return { path, source, id };
+    }
+
     function createController({
         chrome,
         now = () => Date.now(),
@@ -338,6 +419,44 @@
             return { ok: true, routed: true, folder };
         }
 
+        async function sourceProof(message, sender) {
+            const { path, source } = message;
+            // On SPA navigation sender.url keeps the initial document URL. Chrome supplies the current route on the tab.
+            const tabUrl = sender.tab.url;
+            if (
+                Object.keys(message).length !== 5 ||
+                typeof path !== "string" ||
+                !/^\/(?:video\/[1-9]\d{0,14}|live\/[a-f0-9]{32}(?:\/simple)?)\/?$/i.test(path) ||
+                !isRecordingBlobUrl(source) ||
+                typeof tabUrl !== "string" ||
+                tabUrl.split(/[?#]/, 1)[0] !== `https://chzzk.naver.com${path}`
+            )
+                return { ok: false, error: "invalid-source-request" };
+            try {
+                const results = await chrome.scripting.executeScript({
+                    target: { tabId: sender.tab.id, documentIds: [sender.documentId] },
+                    world: "MAIN",
+                    func: readRecorderFrame,
+                    args: [path, source],
+                });
+                const entry = results?.[0];
+                const result = entry?.result;
+                if (
+                    results?.length === 1 &&
+                    entry.frameId === 0 &&
+                    entry.documentId === sender.documentId &&
+                    result?.path === path &&
+                    result.source === source &&
+                    typeof result.id === "string" &&
+                    /^[A-Za-z0-9_-]{1,128}$/.test(result.id)
+                )
+                    return { ok: true, id: result.id };
+            } catch (_) {
+                // A disabled permission, torn-down document or unavailable MAIN world cannot prove ownership.
+            }
+            return { ok: false, error: "source-unverified" };
+        }
+
         async function handleMessage(message, sender) {
             if (!isRecorderSender(sender, chrome.runtime?.id)) return { ok: false, error: "untrusted-sender" };
             if (message?.version !== MESSAGE_VERSION) return { ok: false, error: "unsupported-version" };
@@ -370,6 +489,7 @@
                 }
             }
             if (message.op === "prepare") return prepare(message);
+            if (message.op === "source-proof") return sourceProof(message, sender);
             if (message.op === "start") return startStream(message, sender);
             if (["ready", "write", "finish", "abort", "pulse"].includes(message.op))
                 return streamMessage(message, sender);

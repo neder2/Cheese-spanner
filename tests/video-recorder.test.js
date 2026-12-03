@@ -20,6 +20,7 @@ const SettingsBackup = globalThis.CheeseSpannerSettingsBackup;
 
 const CHANNEL = "0123456789abcdef0123456789abcdef";
 const BLOB = "blob:https://chzzk.naver.com/1b4e28ba-2fa1-11d2-883f-0016d3cca427";
+const NEXT_BLOB = "blob:https://chzzk.naver.com/1b4e28ba-2fa1-11d2-883f-0016d3cca428";
 const MP4 = "video/mp4;codecs=avc1.640028,mp4a.40.2";
 const WEBM = "video/webm;codecs=vp9,opus";
 const SETTINGS_STORE = "cheese-spanner:settings-store";
@@ -29,7 +30,7 @@ const PLAYER = `<div class="pzp-pc pzp-pc--controls"><div class="pzp-pc__video">
 <div class="pzp-pc__bottom-buttons-right"><button class="custom__clip-button pzp-pc__setting-button pzp-button"></button><button class="pzp-setting-button pzp-pc__setting-button" aria-label="설정"></button></div>
 ${MENU}</div>`;
 
-function createWorker(chrome, { held = false, now, directory } = {}) {
+function createWorker(chrome, { held = false, now, directory, executeScript } = {}) {
     const listeners = [];
     const permissions = { held };
     const openedTabs = [];
@@ -37,6 +38,7 @@ function createWorker(chrome, { held = false, now, directory } = {}) {
         runtime: { id: chrome.runtime.id, getURL: (path) => `chrome-extension://${chrome.runtime.id}/${path}` },
         tabs: { create: async ({ url }) => openedTabs.push(url) },
         storage: { sync: chrome.storage.sync },
+        scripting: { executeScript },
         permissions: {
             contains(spec, callback) {
                 setTimeout(() => callback(spec.permissions?.includes("downloads") && permissions.held), 0);
@@ -97,17 +99,27 @@ function fixture(
                 };
             },
         }));
-    const worker = createWorker(chrome, { held, directory });
+    const worker = createWorker(chrome, {
+        held,
+        directory,
+        async executeScript({ target, world, func, args }) {
+            assert.deepEqual(target, { tabId: 7, documentIds: ["recording-document"] });
+            assert.equal(world, "MAIN");
+            const result = w.eval(`(${func.toString()})`)(...args);
+            return [{ frameId: 0, documentId: "recording-document", result }];
+        },
+    });
     const sendMessage = chrome.runtime.sendMessage;
+    const documentUrl = w.location.href;
     chrome.runtime.sendMessage = (message, callback) => {
         if (message?.type !== Recording.MESSAGE_TYPE) return sendMessage(message, callback);
         chrome.testState.runtimeMessages.push(message);
         const sender = {
             id: chrome.runtime.id,
-            tab: { id: 7 },
+            tab: { id: 7, url: w.location.href },
             documentId: "recording-document",
             frameId: 0,
-            url: w.location.href,
+            url: documentUrl,
             origin: "https://chzzk.naver.com",
         };
         worker.controller.handleMessage(message, sender).then((response) => callback?.(response));
@@ -256,6 +268,190 @@ function nativeLoad(h, video, source) {
     dispatchTrusted(video, new h.w.Event("loadstart"));
     dispatchTrusted(video, new h.w.Event("loadeddata"));
 }
+
+function reusedNativePlayer(h, initialId, { live = false } = {}) {
+    const host = h.doc.querySelector("main");
+    host.id = live ? "live_player_layout" : "player_layout";
+    host.className = `chzzk_player type_${live ? "live" : "vod"}`;
+    const root = host.querySelector(".pzp-pc");
+    const video = root.querySelector("video");
+    video.className = "webplayer-internal-video";
+    const player = {
+        constructor: { upgrade() {} },
+        shadowRoot: root,
+        _corePlayer: { player: { _mediaController: { _hls: { media: video } } } },
+        querySelector: (selector) => root.querySelector(selector),
+    };
+    const select = (id, { ownsVideo = true } = {}) => {
+        player.srcObject = live
+            ? { protocol: "live:", player: player._corePlayer, data: { meta: { liveId: id } } }
+            : { protocol: "vod3:", player: player._corePlayer, data: { "@nvod:videoId": id } };
+        if (live) player._corePlayer.player._mediaController._hls.media = ownsVideo ? video : null;
+        else player.src = `vod3://2099:key@${id}?env=real`;
+    };
+    select(initialId);
+    host.__reactFiber$fixture = { memoizedState: { memoizedState: player } };
+    h.w.eval(readRepoFile("features", "vodMultiview", "rewindSourcePage.js"));
+    h.w.eval(readRepoFile("features", "vodMultiview", "nativePlayer.js"));
+    return { video, select };
+}
+
+test("a reused VOD player can record only a new source confirmed by the SDK and route detail", async (t) => {
+    const requested = [];
+    const h = fixture(t, {
+        path: "/video/123",
+        fetchMetadata: async (url) => {
+            requested.push(url);
+            const videoNo = Number(url.match(/videos\/(\d+)/)?.[1]);
+            return { ok: true, json: async () => ({ code: 200, content: { videoNo, videoId: "media-b" } }) };
+        },
+    });
+    await ready(h);
+    const { video, select } = reusedNativePlayer(h, "media-a");
+    nativeLoad(h, video, BLOB);
+    h.w.history.pushState({}, "", "/video/456");
+    h.w.dispatchEvent(new h.w.Event("popstate"));
+    select("media-b");
+    nativeLoad(h, video, BLOB);
+    h.click();
+    await waitForCondition(() => h.status());
+    assert.equal(h.captures.length, 0);
+    assert.deepEqual(requested, []);
+
+    nativeLoad(h, video, NEXT_BLOB);
+    await h.start();
+    assert.equal(h.captures.length, 1);
+    assert.ok(requested.some((url) => url.endsWith("/v3/videos/456")));
+    h.click();
+    await waitForCondition(() => h.downloads[0]?.done);
+});
+
+test("a recovered VOD URL is verified again after another load on the same route", async (t) => {
+    const requested = [];
+    const h = fixture(t, {
+        path: "/video/123",
+        fetchMetadata: async (url) => {
+            requested.push(url);
+            const videoNo = Number(url.match(/videos\/(\d+)/)?.[1]);
+            return { ok: true, json: async () => ({ code: 200, content: { videoNo, videoId: "media-b" } }) };
+        },
+    });
+    await ready(h);
+    const { video, select } = reusedNativePlayer(h, "media-a");
+    nativeLoad(h, video, BLOB);
+    await h.start();
+    assert.equal(
+        h.recorderMessages().some((message) => message.op === "source-proof"),
+        false
+    );
+    h.click();
+    await waitForCondition(() => h.downloads[0]?.done && !h.button().disabled);
+
+    h.w.history.pushState({}, "", "/video/456");
+    h.w.dispatchEvent(new h.w.Event("popstate"));
+    select("media-b");
+    nativeLoad(h, video, NEXT_BLOB);
+    await h.start();
+    h.click();
+    await waitForCondition(() => h.downloads[1]?.done && !h.button().disabled);
+
+    const ownershipRequests = () => requested.filter((url) => url.endsWith("/v3/videos/456")).length;
+    const initial = ownershipRequests();
+    select("media-a");
+    nativeLoad(h, video, NEXT_BLOB);
+    h.click();
+    await waitForCondition(() => /새로고침/.test(h.status()?.textContent || ""));
+    assert.equal(h.captures.length, 2);
+    assert.equal(ownershipRequests(), initial + 1);
+
+    select("media-b");
+    nativeLoad(h, video, NEXT_BLOB);
+    await h.start();
+    assert.equal(h.captures.length, 3);
+    assert.equal(ownershipRequests(), initial + 2);
+    h.click();
+    await waitForCondition(() => h.downloads[2]?.done);
+});
+
+test("late VOD route ownership cannot start capture after the native player source changes", async (t) => {
+    for (const condition of ["metadata-mismatch", "provider-replaced", "route-changed"]) {
+        await t.test(condition, async (t) => {
+            let respond;
+            const h = fixture(t, {
+                path: "/video/123",
+                fetchMetadata: () => new Promise((resolve) => (respond = resolve)),
+            });
+            await ready(h);
+            const { video, select } = reusedNativePlayer(h, "media-a");
+            nativeLoad(h, video, BLOB);
+            h.w.history.pushState({}, "", "/video/456");
+            h.w.dispatchEvent(new h.w.Event("popstate"));
+            select("media-b");
+            nativeLoad(h, video, NEXT_BLOB);
+            h.click();
+            await waitForCondition(() => respond);
+            if (condition === "provider-replaced") select("media-b");
+            if (condition === "route-changed") {
+                h.w.history.pushState({}, "", "/video/789");
+                h.w.dispatchEvent(new h.w.Event("popstate"));
+                select("media-c");
+                nativeLoad(h, video, "blob:later-vod");
+            }
+            respond({
+                ok: true,
+                json: async () => ({
+                    code: 200,
+                    content: { videoNo: 456, videoId: condition === "metadata-mismatch" ? "media-a" : "media-b" },
+                }),
+            });
+            await waitForAsyncCallbacks();
+            assert.equal(h.captures.length, 0);
+            assert.equal(h.downloads.length, 0);
+        });
+    }
+});
+
+test("a reused live player needs the current HLS video and live detail for the new channel", async (t) => {
+    const channel = "fedcba9876543210fedcba9876543210";
+    const requested = [];
+    const h = fixture(t, {
+        fetchMetadata: async (url) => {
+            requested.push(url);
+            return {
+                ok: true,
+                json: async () => ({
+                    code: 200,
+                    content: { status: "OPEN", liveId: 456, channel: { channelId: channel } },
+                }),
+            };
+        },
+    });
+    await ready(h);
+    const { video, select } = reusedNativePlayer(h, "123", { live: true });
+    nativeLoad(h, video, BLOB);
+    h.w.history.pushState({}, "", `/live/${channel}`);
+    h.w.dispatchEvent(new h.w.Event("popstate"));
+    select("456", { ownsVideo: false });
+    nativeLoad(h, video, "blob:https://chzzk.naver.com/1b4e28ba-2fa1-11d2-883f-0016d3cca429");
+    video.setAttribute(
+        "data-cheese-spanner-recorder-source",
+        JSON.stringify({ route: `/live/${channel}`, id: "456", token: 1 })
+    );
+    h.click();
+    await waitForCondition(() => h.status());
+    assert.match(h.status().textContent, /새로고침/);
+    assert.equal(h.captures.length, 0);
+    assert.deepEqual(requested, []);
+    assert.ok(h.recorderMessages().some((message) => message.op === "source-proof"));
+
+    select("456");
+    nativeLoad(h, video, NEXT_BLOB);
+    await h.start();
+    assert.equal(h.captures.length, 1);
+    assert.ok(requested.some((url) => url.endsWith(`/v3/channels/${channel}/live-detail`)));
+    h.click();
+    await waitForCondition(() => h.downloads[0]?.done);
+});
 
 function chosenDirectory({ denied = false, failWrite = false, failClose = false } = {}) {
     const writes = [];
@@ -727,10 +923,15 @@ test("recording a VOD multiview tile captures and names only its own video", asy
     assert.equal(h.button().disabled, true);
     assert.equal(button.getAttribute("aria-pressed"), "true");
     assert.match(h.downloads[0].download, /보조 영상 - 보조 채널\.mp4$/);
+    h.click(button);
+    await waitForCondition(() => h.downloads[0].done && h.status());
+    assert.equal(h.status().parentElement, player);
+    h.click(button);
+    await waitForCondition(() => h.recorders[1]?.state === "recording");
     cell.remove();
     notify();
-    await waitForCondition(() => h.downloads[0].done);
-    assert.ok(h.captures[0].every((track) => track.stopped));
+    await waitForCondition(() => h.downloads[1].done);
+    assert.ok(h.captures[1].every((track) => track.stopped));
     assert.equal(h.button().disabled, false);
 });
 
@@ -810,6 +1011,40 @@ test("the same main video records across in-page PiP, a competing preview and th
     assert.equal(h.recorders.length, 1);
     assert.equal(h.captures.length, 1);
     assert.equal(h.downloads.length, 1);
+});
+
+test("a late PiP recording result does not show on the next broadcast's player", async (t) => {
+    const h = fixture(t);
+    await ready(h);
+    const oldHost = h.doc.querySelector("main");
+    oldHost.className = "chzzk_player type_live";
+    await h.start();
+    const [recorder] = h.recorders;
+    recorder.emit("previous");
+    h.w.history.pushState(null, "", "/lives");
+    h.w.dispatchEvent(new h.w.Event("popstate"));
+    oldHost.classList.add("pip_mode");
+
+    const handleMessage = h.worker.controller.handleMessage.bind(h.worker.controller);
+    let finish;
+    h.worker.controller.handleMessage = (message, sender) => {
+        if (message.op !== "finish") return handleMessage(message, sender);
+        return new Promise((resolve) => {
+            finish = () => handleMessage(message, sender).then(resolve);
+        });
+    };
+    h.w.history.pushState(null, "", "/live/fedcba9876543210fedcba9876543210");
+    h.w.dispatchEvent(new h.w.Event("popstate"));
+    const nextHost = h.doc.createElement("main");
+    nextHost.className = "chzzk_player type_live";
+    nextHost.innerHTML = PLAYER;
+    h.prepareVideo(nextHost.querySelector("video"));
+    oldHost.replaceWith(nextHost);
+    await waitForCondition(() => finish && nextHost.contains(h.button()));
+    finish();
+    await waitForCondition(() => h.downloads[0].done && !h.button().disabled);
+    assert.equal(h.text(0), "previoustail");
+    assert.equal(h.status(), null);
 });
 
 test("recording does not follow the home preview when the original PiP is closed", async (t) => {
@@ -1258,6 +1493,60 @@ test("the worker accepts recorder requests only from a top chzzk frame of this e
     assert.deepEqual(worker.determine({ url: "x", finalUrl: BLOB }), [
         { filename: "녹화/a.mp4", conflictAction: "uniquify" },
     ]);
+});
+
+test("the recorder accepts only MAIN results from the exact verified sender document", async () => {
+    const chrome = createFakeChrome();
+    const path = "/video/123";
+    const request = { type: Recording.MESSAGE_TYPE, version: 1, op: "source-proof", path, source: BLOB };
+    const currentUrl = `https://chzzk.naver.com${path}?currentTime=20#player`;
+    const sender = {
+        id: chrome.runtime.id,
+        tab: { id: 3, url: currentUrl },
+        documentId: "original-vod-document",
+        frameId: 0,
+        url: `https://chzzk.naver.com${path}`,
+    };
+    let executions = 0;
+    const entry = { frameId: 0, documentId: sender.documentId, result: { path, source: BLOB, id: "media-id" } };
+    const worker = createWorker(chrome, {
+        async executeScript({ target, world, func, args }) {
+            executions++;
+            assert.deepEqual(target, { tabId: 3, documentIds: [sender.documentId] });
+            assert.equal(world, "MAIN");
+            assert.equal(typeof func, "function");
+            assert.deepEqual(args, [path, BLOB]);
+            return [entry];
+        },
+    });
+    assert.equal((await worker.controller.handleMessage(request, { ...sender, frameId: 1 })).ok, false);
+    assert.equal((await worker.controller.handleMessage({ ...request, path: "/video/456" }, sender)).ok, false);
+    assert.equal((await worker.controller.handleMessage({ ...request, source: "blob:opaque" }, sender)).ok, false);
+    for (const url of [
+        undefined,
+        "about:blank",
+        "https://chzzk.naver.com/video/1234",
+        "https://other.example/video/123",
+        "https://name@chzzk.naver.com/video/123",
+    ]) {
+        assert.deepEqual(await worker.controller.handleMessage(request, { ...sender, tab: { id: 3, url } }), {
+            ok: false,
+            error: "invalid-source-request",
+        });
+    }
+    assert.equal(
+        (await worker.controller.handleMessage(request, { ...sender, url: "https://other.example/" })).ok,
+        false
+    );
+    assert.equal(executions, 0);
+    assert.deepEqual(await worker.controller.handleMessage(request, sender), { ok: true, id: "media-id" });
+    const fromList = { ...sender, url: "https://chzzk.naver.com/lives" };
+    assert.deepEqual(await worker.controller.handleMessage(request, fromList), { ok: true, id: "media-id" });
+    entry.documentId = "next-vod-document";
+    assert.equal((await worker.controller.handleMessage(request, sender)).ok, false);
+    entry.documentId = sender.documentId;
+    entry.result = null;
+    assert.equal((await worker.controller.handleMessage(request, sender)).ok, false);
 });
 
 test("remembered blobs expire and stay bounded", async () => {

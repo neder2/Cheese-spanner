@@ -7,6 +7,7 @@
     const ID = "cheese-spanner-video-screenshot";
     const CONTROLS = ".pzp-pc__bottom-buttons-right";
     const LABEL = "화면 캡처";
+    const ACTION_LABELS = { file: "PNG 파일 저장", clipboard: "클립보드 복사", both: "PNG 파일 저장 및 복사" };
     const ICON =
         '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true" focusable="false"><path d="M3 7.5h4l1.7-3h6.6l1.7 3h4v12H3z"/><circle cx="12" cy="13" r="3.6"/></svg>';
     let options = {};
@@ -46,8 +47,23 @@
     }
 
     function cancel() {
-        activeCapture?.abort();
+        activeCapture?.controller.abort();
         activeCapture = null;
+    }
+
+    function hasVodFrameFor(capture, key) {
+        return Boolean(capture?.vodKey && capture.vodKey === key);
+    }
+
+    function cancelForReload(target) {
+        const capture = activeCapture;
+        if (!capture || capture.controller.signal.aborted) return;
+        if (capture.pendingAction && hasVodFrameFor(capture, routeKey(location.pathname))) return;
+        capture.controller.abort();
+        if (capture.pendingAction && isCurrent(target))
+            report(
+                `영상이 다시 로드되어 ${ACTION_LABELS[capture.pendingAction]}에 실패했습니다. 재생 후 카메라 버튼을 다시 눌러 주세요.`
+            );
     }
 
     function routeKey(path) {
@@ -110,10 +126,15 @@
     function onMedia(event) {
         const video = event.target;
         if (!event.isTrusted || !(video instanceof HTMLVideoElement) || !video.matches(MEDIA)) return;
+        if (hidden || !options.videoScreenshotEnabled) {
+            loads.delete(video);
+            if (suspendedFrame?.video === video) suspendedFrame = null;
+            return;
+        }
         const load = loads.get(video);
         if (event.type === "loadeddata" && (!load || load.ready)) return;
         loads.delete(video);
-        if (event.type !== "loadeddata" && binding?.video === video) cancel();
+        if (event.type !== "loadeddata" && binding?.video === video) cancelForReload(binding);
         if (event.type === "emptied") return;
         const key = routeKey(location.pathname);
         if (nativeVideo(key) !== video) return;
@@ -156,8 +177,9 @@
         );
     }
 
-    function unmount() {
-        cancel();
+    function unmount(nextKey = null) {
+        // The player controls may be rebuilt while a captured VOD frame is being saved.
+        if (!hasVodFrameFor(activeCapture, nextKey)) cancel();
         clearStatus();
         if (!binding) return;
         binding.button.removeEventListener("click", onClick);
@@ -180,7 +202,7 @@
             binding.button.parentElement === controls
         )
             return;
-        unmount();
+        unmount(key);
         if (!controls) return;
         const button = document.createElement("button");
         button.id = ID;
@@ -266,6 +288,8 @@
             return;
         }
         const { video, path, id } = target;
+        // A reload permits a retry even if the browser still owes the earlier clipboard result.
+        if (activeCapture?.controller.signal.aborted) activeCapture = null;
         if (activeCapture) return;
         if (
             u.isLiveAdBreakActive() ||
@@ -290,25 +314,38 @@
                 "이 방송의 영상이 새로 로드되면 캡처할 수 있습니다. 이미 재생 중이면 페이지를 새로고침해 주세요."
             );
         }
-        const controller = new AbortController();
-        activeCapture = controller;
-        const current = () => !controller.signal.aborted && isCurrent(target) && hasOwnedFrame(target);
         const action = options.videoScreenshotAction;
+        const capture = { controller: new AbortController(), pendingAction: action, vodKey: null };
+        activeCapture = capture;
+        const current = () => {
+            if (capture.controller.signal.aborted) return false;
+            if (capture.vodKey) return hasVodFrameFor(capture, routeKey(location.pathname));
+            if (!isCurrent(target)) return false;
+            if (hasOwnedFrame(target)) return true;
+            cancelForReload(target);
+            return false;
+        };
+        const canReport = () => activeCapture === capture && binding?.key === target.key && isCurrent(binding);
         const time = Date.now();
         try {
-            const frame = framePng(video).then((blob) => {
+            const encoding = framePng(video);
+            // drawImage has already copied the verified frame. A VOD can change source while this canvas encodes.
+            if (target.key.startsWith("video/")) capture.vodKey = target.key;
+            const frame = encoding.then((blob) => {
                 if (!current()) throw new Error("source-changed");
+                // Clipboard delivery now has the verified PNG. The file may still be waiting for its name.
+                capture.pendingAction = action === "clipboard" ? null : "file";
                 return blob;
             });
             const copying = action === "file" ? null : copyFrame(frame);
             const blob = await frame;
-            if (!current()) return;
             let fileStatus = "";
             if (action !== "clipboard") {
+                if (!current()) return;
                 const label = await u.getMediaFileNameLabel({
                     live: u.isLiveRoute(path),
                     id,
-                    signal: controller.signal,
+                    signal: capture.controller.signal,
                     credentials: "omit",
                 });
                 if (!current()) return;
@@ -319,21 +356,22 @@
                 } catch (_) {
                     fileStatus = "PNG 다운로드 실패";
                 }
+                capture.pendingAction = null;
             }
             const copyStatus = copying
                 ? (await copying)
                     ? "클립보드에 복사했습니다."
                     : "클립보드 복사가 차단됐습니다."
                 : "";
-            if (current()) report([fileStatus, copyStatus].filter(Boolean).join(" · "));
+            if (canReport()) report([fileStatus, copyStatus].filter(Boolean).join(" · "));
         } catch (error) {
-            if (!current()) return;
+            if (!current() || !canReport()) return;
             if (error.name === "SecurityError") report("영상의 보안 정책으로 캡처할 수 없습니다.");
             else if (error.message === "blank-frame")
                 report("검은색 또는 투명한 프레임입니다. 다른 장면에서 다시 눌러 주세요.");
             else report("현재 프레임을 PNG로 만들 수 없습니다.");
         } finally {
-            if (activeCapture === controller) activeCapture = null;
+            if (activeCapture === capture) activeCapture = null;
         }
     }
 
@@ -347,11 +385,6 @@
             }
             markUnobservedSource(video);
         }
-        for (const type of MEDIA_EVENTS) {
-            if (enabled) document.addEventListener(type, onMedia, true);
-            else document.removeEventListener(type, onMedia, true);
-        }
-        if (!enabled) loads = new WeakMap();
         if (ready && enabled) {
             if (observer) return;
             u.ensureUiTheme?.();
@@ -361,7 +394,8 @@
 #${ID} { position:relative; display:inline-flex; align-items:center; justify-content:center; width:36px; height:36px; padding:6px; border:0; background:transparent; color:inherit; cursor:pointer; flex-shrink:0; }
 #${ID}:focus-visible { outline:2px solid var(--bct-focus-ring); outline-offset:2px; }
 .pzp-pc:not(.pzp-pc--controls) #${ID}:not(:focus-visible) { opacity:0; pointer-events:none; }
-#${ID}-status { position:absolute; right:16px; bottom:64px; z-index:51; max-width:calc(100% - 32px); padding:6px 10px; border-radius:var(--bct-radius-md); background:rgba(0,0,0,.8); color:#fff; font:12px/1.5 var(--bct-font); pointer-events:none; }
+.pzp-pc:has(> #${ID}-status) #${ID} > .cheese-spanner-player-tooltip { visibility:hidden; }
+#${ID}-status { position:absolute; right:16px; bottom:64px; z-index:51; box-sizing:border-box; max-width:calc(100% - 32px); overflow-wrap:anywhere; padding:6px 10px; border-radius:var(--bct-radius-md); background:rgba(0,0,0,.8); color:#fff; font:12px/1.5 var(--bct-font); pointer-events:none; }
 `
             );
             observer = u.createMutationObserverSync({
@@ -390,6 +424,7 @@
             event.persisted && binding && hasOwnedFrame(binding)
                 ? { video: binding.video, load: loads.get(binding.video) }
                 : null;
+        loads = new WeakMap();
         hidden = true;
         update();
     });
@@ -411,6 +446,10 @@
         update();
     });
     u.bindFeatureOptions((next) => {
+        if (next.videoScreenshotEnabled && !options.videoScreenshotEnabled) {
+            // Keep watching once enabled so a load while the option is off invalidates an earlier frame.
+            for (const type of MEDIA_EVENTS) document.addEventListener(type, onMedia, true);
+        }
         options = next;
         if (!options.videoScreenshotEnabled) suspendedFrame = null;
         update();

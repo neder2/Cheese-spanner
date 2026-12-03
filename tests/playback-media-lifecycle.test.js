@@ -1564,6 +1564,43 @@ test("audio compressor output survives tab reload, options and remounts without 
     assert.equal(b.button().getAttribute("aria-pressed"), "false");
 });
 
+test("a new broadcast's compressor controls follow its main video while the former PiP is still connected", async (t) => {
+    const chrome = createFakeChrome({ sync: { audioCompressorEnabled: true } });
+    const page = await createCompressorPage(t, chrome, { responseState: { active: true, volume: 0.63 } });
+    const { dom, document, contexts } = page;
+    const oldGain = contexts[0].gain.gain;
+    const pip = document.createElement("section");
+    pip.className = "chzzk_player pip_mode";
+    const oldPlayer = page.video.parentElement;
+    oldPlayer.before(pip);
+    pip.append(oldPlayer);
+    dom.window.history.pushState({}, "", "/lives");
+    dom.window.dispatchEvent(new dom.window.Event("cheese-spanner:routechange"));
+    await waitForCondition(() => !page.button());
+
+    const nextPlayer = document.createElement("div");
+    nextPlayer.className = "chzzk_player type_live pzp-pc";
+    nextPlayer.innerHTML = `<video></video><div class="pzp-pc__volume-control">
+        <button class="pzp-pc__volume-button" type="button"></button></div>`;
+    const nextVideo = nextPlayer.querySelector("video");
+    nextVideo.getBoundingClientRect = () => ({ width: 800, height: 360, left: 0, top: 0, right: 800, bottom: 360 });
+    nextPlayer.querySelector(".pzp-pc__volume-control").getBoundingClientRect =
+        document.getElementById("volume").getBoundingClientRect;
+    document.body.prepend(nextPlayer);
+    dom.window.history.pushState({}, "", "/live/other-channel");
+    dom.window.dispatchEvent(new dom.window.Event("cheese-spanner:routechange"));
+
+    await waitForCondition(() => nextPlayer.contains(page.button()));
+    const output = dom.window.CheeseSpanner.mainAudioOutput;
+    assert.equal(output.available(nextVideo), true);
+    assert.equal(output.available(page.video), false);
+    const slider = document.getElementById("cheese-spanner-audio-compressor-volume");
+    slider.value = "25";
+    dispatchTrusted(slider, new dom.window.Event("input", { bubbles: true }));
+    assert.equal(oldGain.value, 1, "the old video's output stays in bypass");
+    assert.equal(contexts[0].gain.gain.value, 0.25);
+});
+
 test("an already mounted auxiliary inherits a late tab compressor response and edits stay with that player", async (t) => {
     const chrome = createFakeChrome({
         sync: { audioCompressorEnabled: true, vodMultiviewEnabled: true },
@@ -1605,6 +1642,18 @@ test("an already mounted auxiliary inherits a late tab compressor response and e
     assert.equal(button().getAttribute("aria-pressed"), "true");
     assert.equal(slider().value, "63");
     assert.equal(contexts[1].gain.gain.value, 0.63);
+
+    dom.window.CheeseSpannerVodNative = {
+        auxiliaryAt: (target) => (player.contains(target) ? { root: player, player: video, media: video } : null),
+    };
+    slider().closest(".pzp-pc__volume-control").getBoundingClientRect = volume.getBoundingClientRect;
+    video.volume = 0.4;
+    const wheel = new dom.window.WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -100 });
+    dispatchTrusted(slider(), wheel);
+    assert.equal(wheel.defaultPrevented, true);
+    assert.equal(slider().getAttribute("aria-valuetext"), "68%");
+    assert.equal(contexts[1].gain.gain.value, 0.68);
+    assert.equal(video.volume, 0.4, "the auxiliary's native audio is independent of compressor output");
 
     const output = dom.window.CheeseSpanner.mainAudioOutput;
     const source = contexts[1].source;

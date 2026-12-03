@@ -165,7 +165,7 @@ const resolvingReplayEntryIds = new Set();
 // Channel ID -> { status: "queued" | "requesting" | "loading" | "ready" | "failed", url }. Page memory only.
 const channelIconStates = new Map();
 const channelIconQueue = [];
-const channelIconAbortController = new AbortController();
+let channelIconAbortController = new AbortController();
 let channelIconActiveLookups = 0;
 
 function resetViewPages() {
@@ -1505,6 +1505,9 @@ function createActivityTime(entry, at, label) {
     link.title = "활동 시각의 다시보기 열기";
     link.setAttribute("aria-label", `${label} 활동 시각의 다시보기 열기`);
     link.addEventListener("click", (event) => handleTitleClick(event, entry, at));
+    link.addEventListener("auxclick", (event) => {
+        if (event.button === 1) void handleTitleClick(event, entry, at);
+    });
     link.append(time);
     return link;
 }
@@ -1547,15 +1550,21 @@ async function handleTitleClick(event, entry, activityAt = null) {
         const baseUrl = `https://chzzk.naver.com/video/${encodeURIComponent(videoNo)}`;
         const position = activityAt === null ? null : await resolveActivityReplay(entry, videoNo, activityAt);
         openUrlInNewTab(position || baseUrl, pendingWindow);
+        const openedMessage =
+            activityAt === null
+                ? "다시보기 링크 확인"
+                : position
+                  ? "활동 시각의 다시보기 열림"
+                  : "시각을 확인할 수 없어 다시보기 기본 위치로 이동";
         if (replayUrl) {
-            showMessage(position ? "활동 시각의 다시보기 열림" : "시각을 확인할 수 없어 다시보기 기본 위치로 이동");
+            showMessage(openedMessage);
             return;
         }
         try {
             await persistReplayVideoNo(entry, videoNo);
-            showMessage("다시보기 링크 확인");
+            showMessage(openedMessage);
         } catch (_) {
-            showMessage("다시보기 링크 확인 · 기록에 링크 저장 실패", "error");
+            showMessage(openedMessage + " · 기록에 링크 저장 실패", "error");
         }
     } catch (_) {
         if (pendingWindow && !pendingWindow.closed) pendingWindow.close();
@@ -1789,13 +1798,14 @@ function setChannelIconHost(host, value) {
 
 async function lookupChannelIcon(channelId) {
     const state = channelIconStates.get(channelId);
+    const { signal } = channelIconAbortController;
     state.status = "requesting";
     let url = "";
     try {
         const json = await fetchJson(`${API_BASE}/${encodeURIComponent(channelId)}`, {
             credentials: "omit",
             headers: { Accept: "application/json" },
-            signal: channelIconAbortController.signal,
+            signal,
             timeoutMs: CHANNEL_ICON_TIMEOUT_MS,
         });
         if (json?.code === 200 && json.content?.channelId === channelId) {
@@ -1804,7 +1814,8 @@ async function lookupChannelIcon(channelId) {
     } catch (_) {
         // Failed, timed-out, or cancelled lookups stay text-only and are not retried in this page.
     }
-    if (!url || channelIconAbortController.signal.aborted) {
+    if (signal.aborted) return;
+    if (!url) {
         state.status = "failed";
         return;
     }
@@ -1841,7 +1852,10 @@ function requestChannelIcons(root) {
 
 function cancelChannelIconLookups() {
     channelIconAbortController.abort();
-    for (const channelId of channelIconQueue.splice(0)) channelIconStates.get(channelId).status = "failed";
+    channelIconQueue.length = 0;
+    for (const [channelId, state] of channelIconStates) {
+        if (state.status === "queued" || state.status === "requesting") channelIconStates.delete(channelId);
+    }
 }
 
 function buildHistoryEmptyState() {
@@ -2389,6 +2403,7 @@ function appendActivityRows(fragment, rows) {
     let previousGroup = null;
     for (const row of rows) {
         const item = document.createElement("li");
+        if (row.entry && row.id) item.dataset.activityKey = JSON.stringify([row.entry.id, row.id]);
         if (row.group !== previousGroup) {
             previousGroup = row.group;
             item.dataset.groupStart = "1";
@@ -2409,6 +2424,18 @@ function appendActivityRows(fragment, rows) {
         item.appendChild(line);
         fragment.appendChild(item);
     }
+}
+
+function updateActivityList(fragment) {
+    const focused = document.activeElement;
+    const restore = activityListEl.contains(focused);
+    const key = restore && focused.closest("[data-activity-key]")?.dataset.activityKey;
+    activityListEl.replaceChildren(fragment);
+    if (restore) {
+        const row = Array.from(activityListEl.children).find((item) => key && item.dataset.activityKey === key);
+        (row?.querySelector(".history-activity-replay") || activityTypeEl).focus({ preventScroll: true });
+    }
+    requestChannelIcons(activityListEl);
 }
 
 // Donation refresh tools only matter for the donation list, but a running refresh keeps its progress and cancel
@@ -2435,6 +2462,7 @@ function renderActivity(donations) {
         appendActivityRows(
             fragment,
             getPageRows("activity", donations.rows).map((row) => ({
+                id: row.id,
                 group: row.channelId || row.channelName,
                 entry: row.entry,
                 channelId: row.channelId,
@@ -2453,8 +2481,7 @@ function renderActivity(donations) {
                     : "이 조건에 보관된 후원 없음. ‘후원 내역 갱신’으로 확인.";
             fragment.appendChild(empty);
         }
-        activityListEl.replaceChildren(fragment);
-        requestChannelIcons(activityListEl);
+        updateActivityList(fragment);
         return;
     }
     const matching = entries.filter(matchesHistoryQuery);
@@ -2476,6 +2503,7 @@ function renderActivity(donations) {
     appendActivityRows(
         fragment,
         getPageRows("activity", rows).map(({ entry, activity }) => ({
+            id: activity.id,
             group: entry.id,
             entry,
             channelId: entry.channelId,
@@ -2492,8 +2520,7 @@ function renderActivity(donations) {
         empty.textContent = "이 조건에 보관된 내역 없음";
         fragment.appendChild(empty);
     }
-    activityListEl.replaceChildren(fragment);
-    requestChannelIcons(activityListEl);
+    updateActivityList(fragment);
 }
 
 function hideMessage() {
@@ -2824,6 +2851,11 @@ donationImportCancel.addEventListener("click", () => {
 });
 window.addEventListener("pagehide", () => donationImportPort?.disconnect());
 window.addEventListener("pagehide", cancelChannelIconLookups);
+window.addEventListener("pageshow", (event) => {
+    if (!event.persisted || !channelIconAbortController.signal.aborted) return;
+    channelIconAbortController = new AbortController();
+    requestChannelIcons(document.getElementById(`${activeHistoryView}Panel`));
+});
 clearDonationImportButton.addEventListener("click", async () => {
     if (!confirm("갱신한 후원 내역과 조회 상태를 초기화? 실시간 저장 기록 유지.")) return;
     try {

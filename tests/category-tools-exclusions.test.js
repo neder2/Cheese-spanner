@@ -139,6 +139,102 @@ test("category search requires trusted explicit selection and commits only after
     assert.match(button.textContent, /제외 중/);
 });
 
+test("a trusted switch pauses both tabs while saved exclusions stay editable and restore on a new page", async (t) => {
+    const worker = withState(3, [category()]);
+    const first = await createCategoryUI(t, { worker });
+    const second = await createCategoryUI(t, { worker });
+    const switchOf = (ui) => ui.window.document.querySelector('#cheese-spanner-category-exclusions [role="switch"]');
+    const toggle = switchOf(first);
+    const plus = first.window.document.querySelector("[data-category-add-open]");
+    assert.ok(plus.querySelector('svg[aria-hidden="true"]'));
+    assert.equal(plus.getAttribute("title"), "제외 항목 추가");
+    assert.equal(toggle.textContent.trim(), "");
+    assert.ok(toggle.getAttribute("aria-label"));
+    assert.equal(toggle.getAttribute("aria-checked"), "true");
+    toggle.click();
+    await settle();
+    assert.equal(worker.storage.categoryWrites.length, 0);
+
+    const gate = worker.storage.pauseNext("set");
+    toggle.setAttribute("aria-checked", "false");
+    first.trustedClick(toggle);
+    await gate.started;
+    try {
+        assert.equal(toggle.getAttribute("aria-checked"), "true", "the committed isolated state drives the switch");
+        assert.equal(toggle.getAttribute("aria-disabled"), "true");
+        first.trustedClick(toggle);
+        assert.equal(first.messages.filter((message) => message.operation.kind === "setApplied").length, 1);
+    } finally {
+        gate.release();
+    }
+    await settle();
+    for (const ui of [first, second]) {
+        await ui.hooks.apply();
+        assert.equal(switchOf(ui).getAttribute("aria-checked"), "false");
+        assert.equal(hidden(ui, "a"), false);
+    }
+    first.hooks.listSearch("Beta");
+    await first.hooks.apply();
+    assert.equal(hidden(first, "a"), true, "pausing exclusions still respects the independent list search");
+    assert.equal(hidden(first, "b"), false);
+    first.hooks.listSearch("");
+    const other = category("SPORTS", "A", "다른 게임");
+    await addSelectedCategory(second, other);
+    const fresh = await createCategoryUI(t, { worker });
+    await fresh.hooks.apply();
+    assert.equal(switchOf(fresh).getAttribute("aria-checked"), "false");
+    assert.equal(hidden(fresh, "b"), false);
+    assert.deepEqual(worker.storage.local[CATEGORY_KEY].categories, [category(), other]);
+
+    worker.storage.failNext("set");
+    fresh.trustedClick(switchOf(fresh));
+    await settle();
+    assert.equal(switchOf(fresh).getAttribute("aria-checked"), "false");
+    assert.match(fresh.window.document.querySelector("[data-category-store-status]").textContent, /저장 실패/);
+    fresh.trustedClick(switchOf(fresh));
+    await settle();
+    for (const ui of [first, second, fresh]) {
+        await ui.hooks.apply();
+        assert.equal(switchOf(ui).getAttribute("aria-checked"), "true");
+        assert.equal(hidden(ui, "a"), true);
+        assert.equal(hidden(ui, "b"), true);
+        assert.equal(hidden(ui, "c"), false);
+    }
+});
+
+for (const pending of [true, false]) {
+    test(`Escape closes the category picker ${pending ? "while saving" : "after saving"} a focused result`, async (t) => {
+        const ui = await createCategoryUI(t);
+        const menu = ui.open();
+        await search(ui, "게임", [category()]);
+        const opener = ui.window.document.querySelector("[data-category-add-open]");
+        const resultButton = menu.querySelector("[data-category-add]");
+        resultButton.focus();
+        const gate = ui.worker.storage.pauseNext("set");
+        ui.trustedClick(resultButton);
+        await gate.started;
+        let released = false;
+        const release = () => {
+            if (released) return;
+            released = true;
+            gate.release();
+        };
+        t.after(release);
+        if (!pending) {
+            release();
+            await settle();
+        }
+        const active = ui.window.document.activeElement;
+        assert.equal(active, menu.querySelector("[data-category-search]"));
+        dispatchTrusted(active, new ui.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        assert.equal(opener.getAttribute("aria-expanded"), "false");
+        assert.equal(ui.window.document.activeElement, opener);
+        release();
+        await settle();
+        assert.equal(ui.worker.storage.local[CATEGORY_KEY].categories.length, 1);
+    });
+}
+
 test("two open menus share sequential additions and individual removal through the packaged worker", async (t) => {
     const worker = withState(0, []);
     const first = await createCategoryUI(t, { worker });

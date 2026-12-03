@@ -318,10 +318,11 @@
             const json = await fetchJson(url, { timeoutMs: FETCH_TIMEOUT_MS });
             if (!isCurrentMetadataRequest(current, requestId, channelId)) return;
             const nextMetadata = extractMetadataFromLiveDetail(json, channelId);
-            if (nextMetadata.channelId !== channelId) return;
+            if (nextMetadata.channelId !== channelId) throw new Error("Mismatched live-detail channel");
             // CLOSE 응답의 liveId는 지난 방송이다. status가 없으면 실제 재생 중인 본영상만 현재 방송의 근거로 쓴다.
             const liveConfirmed =
                 nextMetadata.status === "OPEN" || (!nextMetadata.status && isVideoActive(attachedVideo));
+            if (liveConfirmed && !nextMetadata.liveId) throw new Error("Missing live-detail broadcast ID");
             const pinnedLiveId = getPinnedLiveId(current);
             if (pinnedLiveId && nextMetadata.liveId && nextMetadata.liveId !== pinnedLiveId) {
                 endSession();

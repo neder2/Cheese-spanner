@@ -307,15 +307,18 @@
         } else local.liveStartChannels = [];
         local.multiviewDelays = {};
         local.multiviewQualities = {};
+        let skippedMultiviewValues = 0;
         for (const key of Object.keys(localData).sort()) {
             const delayId = multiviewChannel(key, MULTIVIEW_DELAY_PREFIX);
             const qualityId = multiviewChannel(key, MULTIVIEW_QUALITY_PREFIX);
             if (delayId) {
                 const value = readValid(validateMultiviewDelay, localData[key]);
                 if (value) local.multiviewDelays[delayId] = value;
+                else skippedMultiviewValues++;
             } else if (qualityId) {
                 const value = readValid(validateMultiviewQuality, localData[key]);
                 if (value !== undefined) local.multiviewQualities[qualityId] = value;
+                else skippedMultiviewValues++;
             }
         }
         for (const name of ["multiviewDelays", "multiviewQualities"]) {
@@ -351,6 +354,7 @@
                 local,
             },
             omitted,
+            skippedMultiviewValues,
         };
     }
 

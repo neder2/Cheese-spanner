@@ -329,8 +329,8 @@
   display:none;
   position:absolute;
   top:calc(100% + 8px);
-  right:0;
-  width:232px;
+  right:var(--bcmb-calendar-right, 0px);
+  width:min(232px, calc(100vw - 16px));
   padding:12px;
   border:1px solid var(--bct-border);
   border-radius:var(--bct-radius-lg);
@@ -705,6 +705,16 @@ ${CALENDAR_LEVELS.map(
         return widget;
     }
 
+    function positionCalendar(widget) {
+        const viewport = document.documentElement.clientWidth || window.innerWidth;
+        const width = Math.min(232, viewport - 16);
+        const right = widget.getBoundingClientRect().right;
+        const offset = right - Math.max(8 + width, Math.min(right, viewport - 8));
+        const value = offset + "px";
+        if (widget.style.getPropertyValue("--bcmb-calendar-right") !== value)
+            widget.style.setProperty("--bcmb-calendar-right", value);
+    }
+
     function installWidgetInteractions(widget) {
         widget.addEventListener("click", (event) => {
             const navButton = event.target?.closest?.("[data-bcmb-nav]");
@@ -758,8 +768,12 @@ ${CALENDAR_LEVELS.map(
             if (event.key === "Escape") setCalendarOpen(widget, false);
         });
 
-        widget.addEventListener("mouseenter", () => flushDeferredCalendarRerender(widget));
-        widget.addEventListener("focusin", () => flushDeferredCalendarRerender(widget));
+        const prepareCalendar = () => {
+            positionCalendar(widget);
+            flushDeferredCalendarRerender(widget);
+        };
+        widget.addEventListener("mouseenter", prepareCalendar);
+        widget.addEventListener("focusin", prepareCalendar);
 
         installCalendarCloseListener();
     }
@@ -786,6 +800,7 @@ ${CALENDAR_LEVELS.map(
     function setCalendarOpen(widget, open) {
         if (!widget) return;
         if (!isCalendarEnabled()) open = false;
+        if (open) positionCalendar(widget);
         const wasOpen = widget.getAttribute("data-open") === "1";
         widget.setAttribute("data-open", open ? "1" : "0");
         widget.setAttribute("aria-expanded", open ? "true" : "false");
@@ -964,6 +979,7 @@ ${CALENDAR_LEVELS.map(
 
         let widget = document.getElementById(WIDGET_ID);
         if (widget && currentChannelId === channelId && widget.isConnected && isVisible(widget)) {
+            if (isCalendarInteractionActive(widget)) positionCalendar(widget);
             clearHostRetryTimer();
             nextHostRetryAt = 0;
             hostRetryDelayMs = HOST_RETRY_INITIAL_MS;
@@ -1227,7 +1243,9 @@ ${CALENDAR_LEVELS.map(
         const meta =
             replayCount > 0
                 ? `총 ${formatDuration(totalSeconds)} · ${replayCount}${limited}개 다시보기`
-                : "다시보기 없음";
+                : month.partial
+                  ? "조회 범위 안에 다시보기 없음"
+                  : "다시보기 없음";
 
         setWidgetState(widget, state || (totalSeconds > 0 ? "ready" : "empty"), value, meta, label);
     }
@@ -1479,6 +1497,11 @@ ${CALENDAR_LEVELS.map(
         if (limitEl) limitEl.hidden = true;
         if (monthEl) monthEl.textContent = `${year}.${String(month).padStart(2, "0")}`;
         if (countEl) countEl.textContent = "조회 실패";
+        renderBlankCalendarDays(
+            widget?.querySelector(".bcmb-days"),
+            getKstMonthInfo(Date.now(), year, month),
+            "조회 실패"
+        );
         if (footEl) footEl.textContent = "잠시 후 다시 시도";
         setWidgetState(
             widget,
@@ -1502,7 +1525,7 @@ ${CALENDAR_LEVELS.map(
         }
     }
 
-    function renderBlankCalendarDays(daysEl, month) {
+    function renderBlankCalendarDays(daysEl, month, status = "조회 중") {
         if (!daysEl || !month) return;
         const fragment = document.createDocumentFragment();
         for (let i = 0; i < month.firstWeekday; i++) {
@@ -1516,7 +1539,7 @@ ${CALENDAR_LEVELS.map(
             item.className = "bcmb-day";
             item.textContent = String(day);
             item.setAttribute("data-date-key", formatDateKey({ year: month.year, month: month.month, day }));
-            item.setAttribute("aria-label", `${month.month}월 ${day}일 조회 중`);
+            item.setAttribute("aria-label", `${month.month}월 ${day}일 ${status}`);
             fragment.appendChild(item);
         }
         daysEl.replaceChildren(fragment);
@@ -1711,7 +1734,10 @@ ${CALENDAR_LEVELS.map(
                     item.setAttribute("aria-label", `${month.month}월 ${day}일 ${continuedText}`);
                 }
             } else {
-                item.setAttribute("aria-label", `${month.month}월 ${day}일 방송 없음`);
+                item.setAttribute(
+                    "aria-label",
+                    `${month.month}월 ${day}일 ${month.partial ? "방송 여부 미확인" : "방송 없음"}`
+                );
             }
             fragment.appendChild(item);
         }

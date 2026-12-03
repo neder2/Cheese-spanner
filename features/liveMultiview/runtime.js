@@ -184,13 +184,14 @@ ${root.multiviewView.bottomGripCss(`#${ID} .bcmv-separator[data-path="bottom"]`)
 .bcmv-panel[hidden],.bcmv-panel [hidden]{display:none!important}
 .bcmv-panel{--bcmv-accent:var(--bct-brand-text);--bcmv-danger:var(--bct-danger);--bcmv-tool-surface:var(--bct-surface-weak);--bcmv-brand-fill:var(--bct-brand);--bcmv-line:var(--bct-border)}
 #${PANEL_ID} button{margin:0}
-.bcmv-preset-actions{display:flex;flex-wrap:wrap;gap:4px;margin-bottom:4px}
 .bcmv-preset-list{list-style:none;padding:0;display:grid;gap:4px}
 .bcmv-preset-list li{display:flex;align-items:center;gap:8px;justify-content:space-between}
 .bcmv-preset-list span{overflow-wrap:anywhere;min-width:0}
 .bcmv-preset-list button{flex:none}
-.bcmv-preset button{background:var(--bcmv-tool-surface);color:inherit;border:1px solid var(--bcmv-line);border-radius:var(--bct-radius-sm);padding:4px 8px;font:inherit}
-.bcmv-preset button:focus-visible{outline:2px solid var(--bct-focus-ring);outline-offset:2px}
+#${PANEL_ID} [data-action="preset-delete"]{color:var(--bcmv-danger);border-color:color-mix(in srgb,var(--bcmv-danger) 55%,var(--bcmv-border))}
+#${PANEL_ID} .bcmv-preset-delete-confirm{color:var(--bcmv-content);border-color:var(--bcmv-danger);background:color-mix(in srgb,var(--bcmv-danger) 18%,var(--bcmv-surface))}
+#${PANEL_ID} .bcmv-preset-delete-confirm:not(:disabled):hover{background:color-mix(in srgb,var(--bcmv-danger) 25%,var(--bcmv-surface))}
+#${PANEL_ID} .bcmv-preset-delete-confirm + [data-action="preset-cancel"]{margin-inline-start:6px}
 .bcmv-panel-header{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px}
 .bcmv-panel-tools{display:flex;gap:2px}
 .bcmv-panel h3{margin:0;font-size:13px;font-weight:600}
@@ -199,6 +200,11 @@ ${root.multiviewView.bottomGripCss(`#${ID} .bcmv-separator[data-path="bottom"]`)
 #${PANEL_ID} .bcmv-panel-header button{display:inline-flex;align-items:center;justify-content:center;border:0;background:transparent;padding:0;width:28px;height:28px;border-radius:var(--bct-radius-sm)}
 .bcmv-panel-icon{display:block;flex:none;width:16px;height:16px;pointer-events:none}
 #${PANEL_ID} button:not(:disabled):hover{background:var(--bct-hover)}
+#${PANEL_ID} button[data-action="preset-chat-select"]{display:inline-flex;align-items:center;gap:6px;max-width:100%;text-align:start;white-space:normal;overflow-wrap:anywhere}
+#${PANEL_ID} [data-action="preset-chat-select"]::before{content:"";flex:none;width:4px;height:8px;margin-inline:2px;border:solid currentColor;border-width:0 2px 2px 0;transform:rotate(45deg);visibility:hidden}
+#${PANEL_ID} button[data-action="preset-chat-select"][aria-pressed="true"]{border-color:var(--bcmv-accent);background:var(--bct-brand-weak)}
+#${PANEL_ID} [data-action="preset-chat-select"][aria-pressed="true"]::before{visibility:visible}
+#${PANEL_ID} [data-action="preset-chat-select"][aria-pressed="true"]:not(:disabled):hover{background:linear-gradient(var(--bct-hover),var(--bct-hover)) var(--bct-brand-weak)}
 #${PANEL_ID} .bcmv-panel-header [data-action="add"],#${PANEL_ID} [data-action="submit-add"]{border:0;background:var(--bcmv-brand-fill);color:var(--bct-on-brand);font-weight:600}
 #${PANEL_ID} .bcmv-panel-header [data-action="add"]:hover,#${PANEL_ID} [data-action="submit-add"]:hover{background:var(--bcmv-brand-hover)}
 #${PANEL_ID} .bcmv-panel-header [data-action="add"]{width:auto;min-height:30px;gap:4px;padding:4px 8px;border-radius:var(--bct-radius-sm)}
@@ -206,6 +212,7 @@ ${root.multiviewView.bottomGripCss(`#${ID} .bcmv-separator[data-path="bottom"]`)
 .bcmv-add-tabs{display:flex;gap:4px;padding:3px;border-radius:var(--bct-radius-md);background:var(--bcmv-tool-surface)}
 #${PANEL_ID} .bcmv-add-tabs button{flex:1;min-width:0;min-height:30px;padding:4px 8px;border:1px solid transparent;border-radius:var(--bct-radius-sm);background:transparent;color:var(--bct-text-muted);font:inherit}
 #${PANEL_ID} .bcmv-add-tabs button[aria-selected="true"]{background:var(--bcmv-surface);color:var(--bcmv-accent);border-color:var(--bcmv-line);font-weight:700}
+#${PANEL_ID} button[data-action="restore-audio"]{min-width:0;white-space:normal;word-break:keep-all;overflow-wrap:anywhere}
 .bcmv-add-pane{display:grid;gap:8px;min-width:0}
 .bcmv-add-pane form,.bcmv-following-filter{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;min-width:0}
 #${PANEL_ID} .bcmv-add-pane input{box-sizing:border-box;width:100%;min-width:0;height:36px;padding:6px 8px;border:1px solid var(--bcmv-border);border-radius:var(--bct-radius-sm);background:var(--bcmv-tool-surface);color:inherit;font:inherit;font-size:12px}
@@ -228,8 +235,10 @@ ${root.multiviewView.bottomGripCss(`#${ID} .bcmv-separator[data-path="bottom"]`)
 .bcmv-search-detail{font-size:12px;color:var(--bct-text-muted)}
 #${PANEL_ID} .bcmv-search-result:focus-visible,.bcmv-panel input[name="liveUrl"]:focus-visible{outline:2px solid var(--bct-focus-ring);outline-offset:-2px}
 #${PANEL_ID} [data-action="submit-add"]{min-height:32px;padding:3px 12px;border-radius:var(--bct-radius-sm)}
-.bcmv-actions{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.35fr);gap:4px;margin:0 0 12px;padding:3px;background:var(--bcmv-tool-surface);border-radius:var(--bct-radius-md)}
-#${PANEL_ID} .bcmv-actions button{display:flex;align-items:center;justify-content:center;gap:4px;min-width:0;min-height:32px;padding:4px 2px;border:0;border-radius:var(--bct-radius-sm);background:transparent;font-size:12px;font-weight:500;white-space:normal;word-break:keep-all}
+:is(.bcmv-actions,.bcmv-preset-actions){display:grid;gap:4px;padding:3px;background:var(--bcmv-tool-surface);border-radius:var(--bct-radius-md)}
+.bcmv-actions{grid-template-columns:minmax(0,1fr) minmax(0,1.35fr);margin:0 0 12px}
+.bcmv-preset-actions{grid-template-columns:repeat(2,minmax(0,1fr));margin-bottom:4px}
+#${PANEL_ID} :is(.bcmv-actions,.bcmv-preset-actions) > button{display:flex;align-items:center;justify-content:center;gap:4px;min-width:0;min-height:32px;padding:4px 2px;border:0;border-radius:var(--bct-radius-sm);background:transparent;font-size:12px;font-weight:500;white-space:normal;word-break:keep-all}
 .bcmv-actions .bcmv-panel-icon{width:14px;height:14px;color:var(--bcmv-accent)}
 #${PANEL_ID} .bcmv-actions button:disabled .bcmv-panel-icon{color:inherit}
 .bcmv-streams{list-style:none;margin:0;padding:0;border-top:1px solid var(--bcmv-line)}

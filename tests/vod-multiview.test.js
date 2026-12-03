@@ -251,6 +251,18 @@ function fixture(t, { captureTrustedClicks = false } = {}) {
         get paused() {
             return this.state.paused;
         }
+        get muted() {
+            return this.video.muted;
+        }
+        set muted(value) {
+            this.video.muted = value;
+        }
+        get volume() {
+            return this.video.volume;
+        }
+        set volume(value) {
+            this.video.volume = value;
+        }
         set playbackRate(value) {
             this.state.playbackRate = value;
         }
@@ -290,6 +302,7 @@ function fixture(t, { captureTrustedClicks = false } = {}) {
     files(["shared/data.js", "content.js", "features/routeBridgePage.js"]);
     w.CheeseSpanner.utils.bindFeatureOptions = (handler) => handlers.push(handler);
     files([
+        "shared/volumeControlsPage.js",
         "features/liveMultiview/model.js",
         "features/liveMultiview/view.js",
         "features/vodMultiview/rewindSourcePage.js",
@@ -946,6 +959,7 @@ test("compact replay actions retain accessible status and retry without a perman
     assert.equal(mainActions.length, 1);
     assert.ok(mainActions[0].classList.contains("bcvm-solo"));
     assert.equal(mainActions[0].getAttribute("aria-disabled"), "true");
+    assert.match(f.document.getElementById(mainActions[0].getAttribute("aria-describedby")).textContent, /재생/);
     assert.equal(row.querySelector(".bcvm-role").textContent, "서브 1");
     assert.equal(toggle.nextElementSibling, remove);
     assert.equal(remove.textContent, "");
@@ -3487,20 +3501,7 @@ test("mute restore rejects changed metadata, source replacement, ordinary select
 
 async function prepareSoloReplays(t) {
     const f = fixture(t, { captureTrustedClicks: true });
-    const owned = new Set();
-    const held = new Map();
-    const changes = new f.w.EventTarget();
-    const output = {
-        changes,
-        available: (video) => owned.has(video),
-        hold(video, lost) {
-            if (!owned.has(video) || held.has(video)) return null;
-            held.set(video, lost);
-            return () => held.delete(video);
-        },
-    };
-    f.w.CheeseSpanner.mainAudioOutput = output;
-    f.apply(true, { audioCompressorEnabled: true });
+    f.apply(true);
     f.open();
     for (const no of [2, 3]) {
         f.add(no);
@@ -3511,145 +3512,155 @@ async function prepareSoloReplays(t) {
         await flush();
     }
     for (const [index, player] of f.players.entries()) {
-        player.video.muted = player.muted = false;
-        player.video.volume = (index + 1) / 4;
+        player.muted = false;
+        player.volume = (index + 1) / 4;
     }
-    const update = async () => {
-        changes.dispatchEvent(new f.w.Event("change"));
-        await flush();
-    };
-    await update();
-    const button = (index) => f.document.querySelectorAll(`${TOOLBAR} .bcvm-solo`)[index];
-    const mix = () => f.players.map((player) => [player.video.muted, player.video.volume, player.playCalls]);
-    return { f, owned, held, output, update, button, mix };
+    await flush();
+    const button = (index) => f.document.querySelectorAll(TOOLBAR + " .bcvm-solo")[index];
+    const mix = () => f.players.map((player) => [player.muted, player.volume, player.playCalls]);
+    return { f, button, mix };
 }
 
-test("VOD solo holds only already owned non-target outputs and rolls back an interrupted acquisition", async (t) => {
-    const { f, owned, held, output, update, button, mix } = await prepareSoloReplays(t);
-    const [main, first, second] = f.players;
-    owned.add(main.video);
-    const before = mix();
-    await update();
-    const target = button(1);
-    assert.ok(target, "the auxiliary row offers a solo control");
-    f.trustedClick(target);
-    assert.equal(held.size, 0, "an audible peer has no output graph");
-    assert.notEqual(target.getAttribute("aria-pressed"), "true");
-    owned.add(second.video);
-    await update();
-    target.focus();
-    f.trustedClick(target);
-    assert.deepEqual(new Set(held.keys()), new Set([main.video, second.video]));
-    assert.equal(target.getAttribute("aria-pressed"), "true");
-    assert.equal(f.document.activeElement, target);
-    assert.deepEqual(mix(), before);
-    f.trustedClick(target);
-    assert.equal(held.size, 0);
-    assert.equal(target.getAttribute("aria-pressed"), "false");
-    assert.deepEqual(mix(), before);
+test("VOD solo changes the native mute state and makes a muted or zero-volume choice audible", async (t) => {
+    const { f, button, mix } = await prepareSoloReplays(t);
+    const [main, target, other] = f.players;
+    const selected = button(1);
+    const savedAudio = [];
+    main.video.addEventListener("volumechange", () => savedAudio.push([main.muted, main.volume]));
+    for (const { muted, volume } of [
+        { muted: true, volume: 0 },
+        { muted: false, volume: 0 },
+        { muted: true, volume: 0.5 },
+    ]) {
+        target.muted = muted;
+        target.volume = volume;
+        await flush();
+        const before = mix();
+        assert.equal(selected.getAttribute("aria-disabled"), "false");
+        selected.click();
+        assert.deepEqual(mix(), before, "a synthetic click cannot change native audio");
 
-    // A provider may disappear between checking eligibility and acquiring its output.
-    const originalHold = output.hold;
-    let calls = 0;
-    output.hold = (video, lost) => (++calls === 2 ? null : originalHold(video, lost));
-    f.trustedClick(target);
-    assert.equal(calls, 2);
-    assert.equal(held.size, 0, "the first hold is released when the next provider declines");
-    assert.notEqual(target.getAttribute("aria-pressed"), "true");
-    assert.deepEqual(mix(), before);
-    output.hold = originalHold;
-    first.video.muted = first.muted = true;
-    first.emit("volumechange");
-    await update();
-    const muted = mix();
-    f.trustedClick(target);
-    assert.equal(held.size, 0, "selecting a muted target cannot silence the other playing videos");
-    assert.deepEqual(mix(), muted);
+        selected.focus();
+        f.trustedClick(selected);
+        await flush();
+        assert.equal(selected.getAttribute("aria-pressed"), "true");
+        assert.equal(f.document.activeElement, selected);
+        assert.equal(main.muted, true);
+        assert.equal(other.muted, true);
+        assert.equal(target.muted, false);
+        assert.equal(target.volume, volume || 0.05);
+        assert.equal(main.volume, before[0][1]);
+        assert.equal(other.volume, before[2][1]);
+        assert.deepEqual(
+            mix().map((row) => row[2]),
+            before.map((row) => row[2])
+        );
+
+        f.trustedClick(selected);
+        await flush();
+        assert.equal(selected.getAttribute("aria-pressed"), "false");
+        assert.deepEqual(mix(), before);
+    }
+
+    assert.deepEqual(savedAudio, [], "temporary main mute and restore do not reach the preference writer");
+    main.muted = true;
+    main.volume = 0;
+    const before = mix();
+    f.trustedClick(selected);
+    f.trustedClick(button(0));
+    await flush();
+    assert.equal(button(0).getAttribute("aria-pressed"), "true");
+    assert.equal(selected.getAttribute("aria-pressed"), "false");
+    assert.deepEqual([main.muted, main.volume], [false, 0.05]);
+    assert.equal(target.muted, true);
+    assert.equal(other.muted, true);
+    f.trustedClick(button(0));
+    assert.deepEqual(mix(), before, "switching targets restores the original mix");
 });
 
-test("VOD solo respects native mute and volume edits, media replacement and option cleanup", async (t) => {
-    const { f, owned, held, update, button, mix } = await prepareSoloReplays(t);
-    const [main, first, second] = f.players;
-    const target = button(1);
-    assert.ok(target);
-    owned.add(main.video);
-    second.video.muted = second.muted = true;
-    second.emit("volumechange");
-    await update();
-    const before = mix();
-    f.trustedClick(target);
-    assert.deepEqual([...held.keys()], [main.video]);
-    assert.equal(target.getAttribute("aria-pressed"), "true");
-    second.video.muted = second.muted = false;
-    second.emit("volumechange");
+test("VOD solo rolls back native setters and preserves manual mixer edits", async (t) => {
+    const { f, button, mix } = await prepareSoloReplays(t);
+    const [main, target, other] = f.players;
+    const selected = button(1);
+    target.volume = 0;
     await flush();
-    assert.equal(held.size, 0);
-    assert.equal(target.getAttribute("aria-pressed"), "false");
-    assert.equal(second.video.muted, false, "a user unmute is never undone by focus cleanup");
-    assert.equal(second.playCalls, before[2][2]);
+    const before = mix();
+    Object.defineProperty(target, "volume", {
+        configurable: true,
+        get: () => target.video.volume,
+        set: () => {
+            throw new Error("native volume setter failed");
+        },
+    });
+    f.trustedClick(selected);
+    assert.equal(selected.getAttribute("aria-pressed"), "false");
+    assert.deepEqual(mix(), before, "both peers are restored if enabling the target fails");
+    delete target.volume;
 
-    owned.add(second.video);
-    await update();
-    f.trustedClick(target);
-    assert.equal(held.size, 2);
-    main.video.volume = 0.7;
+    f.trustedClick(selected);
+    await flush();
+    assert.equal(selected.getAttribute("aria-pressed"), "true");
+    main.volume = 0.7;
     main.emit("volumechange");
     await flush();
-    assert.equal(held.size, 0);
-    assert.equal(main.video.volume, 0.7);
-    assert.equal(target.getAttribute("aria-pressed"), "false");
+    assert.equal(selected.getAttribute("aria-pressed"), "false");
+    assert.deepEqual([main.muted, main.volume], [false, 0.7]);
+    assert.equal(target.volume, 0);
+    assert.equal(other.muted, false);
 
-    f.trustedClick(target);
-    assert.equal(held.size, 2);
-    first.emit("emptied");
+    f.trustedClick(selected);
     await flush();
-    assert.equal(held.size, 0, "a replacement source cannot inherit the old focus");
-    assert.notEqual(target.getAttribute("aria-pressed"), "true");
-    f.apply(false);
-    assert.equal(held.size, 0);
-    assert.equal(f.document.querySelector(".bcvm-solo"), null);
+    target.muted = true;
+    target.emit("volumechange");
+    await flush();
+    assert.equal(selected.getAttribute("aria-pressed"), "false");
+    assert.equal(target.muted, true, "a user mute is preserved");
+    assert.equal(target.volume, 0);
+    assert.equal(main.muted, false);
+    assert.equal(other.muted, false);
 });
 
-test("VOD solo releases its holds when playback or ownership is interrupted", async (t) => {
+test("VOD solo restores owned players when playback, visibility, or source identity changes", async (t) => {
     for (const reason of [
         "pause",
         "remove",
         "same node new src",
         "same slot next replay",
-        "graph lost",
-        "other graph changed",
+        "ad",
+        "mini player",
         "hidden",
         "options off",
     ]) {
         await t.test(reason, async (t) => {
-            const { f, owned, held, update, button } = await prepareSoloReplays(t);
+            const { f, button } = await prepareSoloReplays(t);
             const [main, target, other] = f.players;
-            owned.add(main.video);
-            owned.add(other.video);
-            await update();
+            target.muted = true;
+            target.volume = 0;
             f.trustedClick(button(1));
-            assert.equal(held.size, 2);
+            await flush();
+            assert.equal(button(1).getAttribute("aria-pressed"), "true");
+            assert.equal(main.muted, true);
+            assert.equal(other.muted, true);
             if (reason === "pause") target.pause();
-            if (reason === "remove") f.remove();
-            if (reason === "same node new src") target.video.setAttribute("src", "/next-frame.mp4");
-            if (reason === "same slot next replay") target.shadowRoot.dataset.bcvmVideoNo = "9";
-            if (reason === "other graph changed") await update();
-            if (reason === "graph lost") {
-                const lost = held.get(other.video);
-                held.delete(other.video);
-                owned.delete(other.video);
-                lost();
-            }
+            if (reason === "remove") f.trustedClick(f.document.querySelector(TOOLBAR + " .bcvm-remove"));
+            if (reason === "same node new src") other.video.setAttribute("src", "/next-frame.mp4");
+            if (reason === "same slot next replay") other.shadowRoot.dataset.bcvmVideoNo = "9";
+            if (reason === "ad") main.shadowRoot.classList.add("pzp-pc--adbreak");
+            if (reason === "mini player") main.shadowRoot.parentElement.classList.add("miniplayer");
             if (reason === "hidden") {
                 Object.defineProperty(f.document, "hidden", { configurable: true, value: true });
                 f.document.dispatchEvent(new f.w.Event("visibilitychange"));
             }
             if (reason === "options off") f.apply(false);
             await flush();
-            assert.equal(held.size, 0, reason);
             assert.notEqual(button(1)?.getAttribute("aria-pressed"), "true");
-            assert.equal(main.video.muted, false);
-            assert.equal(main.video.volume, 0.25);
+            assert.deepEqual([main.muted, main.volume], [false, 0.25], reason);
+            if (reason === "same node new src" || reason === "same slot next replay")
+                assert.equal(other.muted, true, "the old mix is not applied to a replacement");
+            if (reason === "remove") {
+                f.openAdd();
+                assert.match(f.document.querySelector(".bcvm-restore-audio").textContent, /음소거 유지/);
+            } else if (reason !== "options off") assert.deepEqual([target.muted, target.volume], [true, 0]);
         });
     }
 });

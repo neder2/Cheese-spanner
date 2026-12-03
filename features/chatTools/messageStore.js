@@ -433,18 +433,19 @@
             moderatorRowBindings.delete(row);
             row?.removeAttribute?.(MODERATOR_COLLECTED_ATTR);
             removeModeratorHighlight(row);
-            if (binding?.message?.node === row) binding.message.node = null;
+            binding?.message.nodes.delete(row);
             return binding || null;
         }
 
         function bindModeratorRow(row, message, snapshot) {
+            const previous = moderatorRowBindings.get(row)?.message;
+            if (previous && previous !== message) previous.nodes.delete(row);
             moderatorRowBindings.set(row, {
                 ...snapshot,
                 message,
             });
             row.setAttribute(MODERATOR_COLLECTED_ATTR, "1");
-            message.node = row;
-            message.sourceIdentityKey = snapshot.identityKey;
+            message.nodes.add(row);
         }
 
         function registerModeratorTransitionOwnership(row, message, snapshot, transition) {
@@ -526,12 +527,7 @@
             if (nativeModeratorMessages.get(message.nativeIdentity) === message)
                 nativeModeratorMessages.delete(message.nativeIdentity);
 
-            const boundRow = message.node;
-            if (boundRow instanceof Element && moderatorRowBindings.get(boundRow)?.message === message) {
-                detachModeratorRowBinding(boundRow);
-            } else {
-                message.node = null;
-            }
+            for (const row of message.nodes) detachModeratorRowBinding(row);
 
             for (const [row, ownership] of moderatorTransitionOwnerships) {
                 if (ownership.message !== message) continue;
@@ -602,7 +598,6 @@
         }
 
         function backfillModeratorMessage(existing, parsed, { deferNotify = false } = {}) {
-            existing.node = parsed.node;
             if (!existing.nativeIdentity && parsed.nativeIdentity) {
                 existing.nativeIdentity = parsed.nativeIdentity;
                 nativeModeratorMessages.set(parsed.nativeIdentity, existing);
@@ -693,8 +688,7 @@
                     const message = candidate.message;
                     if (!moderatorMessages.includes(message) && !evictedModeratorMessages.includes(message))
                         return false;
-                    if (message.node instanceof Element && moderatorRowBindings.get(message.node)?.message === message)
-                        return false;
+                    if (message.nodes.size) return false;
                     return isMatchingModeratorRemount(candidate, parsed);
                 }) || null
             );
@@ -794,8 +788,7 @@
                     timestamp: parsed.timestamp || "",
                     nativeIdentity: parsed.nativeIdentity || "",
                     nativeRoleConfirmed: hasNativeCollectionRole(parsed),
-                    node: parsed.node,
-                    sourceIdentityKey: "",
+                    nodes: new Set(),
                     unread: true,
                 };
                 if ((moderatorMessages.at(-1)?.observationOrder ?? 0) <= message.observationOrder)
@@ -938,7 +931,7 @@
 
         // 메시지를 비우기 전에 호출한다. 목록이나 root가 이동 전에 먼저 사라져도 이전
         // 채널에서 이미 수집해 확인한 명시적 ID는 같은 세대로 넘긴다.
-        function retireRows(rows) {
+        function retireRows(rows, destinationChannel) {
             retiredRows = new WeakMap();
             retiredMessageIds = new Set();
             retiredNativeMessageIds = new Set(
@@ -953,7 +946,16 @@
             for (const row of rows) {
                 if (!(row instanceof HTMLElement)) continue;
                 const parsed = parser.parseChatRow(row);
-                const nativeIdentity = pageMessageIdentity(parser.readPageMessage(row, parsed));
+                const source = parser.readPageMessage(row, parsed, false, !!destinationChannel);
+                const nativeIdentity = pageMessageIdentity(source);
+                if (
+                    destinationChannel &&
+                    source?.message?.liveChannelId === destinationChannel &&
+                    nativeIdentity &&
+                    !retiredNativeMessageIds.has(nativeIdentity) &&
+                    parser.enrichChatRole(parsed, source).nativeCoherent === true
+                )
+                    continue;
                 if (nativeIdentity) {
                     retiredNativeMessageIds.delete(nativeIdentity);
                     retiredNativeMessageIds.add(nativeIdentity);
@@ -1101,18 +1103,27 @@
         function scrollToOriginalMessage(messageId, recordId) {
             const message = moderatorMessages.find((item) => item.id === messageId);
             if (!message || message.recordId !== recordId) return;
-            if (!message.node?.isConnected || !chatRoot?.contains(message.node)) return;
-            const binding = moderatorRowBindings.get(message.node);
-            if (binding?.message !== message || binding.messageId !== message.id) return;
-            if (
-                binding.rowReuseSignal !== getCacheRowReuseSignal(message.node) ||
-                !isSameBoundModeratorMessage(binding, parseChatMessage(message.node))
-            )
-                return;
-            try {
-                message.node.scrollIntoView({ block: "center", behavior: "smooth" });
-            } catch (_) {
-                message.node.scrollIntoView();
+            for (const row of Array.from(message.nodes).reverse()) {
+                if (!row.isConnected || !chatRoot?.contains(row)) continue;
+                const binding = moderatorRowBindings.get(row);
+                if (
+                    binding?.message !== message ||
+                    binding.messageId !== message.id ||
+                    binding.rowReuseSignal !== getCacheRowReuseSignal(row)
+                )
+                    continue;
+                const parsed = parseChatMessage(row);
+                if (
+                    (binding.nativeIdentity && binding.nativeIdentity !== parsed.nativeIdentity) ||
+                    !isSameBoundModeratorMessage(binding, parsed)
+                )
+                    continue;
+                try {
+                    row.scrollIntoView({ block: "center", behavior: "smooth" });
+                } catch (_) {
+                    row.scrollIntoView();
+                }
+                break;
             }
         }
 
@@ -1213,7 +1224,7 @@
             const detachedBindings = [];
             for (const row of boundRows) {
                 const binding = detachModeratorRowBinding(row);
-                if (binding) detachedBindings.push(binding);
+                if (binding && !binding.message.nodes.size) detachedBindings.push(binding);
             }
 
             rowOriginalTexts.delete(node);
@@ -1232,16 +1243,16 @@
             const detachedBindings = [];
             // 밀려난 기록도 원본 행 binding을 유지하므로 오래된 순서대로 함께 후보로 넘겨요.
             for (const message of [...evictedModeratorMessages, ...moderatorMessages]) {
-                const row = message.node;
-                if (!(row instanceof Element) || moderatorRowBindings.get(row)?.message !== message) continue;
-                if (!node.contains(row)) {
-                    const binding = detachModeratorRowBinding(row);
-                    if (binding) detachedBindings.push(binding);
-                    continue;
-                }
-                if (rootChanged) {
-                    const binding = moderatorRowBindings.get(row);
-                    if (binding) binding.root = node;
+                for (const row of message.nodes) {
+                    if (!node.contains(row)) {
+                        const binding = detachModeratorRowBinding(row);
+                        if (binding && !message.nodes.size) detachedBindings.push(binding);
+                        continue;
+                    }
+                    if (rootChanged) {
+                        const binding = moderatorRowBindings.get(row);
+                        if (binding) binding.root = node;
+                    }
                 }
             }
             chatRoot = node;

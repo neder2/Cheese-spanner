@@ -834,6 +834,78 @@ for (const title of ["777회", "조회수 12회"]) {
     });
 }
 
+for (const templateHasDate of [true, false]) {
+    test(`a date-shaped title stays intact with ${templateHasDate ? "a" : "no"} native date`, async () => {
+        const dom = createVideoSearchPage(createFakeChrome({ sync: { videoSearchCommentEnabled: false } }), {
+            cards: `<article><a href='/video/999' class='_title_fixture'>12.03</a>${templateHasDate ? "<span class='date'>1일 전</span>" : ""}</article>`,
+        });
+        dom.window.fetch = async () =>
+            jsonResponse({
+                content: {
+                    data: [{ videoNo: 200, videoTitle: "11.02", publishDate: "2026-09-09 10:00:00" }],
+                    last: true,
+                },
+            });
+        await loadPage(dom);
+        typeQuery(dom, "11.02");
+        const { document } = dom.window;
+        await waitForCondition(() => document.querySelector("[data-bcvs-injected]"));
+        const result = document.querySelector("[data-bcvs-injected]");
+        assert.equal(result.querySelector("a").textContent, "11.02");
+        assert.equal(result.querySelector(".date")?.textContent, templateHasDate ? "26.09.09" : undefined);
+    });
+}
+
+for (const title of ["00:30", "1만회 시청된 라이브"]) {
+    test(`a template title reading ${title} cannot replace or remove the result link`, async () => {
+        const dom = createVideoSearchPage(createFakeChrome({ sync: { videoSearchCommentEnabled: false } }), {
+            cards: `<article><a class='_title_fixture' href='/video/999'>${title}</a></article>`,
+        });
+        dom.window.fetch = async () =>
+            jsonResponse({
+                content: { data: [{ videoNo: 200, videoTitle: "검색 대상 방송", duration: 125 }], last: true },
+            });
+        await loadPage(dom);
+        typeQuery(dom, "검색 대상");
+        const result = () => dom.window.document.querySelector("[data-bcvs-injected]");
+        await waitForCondition(result);
+        assert.equal(result().querySelector("a[href='/video/200']")?.textContent, "검색 대상 방송");
+    });
+}
+
+test("real duration and live-view labels update independently of the title and each other", async () => {
+    const dom = createVideoSearchPage(createFakeChrome({ sync: { videoSearchCommentEnabled: false } }), {
+        cards: [
+            "<article><span class='pv'>1만회 시청된 라이브</span><span class='pv'>1만회 시청된 라이브</span>",
+            "<a class='_title_fixture' href='/video/999'><span>00:30</span></a><span class='duration'>0:45</span></article>",
+        ].join(""),
+    });
+    dom.window.fetch = async () =>
+        jsonResponse({
+            content: {
+                data: [
+                    { videoNo: 200, videoTitle: "검색 A", duration: 125, livePv: 20000 },
+                    { videoNo: 201, videoTitle: "검색 B", duration: 90, livePv: 0 },
+                ],
+                last: true,
+            },
+        });
+    await loadPage(dom);
+    typeQuery(dom, "검색");
+    const { document } = dom.window;
+    await waitForCondition(() => document.querySelectorAll("[data-bcvs-injected]").length === 2);
+    const [first, second] = document.querySelectorAll("[data-bcvs-injected]");
+    assert.equal(first.querySelector("a[href='/video/200']")?.textContent, "검색 A");
+    assert.equal(second.querySelector("a[href='/video/201']")?.textContent, "검색 B");
+    assert.equal(first.querySelector(".duration").textContent, "2:05");
+    assert.equal(second.querySelector(".duration").textContent, "1:30");
+    assert.deepEqual(
+        Array.from(first.querySelectorAll(".pv"), (el) => el.textContent),
+        ["2만회 시청된 라이브", "2만회 시청된 라이브"]
+    );
+    assert.equal(second.querySelector(".pv"), null);
+});
+
 test("result cards use the matched video's tags and do not label an upload as a replay", async () => {
     const dom = createVideoSearchPage(createFakeChrome({ sync: { videoSearchCommentEnabled: false } }), {
         cards: [

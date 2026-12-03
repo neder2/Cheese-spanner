@@ -381,7 +381,7 @@
         CheeseSpanner.vodMultiview?.getAuxiliaries().find(({ index }) => index === auxiliaryIndex);
     function targetVideo() {
         if (auxiliary) return auxiliaryTarget()?.video;
-        if (activeVideo && isVideoInPictureInPicture(activeVideo)) return activeVideo;
+        if (!isPlaybackRoute() && activeVideo && isVideoInPictureInPicture(activeVideo)) return activeVideo;
         return getMainVideoElement?.();
     }
 
@@ -807,10 +807,12 @@
         if (auxiliary)
             return auxiliaryTarget()?.player.querySelector(".pzp-pc__bottom-buttons-left > .pzp-pc__volume-control");
         const video = targetVideo();
+        const player = video?.closest(".pzp-pc");
         const candidates = [];
         for (const el of document.querySelectorAll(VOLUME_CONTROL_SELECTOR)) {
             if (el.id === CONTROL_ID || controlEl?.contains(el)) continue;
             if (el.closest("[data-bcvm-video-no]")) continue;
+            if (player && el.closest(".pzp-pc") !== player) continue;
             if (!(el instanceof HTMLElement) || visibleArea(el) <= 0) continue;
             if (video instanceof HTMLVideoElement && !isControlNearVideo(el, video)) continue;
             const rect = el.getBoundingClientRect();
@@ -904,6 +906,7 @@
     function createControl(button) {
         const control = document.createElement("div");
         control.id = CONTROL_ID;
+        control.setAttribute("data-cheese-spanner-audio-compressor-control", "");
         const volume = document.createElement("div");
         volume.className = "bcac-volume";
         const slider = document.createElement("input");

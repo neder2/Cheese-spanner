@@ -771,9 +771,13 @@ test("stored chat and live donation times open verified positions without writin
     dom.window.fetch = async () => ({ ok: true, json: async () => ({ code: 200, content: detail }) });
     let pending;
     dom.window.open = () => (pending = { closed: false, location: { href: "" } });
-    const open = async (element, expected) => {
+    const open = async (element, expected, middle = false) => {
         pending = null;
-        element.click();
+        if (middle)
+            element.dispatchEvent(
+                new dom.window.MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true })
+            );
+        else element.click();
         await waitForCondition(() => pending?.location.href === expected);
     };
     row("live:alpha").querySelector(".history-entry-chats").click();
@@ -784,7 +788,8 @@ test("stored chat and live donation times open verified positions without writin
     document.getElementById("activityViewTab").click();
     await open(
         document.querySelector("#activityList .history-activity-replay"),
-        "https://chzzk.naver.com/video/4321?currentTime=1"
+        "https://chzzk.naver.com/video/4321?currentTime=1",
+        true
     );
     document.getElementById("activityType").value = "donation";
     dispatch(dom.window, document.getElementById("activityType"), "change");

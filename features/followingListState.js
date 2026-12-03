@@ -17,6 +17,7 @@
     const RESTORE_CLICK_WINDOW_MS = 5000;
     const NATIVE_FOLLOWINGS = "https://api.chzzk.naver.com/service/v1/channels/followings";
     const NATIVE_LIST_READ_TIMEOUT_MS = 10000;
+    const REMOUNT_READ_SETTLE_MS = 300;
     const INITIAL_VIEW_TIMEOUT_MS = 1200;
     const {
         bindFeatureOptions,
@@ -151,10 +152,13 @@
         let pending = 0;
         let expectedStarts = 0;
         let timeout = 0;
+        let settleTimer = 0;
 
         function clear() {
             clearTimeout(timeout);
             timeout = 0;
+            clearTimeout(settleTimer);
+            settleTimer = 0;
             pending = 0;
             expectedStarts = 0;
         }
@@ -190,10 +194,23 @@
                 changed = true;
             }
             if (!changed) return;
-            if (pending) armTimeout();
-            else {
+            if (!pending) {
                 clear();
                 resumeRestoration();
+                return;
+            }
+            armTimeout();
+            if (pending !== expectedStarts) {
+                clearTimeout(settleTimer);
+                settleTimer = 0;
+            } else if (!settleTimer) {
+                // The observed pair has finished. A second pair after a remount is possible, not guaranteed.
+                settleTimer = setTimeout(() => {
+                    collect(timing.takeRecords());
+                    if (!pending || pending !== expectedStarts) return;
+                    clear();
+                    resumeRestoration();
+                }, REMOUNT_READ_SETTLE_MS);
             }
         }
 
@@ -277,7 +294,10 @@
         const listOpen = expanded(controls.list);
         const needsSection = preference.section !== undefined && preference.section !== sectionOpen;
         const needsList =
-            sectionOpen && listOpen !== null && preference.list !== undefined && preference.list !== listOpen;
+            sectionOpen &&
+            (listOpen === null
+                ? preference.list === true
+                : preference.list !== undefined && preference.list !== listOpen);
         if (loaded && !needsSection && !needsList) {
             revealInitialView();
         } else if (!initialViewTimer) {

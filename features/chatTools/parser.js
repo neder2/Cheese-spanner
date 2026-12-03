@@ -834,7 +834,7 @@
         return Boolean(nickname && body && isBeforeElement(nickname, body));
     }
 
-    function readPageMessage(row, parsed, keepOriginal = false) {
+    function readPageMessage(row, parsed, keepOriginal = false, verifyLiveChannel = false) {
         const textEl = parsed?.textEl;
         if (!(row instanceof Element) || !(textEl instanceof Element) || !row.contains(textEl)) return null;
         const byClass = textEl.closest(MESSAGE_CONTAINER_SELECTOR);
@@ -857,7 +857,13 @@
         container.removeAttribute(PAGE_ORIGINAL_ATTR);
         container.removeAttribute(PAGE_MESSAGE_ATTR);
         try {
-            const detail = parsed.author ? JSON.stringify([parsed.author, visibleText, keepOriginal === true]) : null;
+            const detail = parsed.author
+                ? JSON.stringify(
+                      verifyLiveChannel
+                          ? [parsed.author, visibleText, false, true]
+                          : [parsed.author, visibleText, keepOriginal === true]
+                  )
+                : null;
             container.dispatchEvent(new CustomEvent(PAGE_ORIGINAL_REQUEST_EVENT, { bubbles: true, detail }));
             const raw = container.getAttribute(PAGE_MESSAGE_ATTR);
             if (raw === null)

@@ -252,6 +252,7 @@ function setup(
     w.Hls = Hls;
     if (savedSession) w.sessionStorage.setItem("betterChzzkMultiviewSession", JSON.stringify(savedSession));
     evalFile("shared/liveTiming.js");
+    evalFile("shared/volumeControls.js");
     evalFile("features/liveMultiview/model.js");
     for (const name of ["view", "playback", "layoutControls", "settingsPanel"])
         evalFile(`features/liveMultiview/${name}.js`);
@@ -5970,6 +5971,10 @@ test("an explicit local preset lists candidates without a media request; one sel
             return;
         }
         if (message.action === "save") saved = structuredClone(message.channels);
+        if (message.action === "delete" && !saved) {
+            queueMicrotask(() => callback({ ok: false, conflict: true }));
+            return;
+        }
         if (message.action === "delete") saved = null;
         queueMicrotask(() => callback({ ok: true, saved }));
     };
@@ -5993,8 +5998,17 @@ test("an explicit local preset lists candidates without a media request; one sel
         commands.map((row) => row.action),
         ["list"]
     );
+    const leakedKeys = [];
+    for (const type of ["keydown", "keyup"]) {
+        d.addEventListener(type, (event) => leakedKeys.push(event.type), { once: true });
+        const key = new h.w.KeyboardEvent(type, { key: " ", bubbles: true, cancelable: true });
+        assert.equal(add[1].dispatchEvent(key), true, "native button activation remains available");
+    }
+    assert.deepEqual(leakedKeys, []);
     h.trustedClick(add[1]);
     await tick();
+    assert.equal(d.activeElement.getAttribute("aria-label"), "다음 음소거로 추가");
+    assert.equal(d.querySelectorAll('[data-action="preset-add"]').length, 3);
     let current = JSON.parse(h.w.sessionStorage.getItem("betterChzzkMultiviewSession"));
     assert.deepEqual(
         current.channels.map((c) => c.id),
@@ -6021,6 +6035,16 @@ test("an explicit local preset lists candidates without a media request; one sel
     click("delete");
     click("cancel");
     assert(saved);
+    click("delete");
+    const competing = saved;
+    saved = null;
+    button("confirm").focus();
+    click("confirm");
+    await waitForCondition(() => d.activeElement === button("open"));
+    assert.match(d.querySelector(".bcmv-preset [role=status]").textContent, /다른 탭/);
+    saved = competing;
+    click("open");
+    await waitForCondition(() => button("delete"));
     click("delete");
     click("confirm");
     await waitForCondition(
@@ -6259,10 +6283,9 @@ async function openSoloFixture(t) {
     return { h, d, mix, media, control, button, solo, ordinary };
 }
 
-test("tab audio focus keeps the native mixer untouched, requires a usable side channel and restores even after delayed volumechange", async (t) => {
-    const { h, mix, media, button, solo, ordinary } = await openSoloFixture(t);
-    const before = ordinary(),
-        events = [];
+test("live solo changes the native mixer and uses 5% only at zero volume despite delayed volumechange", async (t) => {
+    const { h, media, button, solo, ordinary } = await openSoloFixture(t);
+    const audio = () => [A, B, C].map((id) => [media(id).muted, media(id).volume]);
     for (const id of [A, B, C]) {
         const video = media(id);
         for (const field of ["muted", "volume"]) {
@@ -6272,84 +6295,103 @@ test("tab audio focus keeps the native mixer untouched, requires a usable side c
                 set(value) {
                     if (current === value) return;
                     current = value;
-                    events.push([id, field, value]);
                     h.w.setTimeout(() => video.dispatchEvent(new h.w.Event("volumechange")), 0);
                 },
             });
         }
     }
-    assert.equal(button(B).disabled, true);
-    assert.match(button(B).title, /메인 소리/);
-    assert.equal(button(C).disabled, true);
-    button(A).click();
-    assert.equal(media(B).muted, false, "untrusted clicks cannot select focus");
-    solo(A);
-    await tick();
-    assert.equal(button(A).getAttribute("aria-pressed"), "true");
-    assert.deepEqual([media(B).muted, media(C).muted], [true, true]);
-    assert.deepEqual(ordinary(), before);
-    solo(A);
-    await tick();
-    assert.deepEqual(
-        mix.map(({ id }) => media(id).muted),
-        [false, false, true]
-    );
-    assert.deepEqual(ordinary(), before);
-    assert(!events.some(([id]) => id === A), "focus cannot write either native main property");
-    media(A).muted = true;
-    await tick();
-    assert.equal(button(B).disabled, false, "already-silent main can stay native");
-    solo(B);
-    await tick();
-    assert.equal(button(B).getAttribute("aria-pressed"), "true");
+    const savedAudio = [];
+    media(A).addEventListener("volumechange", () => savedAudio.push([media(A).muted, media(A).volume]));
+    const focus = button(B);
+    assert.equal(focus.disabled, false, "audible main needs no compressor connection");
+    focus.click();
+    assert.deepEqual(audio(), [
+        [false, 0.72],
+        [false, 0.24],
+        [true, 0.48],
+    ]);
+    for (const { muted, volume } of [
+        { muted: true, volume: 0 },
+        { muted: false, volume: 0 },
+        { muted: true, volume: 0.24 },
+    ]) {
+        media(B).muted = muted;
+        media(B).volume = volume;
+        await tick();
+        const before = ordinary();
+        assert.equal(focus.disabled, false);
+        solo(B);
+        await tick();
+        assert.equal(focus.getAttribute("aria-pressed"), "true");
+        assert.deepEqual(audio(), [
+            [true, 0.72],
+            [false, volume || 0.05],
+            [true, 0.48],
+        ]);
+        assert.deepEqual(ordinary(), before);
+        media(A).dispatchEvent(new h.w.Event("volumechange"));
+        assert.deepEqual(savedAudio, [], "late media notifications cannot leak a temporary preference");
+        solo(B);
+        await tick();
+        assert.equal(focus.getAttribute("aria-pressed"), "false");
+        assert.deepEqual(audio(), [
+            [false, 0.72],
+            [muted, volume],
+            [true, 0.48],
+        ]);
+        assert.deepEqual(ordinary(), before);
+    }
+
+    assert.deepEqual(savedAudio, [], "solo and restoration never reach the native preference writer");
+    media(A).volume = 0;
     media(A).muted = false;
     await tick();
-    assert.equal(button(B).getAttribute("aria-pressed"), "false", "a user unmuting the main regains the ordinary mix");
+    const before = ordinary();
+    solo(A);
+    await tick();
+    assert.deepEqual(audio(), [
+        [false, 0.05],
+        [true, 0.24],
+        [true, 0.48],
+    ]);
+    solo(A);
+    await tick();
+    assert.deepEqual(audio(), [
+        [false, 0],
+        [true, 0.24],
+        [true, 0.48],
+    ]);
     assert.deepEqual(ordinary(), before);
-    assert.deepEqual([media(A).volume, media(B).volume, media(C).volume], [0.72, 0.24, 0.48]);
+    assert.deepEqual(savedAudio, [[false, 0]], "manual volume reached the writer, the temporary 5% did not");
+    solo(B);
+    await tick();
+    media(A).volume = 0.45;
+    await tick();
+    assert.deepEqual(savedAudio.at(-1), [false, 0.45], "manual edit saves its ordinary mute setting");
 });
 
-test("tab audio focus switches a running main gate and restores a suppressed auxiliary's original removal mix", async (t) => {
+test("live solo switches targets and restores the ordinary mix of a removed auxiliary", async (t) => {
     const { h, media, button, solo, ordinary, control } = await openSoloFixture(t);
-    const oldMain = media(A);
-    let holder = null,
-        holds = 0,
-        releases = 0;
-    h.w.CheeseSpanner.mainAudioOutput = {
-        available: (v) => v === oldMain,
-        changes: new h.w.EventTarget(),
-        hold: (v, lost) => {
-            assert.equal(v, oldMain);
-            holds++;
-            holder = lost;
-            return () => {
-                holder = null;
-                releases++;
-            };
-        },
-    };
-    const cmd = (id, action) => h.trustedClick(control(action, id));
-    const refresh = () => h.w.CheeseSpanner.mainAudioOutput.changes.dispatchEvent(new h.w.Event("change"));
     media(C).muted = false;
     media(C).dispatchEvent(new h.w.Event("volumechange"));
-    refresh();
     const original = ordinary();
     solo(B);
-    assert.equal(holds, 1);
-    assert.equal(media(A).muted, false);
+    assert.equal(media(A).muted, true);
     assert.equal(media(C).muted, true);
     solo(C);
-    assert.equal(holds, 1);
+    assert.equal(media(A).muted, true);
     assert.equal(media(B).muted, true);
     assert.equal(media(C).muted, false);
     assert.deepEqual(ordinary(), original);
-    const lost = holder;
-    lost();
+    media(A).volume = 0.35;
+    media(A).dispatchEvent(new h.w.Event("volumechange"));
     assert.equal(button(C).getAttribute("aria-pressed"), "false");
+    assert.equal(media(A).volume, 0.35);
+    assert.equal(media(A).muted, false);
     assert.equal(media(B).muted, false);
+    const edited = ordinary();
     solo(B);
-    assert.equal(media(C).muted, true);
-    cmd(C, "remove");
+    h.trustedClick(control("remove", C));
     assert.equal(button(B).getAttribute("aria-pressed"), "true");
     h.click("add");
     const restore = control("restore-audio");
@@ -6358,19 +6400,19 @@ test("tab audio focus switches a running main gate and restores a suppressed aux
     assert.doesNotMatch(restore.textContent, /음소거/);
     h.trustedClick(restore);
     await tick();
-    assert.equal(media(C).muted, true, "the re-added channel remains suppressed until the listener releases focus");
+    assert.equal(media(C).muted, true, "the re-added channel stays muted during solo");
     assert.equal(button(B).getAttribute("aria-pressed"), "true");
     solo(B);
-    assert.equal(media(C).muted, false, "the re-added channel recovers its ordinary unmuted mix on release");
+    assert.equal(media(C).muted, false);
     assert.deepEqual(
-        ordinary().map((e) => [e.id, e.volume, e.muted]),
-        original.map((e) => [e.id, e.volume, e.muted])
+        ordinary().map((entry) => [entry.id, entry.volume, entry.muted]),
+        edited.map((entry) => [entry.id, entry.volume, entry.muted])
     );
     solo(B);
     h.w.dispatchEvent(new h.w.Event("pagehide"));
     assert.equal(button(B).getAttribute("aria-pressed"), "false");
+    assert.equal(media(A).muted, false);
     assert.equal(media(C).muted, false);
-    assert.equal(holds, releases);
 });
 
 test("re-adding an ordinary muted or unavailable auxiliary keeps the selected broadcast playing alone", async (t) => {
@@ -6412,14 +6454,27 @@ test("lifecycle and explicit volume edits cancel tab audio focus without transfe
     assert.equal(button(A).getAttribute("aria-pressed"), "false");
     assert.equal(aux.muted, false);
     assert.deepEqual(ordinary(), original);
+    solo(B);
+    native.setAttribute("src", "blob:replacement");
+    native.volume = 0.13;
+    native.dispatchEvent(new h.w.Event("loadstart"));
+    assert.equal(button(B).getAttribute("aria-pressed"), "false");
+    assert.deepEqual([native.muted, native.volume], [true, 0.13], "the old mix is not applied to a new source");
+    assert.deepEqual(ordinary(), original);
+    native.removeAttribute("src");
+    native.muted = false;
+    native.volume = 0.72;
+    native.dispatchEvent(new h.w.Event("volumechange"));
     solo(A);
     const replacement = native.cloneNode(true);
     native.replaceWith(replacement);
     await tick();
     assert.equal(button(A).getAttribute("aria-pressed"), "false");
     assert.equal(aux.muted, false);
-    solo(A);
+    solo(B);
+    assert.equal(replacement.muted, true);
     h.configure(false);
+    assert.equal(replacement.muted, false);
     assert.equal(aux.muted, false);
     assert.deepEqual(ordinary(), original);
     h.configure(true);
@@ -6427,6 +6482,18 @@ test("lifecycle and explicit volume edits cancel tab audio focus without transfe
     assert.equal(button(A).getAttribute("aria-pressed"), "false");
     assert.equal(media(B).muted, false);
     assert.deepEqual(ordinary(), original);
+    solo(B);
+    Object.defineProperty(d, "hidden", { configurable: true, value: true });
+    d.dispatchEvent(new h.w.Event("visibilitychange"));
+    assert.equal(button(B).getAttribute("aria-pressed"), "false");
+    assert.equal(media(A).muted, false);
+    Object.defineProperty(d, "hidden", { configurable: true, value: false });
+    media(A).closest(".pzp-pc").classList.add("pzp-pc--adbreak");
+    await tick();
+    solo(B);
+    assert.equal(button(B).getAttribute("aria-pressed"), "false");
+    assert.equal(media(A).muted, false);
+    media(A).closest(".pzp-pc").classList.remove("pzp-pc--adbreak");
     solo(A);
     h.navigate(B);
     await tick();

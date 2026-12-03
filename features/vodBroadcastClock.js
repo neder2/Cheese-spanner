@@ -1547,6 +1547,13 @@
             button = document.createElement("button");
             button.id = TITLE_HISTORY_BUTTON_ID;
             button.type = "button";
+            button.addEventListener("keydown", (event) => {
+                if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+                if (event.key !== "Enter" && event.key !== " ") return;
+                event.preventDefault();
+                event.stopPropagation();
+                if (!event.repeat) button.click();
+            });
             button.addEventListener("click", (event) => {
                 event.preventDefault();
                 event.stopPropagation();

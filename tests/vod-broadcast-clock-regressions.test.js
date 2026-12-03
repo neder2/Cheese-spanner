@@ -623,7 +623,12 @@ test("VOD previous-title panel follows its toggle below the header and closes on
     const panel = document.getElementById(PANEL_ID);
     const panelTop = () => panel.style.getPropertyValue("--bcbc-title-history-top");
 
-    button.click();
+    let leakedSpace = false;
+    document.addEventListener("keydown", () => (leakedSpace = true), { once: true });
+    const space = new dom.window.KeyboardEvent("keydown", { key: " ", bubbles: true, cancelable: true });
+    button.dispatchEvent(space);
+    assert.equal(space.defaultPrevented, true);
+    assert.equal(leakedSpace, false);
     await waitForCondition(() => button.getAttribute("aria-expanded") === "true" && panelTop() === "230px");
     assert.equal(panel.hidden, false);
 

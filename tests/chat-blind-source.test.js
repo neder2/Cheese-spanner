@@ -209,6 +209,87 @@ function revealOf(dom, id) {
     return rowOf(dom, id).querySelector(".bcct-blind-reveal");
 }
 
+test("chat navigation uses the remaining coherent render of the same native message", async (t) => {
+    const row = (id) => chatRow({ id, text: "같은 공지" });
+    const { dom, chrome } = createPageDom(row("first"), { sync: { chatToolsModeratorBoxEnabled: true } });
+    t.after(() => {
+        setOption(chrome, "chatToolsModeratorBoxEnabled", true, false);
+        closeDom(dom, chrome);
+    });
+    const native = message({
+        content: "같은 공지",
+        originalContent: "같은 공지",
+        profile: { userIdHash: "user-1", nickname: "viewer", userRoleCode: "streaming_chat_manager" },
+    });
+    attachMessage(dom, "first", native);
+    const { document } = dom.window;
+    document
+        .querySelector("[role='log']")
+        .insertAdjacentHTML(
+            "beforebegin",
+            '<header class="chat-header"><strong>채팅</strong><button type="button" aria-label="더보기 메뉴">더보기</button></header>'
+        );
+    const first = rowOf(dom, "first");
+    const visited = [];
+    first.scrollIntoView = () => visited.push("first");
+    loadPageBridge(dom);
+    loadChatTools(dom);
+    await waitForCondition(() => document.querySelector(".bcct-moderator-row"));
+    first.insertAdjacentHTML("afterend", row("second"));
+    attachMessage(dom, "second", native);
+    const second = rowOf(dom, "second");
+    second.scrollIntoView = () => visited.push("second");
+    await waitForCondition(() => second.hasAttribute("data-bcct-moderator-collected"));
+    assert.equal(document.querySelectorAll(".bcct-moderator-row").length, 1);
+    document.querySelector(".bcct-moderator-trigger").click();
+    document.querySelector(".bcct-moderator-row").click();
+    assert.equal(visited.length, 1);
+    const preferred = visited[0] === "first" ? first : second;
+    const remaining = visited[0] === "first" ? "second" : "first";
+    preferred.remove();
+    await settle();
+    document.querySelector(".bcct-moderator-row").click();
+    assert.deepEqual(visited.slice(1), [remaining]);
+});
+
+test("a first notice rendered during channel navigation requires the destination chat client's message", async (t) => {
+    const row = (id, text) => chatRow({ id, text });
+    const { dom, chrome } = createPageDom(row("old", "A 공지"), { sync: { chatToolsModeratorBoxEnabled: true } });
+    t.after(() => {
+        setOption(chrome, "chatToolsModeratorBoxEnabled", true, false);
+        closeDom(dom, chrome);
+    });
+    const native = (key, text) =>
+        message({
+            key,
+            content: text,
+            originalContent: text,
+            profile: { userIdHash: "user-1", nickname: "viewer", userRoleCode: "streaming_chat_manager" },
+        });
+    const old = native("old", "A 공지");
+    const first = native("first", "B 첫 공지");
+    const uncertain = native("uncertain", "이전 목록의 늦은 공지");
+    const client = attachLiveChatClient(dom, [old]);
+    attachMessage(dom, "old", old);
+    loadPageBridge(dom);
+    loadChatTools(dom);
+    evalRepoScript(dom, "features", "routeBridgePage.js");
+    const { document } = dom.window;
+    const texts = () => Array.from(document.querySelectorAll(".bcct-moderator-row__text"), (node) => node.textContent);
+    await waitForCondition(() => texts().includes("A 공지"));
+
+    dom.window.history.pushState({}, "", "/live/next-channel");
+    document
+        .querySelector("[role='log']")
+        .insertAdjacentHTML("beforeend", row("first", "B 첫 공지") + row("uncertain", "이전 목록의 늦은 공지"));
+    attachMessage(dom, "first", first);
+    attachMessage(dom, "uncertain", uncertain);
+    client.config.streamingChannelId = "next-channel";
+    client.messageList = [first];
+    await waitForCondition(() => texts().includes("B 첫 공지"));
+    assert.deepEqual(texts(), ["B 첫 공지"]);
+});
+
 test("a cleanbot message blinded on arrival shows the page original on the first scan", async (t) => {
     const { dom, chrome } = createPageDom(chatRow({ id: "cleanbot", text: CLEANBOT_NOTICE }));
     t.after(() => closeDom(dom, chrome));

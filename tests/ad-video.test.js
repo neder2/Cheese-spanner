@@ -2328,6 +2328,29 @@ test("schedule ownership rejects an ancestor newly claiming the container during
     }
 });
 
+test("schedule ownership is checked again if the host video or parent changes during display inspection", (t) => {
+    const window = createPage(t);
+    window.eval(source);
+    const changes = [
+        (h) => (h.container.__reactFiber$ad.stateNode = h.video),
+        (h) => (h.video.__reactFiber$ad.stateNode = h.container),
+        (h) => (h.video.__reactFiber$ad.return = { stateNode: h.root }),
+        (h) => (h.host.stateNode = window.document.body),
+    ];
+    for (const change of changes) {
+        const h = createScheduleHarness(window);
+        new window.WeakMap().set(h.container, h.manager);
+        h.manager.getAdDisplayContainerInfo = () => {
+            change(h);
+            return h.info;
+        };
+        const schedule = liveSchedule();
+        h.manager.loadWithAdSchedule(schedule);
+        assert.equal(h.calls.at(-1).schedule, schedule);
+        assert.equal(schedule.adBreaks[0].adSources.length, 1);
+    }
+});
+
 test("unrelated ancestor state changes do not invalidate unchanged schedule ownership", (t) => {
     const window = createPage(t);
     window.eval(source);

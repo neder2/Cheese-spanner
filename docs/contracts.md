@@ -11,7 +11,7 @@
 2026-10-21에 전역 이름·확장 메시지·DOM 마커·로그를 `CheeseSpanner`·`cheese-spanner` 계열로 바꿨어요. 아래 식별자는 업데이트 뒤에도 사용자 브라우저에 남는 값을 가리키므로 의도적으로 옛 이름을 유지해요. 이전 경로 없이 이름만 바꾸면 기존 기록·설정을 읽지 못하거나, 옛 이름의 알람·등록이 남아 중복으로 동작해요.
 
 - 확장 sync: `betterchzzkPinnedFollowingChannelIds`, `betterchzzk:following-folders:v1`
-- 확장 local: `betterChzzkLiveWatchHistory`, `betterchzzkFollowingLiveTitleHistory`, `betterchzzkCategoryExclusionsV1`, `betterchzzkCommentDeviceId`, `betterChzzkAmbientPlayerOff`, `betterchzzk:chat-multiview:v1`, `betterchzzk:panel-resize:sidebar-width:v1`·`chat-width:v1`·`chat-height:v1`, `betterchzzk:live-start-channels`·`-state`·`-status`·`-fast-wait`, `betterchzzk:following-list-state`, `betterchzzk:update-guide-state`, `betterchzzk:audio-compressor-tabs`·`-preference`, `betterChzzkMultiviewDelay:{id}`, `betterChzzkMultiviewQuality:{id}`
+- 확장 local: `betterChzzkLiveWatchHistory`, `betterchzzkFollowingLiveTitleHistory`, `betterchzzkCategoryExclusionsV1`, `betterchzzkCommentDeviceId`, `betterChzzkAmbientPlayerOff`, `betterchzzk:chat-multiview:v1`, `betterchzzk:panel-resize:sidebar-width:v1`·`chat-width:v1`·`chat-height:v1`, `betterchzzk:live-start-channels`·`-state`·`-status`·`-fast-wait`, `betterchzzk:following-list-state`, `betterchzzk:update-guide-state`, `betterchzzk:audio-compressor-tabs`·`-preference`·`-cleanup-pending`, `betterChzzkMultiviewDelay:{id}`, `betterChzzkMultiviewQuality:{id}`
 - 확장 session: `betterchzzk:audio-compressor-cleanup-pending`
 - 치지직 사이트 sessionStorage: `betterChzzkMultiviewSession`, `betterChzzkListFilterSession`
 - 옵션 페이지 localStorage: `betterChzzkOptionsLastTabId`, `betterChzzkOptionsLastTab`(옛 탭 순번), `betterChzzkOptionsGroupOpen:{id}`
@@ -113,6 +113,8 @@ HTTP·JSON 실패, code 불일치, results 누락·잘못된 형식은 검색 �
 
 라이브와 채팅 팝업에서 모아보기는 채팅 패널 안의 메시지 목록이 생긴 뒤 수집을 시작해요. 방송 주소가 먼저 바뀌어 이전 채널의 소식 카드나 커뮤니티 글이 화면에 남아 있어도 채팅 후보에 넣지 않아요. `role="log"`가 없는 구형 목록·고정 공지 목록도 채팅 패널 안에서만 찾아요.
 
+채팅 목록이 문서에 연결된 채 네이티브 패널 밖으로 이동해도 새 목록을 찾아 관찰하고, 초기 대기 중 `role="log"`가 붙어 목록이 확인되면 자식 변경을 기다리지 않아요. 같은 경로의 쿼리·해시 변경과 뒤로 가기 캐시의 동일 문서 복원은 보관 기록·읽음을 유지해요. 여러 행이 같은 식별값으로 연결돼 있으면 원본 이동 시 현재 채팅 목록 안에 남아 있고 재파싱으로 같은 메시지임을 확인한 행만 사용해요.
+
 채팅 파서는 기존 MAIN 메시지 브리지에서 검증한 같은 메시지의 `profile.userRoleCode`와 인증 정보를 DOM 배지보다 먼저 사용해요. 2026-11-17에 위 공개 번들의 역할 렌더러와 이모티콘 변환을 대조했어요. 방 역할은 `streamer`(방송자), `streaming_channel_manager`·`streaming_chat_manager`(채널·채팅 매니저), `manager`(플랫폼 운영자), `common_user`(일반 시청자)를 구분해요. 역할은 소문자로 정규화한 확인된 값만 비교하며 문자열 포함으로 새 역할을 추정하지 않아요.
 
 인증 종류는 `PARTNER`·`CHALLENGER`·`OFFICIAL`의 정확한 값을 별도 축으로 유지해요. 수집 대상은 방송자·채널/채팅 매니저·파트너·챌린저이며, 플랫폼 운영자라는 이유만으로 매니저로 수집하지 않아요. `verifiedMark:true`만으로 파트너를 추정하지 않아요. 방 역할과 인증 정보를 각각 `known`·`missing`·`invalid`로 구분하고 누락된 축만 기존 작성자 DOM 배지로 보완해요. 명시적인 일반 사용자·인증 없음·지원하지 않는 값·충돌은 낡은 DOM 배지로 승격하지 않아요. 브리지 미준비/비대상인 `null`과 현재 네이티브 메시지 판독 실패인 `{message:null}`도 구별해요.
@@ -180,6 +182,8 @@ Isolated에서 GET `/service/v3/videos/{videoNo}`의 응답 번호·채널·공�
 MAIN에서는 `#player_layout.chzzk_player.type_vod`에 속한 원본 플레이어와 현재 미디어 ID를 확인해요. 탭 문서에서 검증한 SDK의 보조 슬롯을 최대 다섯 개까지 재사용하고, 동기화 기준은 원본 하나에 연결해요. 보조의 `vod3:` 소스는 자신의 미디어 ID·재생 키·암호화 형식으로 만들어요. `liveRewindPlaybackJson`을 쓸 때는 확인된 치지직 CDN의 HLS 주소와 화질 정보만 뽑아 보조 `live:` 재생기에 넣고 로딩을 시작해요. 재생 주소와 키는 메모리에서만 사용해요. 삭제 때 네이티브 소스를 비우고 진행 중이던 로딩·재생이 끝나며 버퍼가 비어야 슬롯을 재사용해요. `currentSrc` 문자열 자체는 해제의 판정 기준이 아니에요.
 
 동기화 전환 명령은 기존 `cheese-spanner:vod-multiview:command`의 `{action:"sync", request, enabled}`이며 `enabled`는 boolean만 허용해요. 현재 패널·경로·메인과 보조 미디어 소유, 재생 준비 및 진행 중인 로딩·탐색·play 요청이 없는지 확인해요. 상태 응답의 `syncEnabled`와 `canToggle`을 받은 뒤 목록 아이콘을 갱신해요. 동기화가 꺼져 있어도 미디어 소유·경로·정리 경계는 유지하며, 사용자 동작은 [다시보기 멀티뷰 규칙](business-rules.md#다시보기-멀티뷰)을 따라요.
+
+단독 듣기는 같은 브리지의 `{action:"solo-start", request}`로 현재 보조 요청 또는 메인(`null`)을 선택하고 `{action:"solo-stop"}`으로 해제해요. MAIN에서 메인과 보조의 현재 소스·재생 상태를 확인한 뒤 네이티브 플레이어의 음소거·볼륨을 조절해요. 적용·해제 결과는 패널의 `cheese-spanner:vod-multiview:solo-status` 이벤트로 알려요. 복원은 같은 미디어가 임시로 적용한 값을 유지할 때 그 값에만 수행해요.
 
 ## 광고 판단·소스·일정 계약
 
@@ -280,6 +284,8 @@ local `betterchzzkFollowingLiveTitleHistory`(키 이름은 호환 식별자)는 
 
 채팅 요청의 detail은 `[author, visibleText, keepOriginal]`이며 기존 2항목 요청도 유지해요. 응답의 기존 `key/user/time/status/nickname`에 `roleCode/roleState`, `verifiedMarkType/verifiedMark/verifiedState`, `normalText/normalEmojis`를 추가해요. 판정과 상한은 [채팅 메시지의 역할과 본문](#채팅-메시지의-역할과-본문)을 따라요. NORMAL 본문과 역할은 원문 복구 OFF에서도 읽되 그 요청은 블라인드 원문 캐시를 채우지 않아요. VOD에서는 원문 속성·캐시를 제공하지 않아요. 요청 전후 메시지·역할·본문·이모티콘·현재 행·라우트가 바뀌면 응답을 거절하고 임시 속성은 소비 후 지워요.
 
+라이브 채널 전환 시 목록에 이미 있는 행은 `[author, visibleText, false, true]`로 현재 채널 소유를 확인할 수 있어요. MAIN은 경로와 채팅 클라이언트의 `streamingChannelId`가 일치하고 최근 200건 안에 현재 행의 `key`·`user`·`time`이 있는 경우에만 응답에 `liveChannelId`를 넣어요. isolated는 목적지 채널과 응답, 현재 화면 작성자·본문이 모두 일치하고 이전 방송에서 확인해 둔 메시지와 충돌하지 않을 때만 그 행을 새 방송 모아보기에 수집해요. 이전 방송의 보관 기록과 소유를 확인할 수 없는 채널 전환 시점의 행은 이전 방송 정리 경계를 유지해요.
+
 자동 화질 state는 기존 enabled·quality만 전달해요. 폐기한 lowLatencyEnabled 입력과 liveLowLatencyEnabled 저장값은 제어를 활성화하지 않아요. 독립 저지연 결과와 멀티뷰 메인 딜레이 전달 속성은 더 이상 발행하지 않아요. 기존 화질 요청·응답과 읽기 전용 스트림 정보 계약은 유지해요.
 
 다시보기에서 키보드 스킵이나 멀티뷰의 `공통 구간으로 이동`으로 본영상 위치를 바꾸면 해당 video에서 `cheese-spanner:vod-user-seek` 이벤트를 보내요. 이벤트에는 이동할 시각을 담지 않아요. 자동 화질 MAIN은 현재 본영상에서 온 이벤트만 사용자 탐색으로 기록하고, 이전 댓글 타임코드나 URL 시작 위치로 돌아가려던 보정을 취소해요.
@@ -318,6 +324,12 @@ Chrome runtime이 제공하는 sender 정보를 사용하고 요청 본문의 �
 
 ### 녹화 다운로드와 저장 폴더
 
+네이티브 플레이어가 다른 방송에서 재사용될 때, 새 녹화 소스는 현재 메인 영상의 신뢰된 `loadstart`·`loadeddata`에서 같은 SDK 플레이어·공급자·영상 소스로 확인돼야 해요. 신뢰된 녹화 버튼 조작 뒤, 워커의 `source-proof`는 확장 ID·최상위 프레임·문서 ID와 `sender.url`의 치지직 출처를 확인해요. 현재 방송 경로는 Chrome이 제공한 `sender.tab.url`의 치지직 주소와 대조해요. 이 주소가 누락되거나 경로가 다르면 거절해요. 검증이 끝나면 기존 `scripting` 권한으로 해당 문서의 MAIN에서 패키지 검사 함수만 실행해요. MAIN은 현재 HLS 영상과 공급자를 직접 대조하고 초기 로드 관찰 기록도 함께 확인해요. 응답은 Chrome이 전달하며 페이지 DOM 속성에서 읽지 않아요. 다시보기는 SDK의 `videoId`와 현재 `service/v3/videos/{videoNo}` 응답의 `videoNo`·`videoId`를, 라이브는 SDK의 `liveId`와 현재 `service/v3/channels/{id}/live-detail` 응답의 `OPEN`·`channelId`·`liveId`를 대조해요. 녹화 시작 직전에도 같은 문서·영상·소스를 다시 확인해요. 이 복구 경로는 치지직 출처의 브라우저 Blob URL로 한정하며 SDK 조회가 불가능하거나 이미 다른 방송이 소유한 소스는 거부해요. Chrome의 반환 경계는 페이지의 DOM 값으로 승인하는 것을 막고, MAIN이 읽는 SDK의 실제 객체와 영상은 치지직 페이지가 관리해요.
+
+복구 경로로 처음 승인한 URL은 같은 경로에서 다시 로드돼도 녹화 버튼을 누를 때마다 최신 로드의 SDK 소유권과 방송 상세를 대조해요. 보통 로드에서 확인한 소스에는 이 추가 조회를 적용하지 않아요.
+
+이전 방송의 플레이어가 다음 방송 주소에 잠시 남은 동안 새 소스를 로드하면 귀속 미확정 상태로 보관해요. 그 URL이 교체된 영상 요소에서 다시 나타나도 최초 로드와 동일하다는 근거가 없으므로 일반 로드로 승격하지 않아요. 검증 요청은 미확정 소스를 처음 관찰한 로드에서만 가능해요.
+
 플레이어의 **녹화 저장 폴더**는 신뢰된 클릭·키 입력에서 확장 설정의 녹화 항목을 열어요. 사용자가 확장 설정에서 선택한 폴더의 권한을 워커가 확인하고 녹화 파일을 열어요. 파일명은 방향 제어 문자와 Windows 예약 장치명을 거부해요. 동일 이름은 쓰기 잠금 아래 번호를 붙여 구분해요.
 
 - 녹화 메시지는 `{type:"cheese-spanner:video-recorder",version:1,op,...}` 형식이에요. 일반 치지직 최상위 문서의 확장 ID·탭 ID·문서 ID·HTTPS 출처를 확인해요. 발신자 거부는 `untrusted-sender`, 버전 불일치는 `unsupported-version`, 미지원 명령은 `unknown-operation`이에요.
@@ -340,12 +352,13 @@ Chrome runtime이 제공하는 sender 정보를 사용하고 요청 본문의 �
 | 읽기      | `{kind:"get"}`                                                  |
 | 추가      | `{kind:"add",category:{categoryType,categoryId,categoryValue}}` |
 | 개별 해제 | `{kind:"remove",categoryType,categoryId}`                       |
+| 적용 전환 | `{kind:"setApplied",applied:<boolean>}`                         |
 
 유형은 1~32 UTF-16 code unit의 `[A-Z][A-Z0-9_]*` 문자열이고 ID·표시 이름은 각각 1~200 UTF-16 code unit이에요. 제어 문자·공백만 있는 값은 거부하며 ID `.`·`..`도 거부해요. ID와 이름을 임의로 자르거나 ID의 대소문자를 바꾸지 않아요. 저장 상태의 카테고리 항목과 추가 category에는 세 카테고리 필드만 허용해요. 태그 제외는 같은 형식의 `{categoryType:"CHEESE_SPANNER_TAG",categoryId:<정규화 태그>,categoryValue:<표시 태그>}`예요. ID는 앞의 `#` 제거·연속 공백 축약·NFC·소문자 변환을 거친 1~100자 값이고, 카드의 태그도 같은 정규화로 전체 일치만 비교해요. 원본 카드에서는 같은 출처 링크의 `tags` 값, 같이보기·드롭스 링크와 링크 없는 태그 배지를 읽어요. 대회명은 현재 `/watchparty/{번호}` 링크의 글자예요. 예약 유형은 카테고리 이름 검색 응답에서 받지 않아요.
 
 같은 확장 ID, 음이 아닌 안전한 정수 tab.id, frameId 0과 치지직 발신 출처를 요구해요. SPA 이동 전 문서 URL인 sender.url과 Chrome이 제공하는 현재 sender.tab.url을 구분하고, 현재 탭 URL이 정확한 `https://chzzk.naver.com/lives`인지 검사해요. 현재 탭 URL이 없거나 잘못되면 거절해요. 끝 슬래시·query·hash는 허용하고 다른 경로·하위 프레임·다른 출처·자격 증명·명시한 포트는 거부해요. 본문이 주장하는 출처·탭 ID는 허용 근거가 아니에요.
 
-성공은 `{ok:true,state:{version:1,revision,categories}}`, 실패는 `{ok:false,error:"<코드>"}`예요. local 키 `betterchzzkCategoryExclusionsV1`에 같은 state를 보관하며 state에는 version·revision·categories만 허용해요. revision은 음이 아닌 안전한 정수이고 categories는 중복 없는 최대 100개의 카테고리 배열이에요. 키가 실제로 없을 때만 revision 0·빈 배열을 읽기 기본값으로 사용하며 읽기 자체는 저장하지 않아요.
+성공은 `{ok:true,state}`, 실패는 `{ok:false,error:"<코드>"}`예요. local 키 `betterchzzkCategoryExclusionsV1`에 같은 state를 보관해요. 필수 필드는 `version:1`·`revision`·`categories`이고 선택 필드 `applied`는 불리언이에요. `applied`가 없는 기존 목록은 켜진 상태로 읽어요. 제외 목록 파일을 병합할 때는 대상 프로필의 적용 여부를 유지해요. revision은 음이 아닌 안전한 정수이고 categories는 중복 없는 최대 100개의 카테고리 배열이에요. 키가 실제로 없을 때만 revision 0·빈 배열을 읽기 기본값으로 사용하며 읽기 자체는 저장하지 않아요.
 
 전체 방송 진입 시 발신 탭 확인·워커 응답·저장소 읽기가 실패하면 `get`을 최대 세 번 다시 요청해요. 그 뒤에도 실패하면 불러오기 오류를 표시하고, 페이지가 표시되거나 탭이 다시 보일 때 한 번 더 읽어요. 손상된 자료는 즉시 별도로 표시해요. 정상 목록을 먼저 받은 뒤 도착한 읽기 실패는 무시하고, 경로를 떠나거나 기능이 꺼지면 대기 중인 재조회를 취소해요.
 
@@ -360,7 +373,7 @@ Chrome runtime이 제공하는 sender 정보를 사용하고 요청 본문의 �
 | `limit-reached`        | 이미 100개여서 새 유형·ID를 추가할 수 없어요.                            |
 | `storage-write-failed` | 저장 콜백 오류·예외가 생겼거나 실제 변경의 revision을 더 올릴 수 없어요. |
 
-워커의 독립 큐가 수신 순서대로 최신 local 값을 읽어 개별 추가·해제를 적용해요. 같은 항목 추가·없는 항목 해제는 저장·revision 증가 없는 성공이고 기존 이름·순서를 바꾸지 않아요. 실제 변경은 저장 콜백 성공 뒤 증가한 revision을 응답해요. 손상·읽기·쓰기·상한 오류에서는 기존 값을 보존해요. 콘텐츠는 확인된 최초 옵션 완료 뒤 활성 전체 방송에서 구독해요. 새 구독의 첫 정상 읽기·변경을 현재 기준으로 받은 뒤 같은 구독의 오래된 revision은 무시해요. 실제 키 삭제는 이전 요청 세대를 무효화하고 빈 상태로 반영해요. 손상 변경 알림은 마지막 정상 상태를 보존하면서 이전 읽기·변경·대기를 무효화해 늦은 콜백이 오류 안내를 지우지 못하게 해요. 이전 구독의 성공·실패·finally도 현재 UI를 바꾸지 못해요.
+워커의 독립 큐가 수신 순서대로 최신 local 값을 읽어 개별 추가·해제와 적용 전환을 처리해요. 같은 적용값 설정·같은 항목 추가·없는 항목 해제는 저장·revision 증가 없는 성공이고 기존 이름·순서를 바꾸지 않아요. 실제 변경은 저장 콜백 성공 뒤 증가한 revision을 응답해요. 손상·읽기·쓰기·상한 오류에서는 기존 값을 보존해요. 콘텐츠는 확인된 최초 옵션 완료 뒤 활성 전체 방송에서 구독해요. 새 구독의 첫 정상 읽기·변경을 현재 기준으로 받은 뒤 같은 구독의 오래된 revision은 무시해요. 실제 키 삭제는 이전 요청 세대를 무효화하고 빈 상태로 반영해요. 손상 변경 알림은 마지막 정상 상태를 보존하면서 이전 읽기·변경·대기를 무효화해 늦은 콜백이 오류 안내를 지우지 못하게 해요. 이전 구독의 성공·실패·finally도 현재 UI를 바꾸지 못해요.
 
 시청 기록 메시지는 `{type: "cheese-spanner:watch-history-mutation", version: 1, operation}`이에요. 세션·활동에는 recordId, 채널 메타데이터 entry, 식별자·입장/종료 시각·누적 시청량·시간대를 가진 session, 선택적 activities를 보내요. 세션 시각은 밀리초이고 watchedSeconds는 초예요. 성공은 `{ok:true,result}`, 버전·출처·스키마·저장 오류는 `{ok:false,error}`예요. 시크릿 탭에서 온 세션 갱신·활동 추가·기록 ID 연결은 저장소를 읽거나 쓰지 않고 `{ok:true,result:{status:"ignored",reason:"incognito"}}`로 응답해요(오류로 답하면 콘텐츠가 닫힌 세션을 계속 재시도하기 때문이에요).
 

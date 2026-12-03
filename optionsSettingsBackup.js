@@ -29,6 +29,7 @@
         "invalid-file": "치즈 스패너 설정 파일이 아니거나 내용에 오류가 있음",
         "invalid-json": "JSON 형식의 설정 파일 필요",
         "too-large": "설정 파일은 1MB 이하만 불러올 수 있음",
+        "export-too-large": "설정 데이터가 1MB를 초과해 파일을 저장할 수 없음",
         "unsupported-version": "이 버전에서 지원하지 않는 설정 파일. 확장 업데이트 후 다시 시도.",
         "storage-read-failed": "현재 설정 읽기 실패. 잠시 후 다시 시도.",
         "storage-write-failed": "설정 저장 실패. 잠시 후 다시 시도.",
@@ -439,15 +440,21 @@
         if (result?.status === "failed") {
             await page.reloadSavedOptions();
             setBusy(false);
-            const stage = STAGE_TEXT[result.stage] || "일부 구역";
+            const stage = sectionList(result.attempted) || STAGE_TEXT[result.stage] || "일부 구역";
             const parts = [`${stage} 저장 실패.`];
-            if (result.rolledBack) parts.push("앞서 바꾼 값을 되돌려 불러오기 전 설정으로 복원.");
+            if (result.rolledBack)
+                parts.push(
+                    result.hadEarlierWrites === false
+                        ? "기존 설정 유지."
+                        : "앞서 바꾼 값을 되돌려 불러오기 전 설정으로 복원."
+                );
             if (result.failed?.length)
                 parts.push(`되돌리기도 실패해 불러온 값이 남은 구역: ${sectionList(result.failed)}.`);
             if (result.conflicted?.length)
                 parts.push(`다른 곳에서 바뀌어 되돌리지 않은 구역: ${sectionList(result.conflicted)}.`);
             if (!result.rolledBack) parts.push("해당 구역의 설정 확인.");
             setStatus(parts.join(" "), "error");
+            if (document.activeElement === document.body) panel.querySelector(".primary-button")?.focus();
             return;
         }
         await page.reloadSavedOptions();
@@ -466,7 +473,7 @@
         );
     }
 
-    function exportMessage(omitted, included) {
+    function exportMessage(omitted, included, skippedMultiviewValues) {
         const parts = [
             included
                 ? "설정 파일 생성 완료. 카테고리·태그 제외 목록 포함. 시청 기록, 로그인 정보는 파일에서 제외."
@@ -476,6 +483,8 @@
         const tooMany = omitted.filter((name) => name === "multiviewDelays" || name === "multiviewQualities");
         const unreadable = omitted.filter((name) => !tooMany.includes(name));
         if (unreadable.length) parts.push(`저장값을 읽지 못한 구역 제외: ${names(unreadable)}.`);
+        if (skippedMultiviewValues)
+            parts.push(`읽을 수 없는 멀티뷰 딜레이·화질 설정 ${skippedMultiviewValues}개 제외.`);
         if (tooMany.length)
             parts.push(
                 `${names(tooMany)} 구역 제외: 저장 채널 ${catalog.MAX_MULTIVIEW_CHANNELS.toLocaleString(
@@ -499,7 +508,7 @@
             const jsonType = { type: "application/json" };
             let blob = new Blob([JSON.stringify(response.backup, null, 2)], jsonType);
             if (blob.size > catalog.MAX_FILE_BYTES) blob = new Blob([JSON.stringify(response.backup)], jsonType);
-            if (blob.size > catalog.MAX_FILE_BYTES) throw failure("too-large");
+            if (blob.size > catalog.MAX_FILE_BYTES) throw failure("export-too-large");
             const url = URL.createObjectURL(blob);
             const link = document.createElement("a");
             link.href = url;
@@ -509,7 +518,11 @@
             link.remove();
             setTimeout(() => URL.revokeObjectURL(url), 60000);
             page.showMessage(
-                exportMessage(response.omitted || [], Array.isArray(response.backup.local?.categoryExclusions))
+                exportMessage(
+                    response.omitted || [],
+                    Array.isArray(response.backup.local?.categoryExclusions),
+                    response.skippedMultiviewValues
+                )
             );
         } catch (error) {
             page.showMessage(errorText(error), "error");

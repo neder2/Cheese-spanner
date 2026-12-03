@@ -116,6 +116,7 @@
         s.removeStorage?.();
         s.resizeObserver?.disconnect();
         s.panel.remove();
+        document.dispatchEvent(new Event("cheese-spanner:keyword-settings-closed"));
         if (restore && s.entryButton.isConnected) s.entryButton.focus({ preventScroll: true });
     }
     function removeEntry() {
@@ -264,6 +265,8 @@
         const values = { ...form(s), chatKeywordFilterWords: words };
         s.pending = true;
         s.pendingValues = values;
+        if (document.activeElement === s.save)
+            s.panel.querySelector('[data-action="close"]').focus({ preventScroll: true });
         controls(s);
         status(s, "저장 중");
         try {

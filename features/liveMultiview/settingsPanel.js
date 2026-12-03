@@ -450,6 +450,7 @@
         }
         // Only explicit clicks on owned controls read or change the one profile-local channel list.
         const presetActions = new WeakMap();
+        let addingFromPreset = null;
         function presetSection() {
             const section = el("section", "bcmv-preset");
             const actions = el("div", "bcmv-preset-actions");
@@ -484,7 +485,9 @@
                         ...extra,
                     });
                     if (current() && !reply?.ok) {
+                        const restoreFocus = result.contains(document.activeElement);
                         result.replaceChildren();
+                        if (restoreFocus) open.focus();
                         text(
                             status,
                             reply?.conflict
@@ -514,7 +517,15 @@
                     const full = state.channels.length >= model.MAX_VIEWS;
                     const name = entry.name || entry.id;
                     const add = control(duplicate ? "추가됨" : full ? "빈 자리 없음" : "음소거로 추가", "add", () => {
-                        onAdd("https://chzzk.naver.com/live/" + entry.id);
+                        addingFromPreset = saved;
+                        try {
+                            if (onAdd("https://chzzk.naver.com/live/" + entry.id)) {
+                                const next = panel.querySelector('[data-action="preset-add"]:not(:disabled)');
+                                (next || panel.querySelector('[data-action="preset-open"]'))?.focus();
+                            }
+                        } finally {
+                            addingFromPreset = null;
+                        }
                     });
                     add.disabled = duplicate || full;
                     add.setAttribute("aria-label", name + " " + add.textContent);
@@ -546,6 +557,7 @@
                     text(status, deleting ? "저장 목록 삭제 완료." : "현재 구성 저장 완료.");
                     open.focus();
                 });
+                if (deleting) approve.classList.add("bcmv-preset-delete-confirm");
                 const cancel = control("취소", "cancel", () => {
                     list(saved);
                     open.focus();
@@ -661,6 +673,7 @@
             section.append(el("h4", "bcmv-section-title", "방송 구성"), actions);
             if (root.previewLiveChatAddition?.()) section.append(chat);
             section.append(status, result);
+            if (addingFromPreset) list(addingFromPreset);
             return section;
         }
 
@@ -1256,7 +1269,11 @@
                 ? `현재 추정 지연 ${timing.latency.toFixed(1)}초`
                 : "지연 측정 대기 · 라이브 시간 정보 확인 중";
         }
+        function containButtonSpace(event) {
+            if (event.key === " " && event.target.closest("button")) event.stopPropagation();
+        }
         function onKey(event) {
+            containButtonSpace(event);
             const move = event.target.closest(".bcmv-stream-move");
             if (move && panel?.contains(move) && (event.key === " " || event.key === "Enter")) {
                 event.preventDefault();
@@ -1296,6 +1313,7 @@
             panel.addEventListener("submit", onSubmit);
             panel.addEventListener("input", onSearchInput);
             panel.addEventListener("keydown", onKey);
+            panel.addEventListener("keyup", containButtonSpace);
             panel.addEventListener("pointerdown", onPanelPointerDown, true);
             document.body.append(panel);
         }
@@ -1316,6 +1334,7 @@
             panel?.removeEventListener("submit", onSubmit);
             panel?.removeEventListener("input", onSearchInput);
             panel?.removeEventListener("keydown", onKey);
+            panel?.removeEventListener("keyup", containButtonSpace);
             panel?.removeEventListener("pointerdown", onPanelPointerDown, true);
             if (panel?.hasAttribute("popover")) panel.hidePopover();
             panel?.remove();

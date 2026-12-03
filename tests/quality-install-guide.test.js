@@ -294,6 +294,23 @@ test("ignored clicks remain visible without retries during chat mutations", asyn
     assert.equal(fullScans, 0, "chat updates do not rescan the full document");
 });
 
+test("a continuously visible guide is not clicked again when its message temporarily changes", async (t) => {
+    const f = fixture(t);
+    const g = f.guide({ remove: false });
+    const message = g.layer.querySelector("p");
+    const original = message.innerHTML;
+    g.mount();
+    f.options();
+    await flush();
+    assert.equal(g.calls.decline, 1);
+
+    message.textContent = "처리 중";
+    await flush();
+    message.innerHTML = original;
+    await flush();
+    assert.equal(g.calls.decline, 1);
+});
+
 test("a failed native action is not hidden or repeated", async (t) => {
     const f = fixture(t);
     const g = f.guide();
@@ -757,6 +774,22 @@ test("hidden message or install evidence cannot authorize a visible decline cont
         assert.deepEqual(g.calls, { decline: 1, install: 0 }, field);
         g.parent.remove();
     }
+});
+
+test("SVG title text cannot identify an installation guide", async (t) => {
+    const f = fixture(t);
+    const g = f.guide();
+    const paragraph = g.layer.querySelector("p");
+    const text = "고화질 시청을 위해서는 네이버 라이브 스트리밍 커넥터가 필요합니다.";
+    paragraph.innerHTML = `<svg aria-hidden="true" style="display:none"><title>${text}</title></svg>다른 안내`;
+    g.mount();
+    f.options();
+    await flush();
+    assert.deepEqual(g.calls, { decline: 0, install: 0 });
+
+    paragraph.textContent = text;
+    await flush();
+    assert.deepEqual(g.calls, { decline: 1, install: 0 });
 });
 
 test("extra actions and nested dialog boundaries invalidate otherwise matching guides", async (t) => {

@@ -593,18 +593,18 @@
         return node;
     }
 
-    function getLeafElements(root) {
-        return Array.from(root.querySelectorAll("*")).filter((el) => el.children.length === 0);
+    function getMetadataLeaves(root, titleEl) {
+        return Array.from(root.querySelectorAll("*")).filter(
+            (el) => el.children.length === 0 && !titleEl?.contains(el)
+        );
     }
 
-    function findElementByPredicate(root, predicate, { leafOnly = false } = {}) {
+    function findElementByPredicate(root, predicate) {
         let best = null;
         let bestChildCount = Infinity;
 
         for (const el of root.querySelectorAll("*")) {
-            if (leafOnly && el.children.length > 0) continue;
             if (!predicate(normSpace(el.textContent || ""))) continue;
-            if (leafOnly) return el;
 
             const childCount = el.children.length;
             if (childCount < bestChildCount) {
@@ -661,30 +661,24 @@
         return headings.length === 1 ? headings[0] : null;
     }
 
-    function findDurationLeaf(root) {
-        return findElementByPredicate(root, (t) => /^\d{1,2}:\d{2}(:\d{2})?$/.test(t), { leafOnly: true });
+    function findDurationLeaf(leaves) {
+        return leaves.find((el) => /^\d{1,2}:\d{2}(:\d{2})?$/.test(normSpace(el.textContent || "")));
     }
 
-    function findDateLeaf(root) {
-        return findElementByPredicate(root, looksLikeDateText, { leafOnly: true });
+    function findDateLeaf(leaves) {
+        return leaves.find((el) => looksLikeDateText(normSpace(el.textContent || "")));
     }
 
     function looksLikePlaybackStateText(text) {
         return /이어\s*보기|시청\s*중|재생\s*기록|보던\s*곳|남은\s*시간|%/.test(text);
     }
 
-    function findViewCountElements(root, video, titleEl) {
+    function findViewCountElements(leaves, video) {
         const candidates = [];
 
-        for (const el of getLeafElements(root)) {
+        for (const el of leaves) {
             const text = normSpace(el.textContent || "");
-            if (
-                !text ||
-                titleEl?.contains(el) ||
-                el.closest('a[href^="/videos?tags="]') ||
-                looksLikePlaybackStateText(text)
-            )
-                continue;
+            if (!text || el.closest('a[href^="/videos?tags="]') || looksLikePlaybackStateText(text)) continue;
             if (
                 (/(조회수|views?)/i.test(text) && /\d/.test(text)) ||
                 /^[\d,]+(?:\.\d+)?\s*(?:천|만|억)?\s*회$/.test(text)
@@ -698,9 +692,9 @@
         const n = Math.max(0, Math.floor(video.readCount));
         const variants = [formatCountNumber(n), n.toLocaleString("ko-KR"), String(n)].map((v) => normalize(v));
 
-        for (const el of getLeafElements(root)) {
+        for (const el of leaves) {
             const raw = normSpace(el.textContent || "");
-            if (titleEl?.contains(el) || !/(회|views?)/i.test(raw) || looksLikePlaybackStateText(raw)) continue;
+            if (!/(회|views?)/i.test(raw) || looksLikePlaybackStateText(raw)) continue;
             const text = normalize(raw);
             if (variants.some((v) => v && text.includes(v))) candidates.push(el);
         }
@@ -718,8 +712,8 @@
         return candidate && !titleEl?.contains(candidate) && !candidate.contains(titleEl) ? candidate : null;
     }
 
-    function findLivePvElements(root) {
-        return getLeafElements(root).filter((el) => {
+    function findLivePvElements(leaves) {
+        return leaves.filter((el) => {
             const text = normSpace(el.textContent || "");
             return /\d/.test(text) && /시청된\s*라이브/.test(text);
         });
@@ -893,18 +887,19 @@
             const titleEl = findCardTitle(cloned, links, tplVideo);
             if (!titleEl) continue;
             const titlePath = computePath(cloned, titleEl);
+            const metadataLeaves = getMetadataLeaves(cloned, titleEl);
 
-            const durEl = findDurationLeaf(cloned);
+            const durEl = findDurationLeaf(metadataLeaves);
             const durPath = durEl ? computePath(cloned, durEl) : null;
 
-            const dateEl = findDateLeaf(cloned);
+            const dateEl = findDateLeaf(metadataLeaves);
             const datePath = dateEl ? computePath(cloned, dateEl) : null;
 
-            const viewEls = findViewCountElements(cloned, tplVideo, titleEl);
+            const viewEls = findViewCountElements(metadataLeaves, tplVideo);
             const viewPaths = viewEls.map((el) => computePath(cloned, el)).filter(Boolean);
             const viewEl = viewEls[0] || findViewCountElement(cloned, titleEl);
             const viewPath = viewEl ? computePath(cloned, viewEl) : null;
-            const livePvPaths = findLivePvElements(cloned)
+            const livePvPaths = findLivePvElements(metadataLeaves)
                 .map((el) => computePath(cloned, el))
                 .filter(Boolean);
             const playbackTemplates = capturePlaybackTemplates(cloned, titleEl);
@@ -1437,8 +1432,7 @@
         const durEl = applyPath(card, tpl.durPath);
         if (durEl) setOwnTextOrHide(durEl, formatDuration(video.duration));
 
-        const dateEl =
-            applyPath(card, tpl.datePath) || findElementByPredicate(card, looksLikeDateText, { leafOnly: true });
+        const dateEl = applyPath(card, tpl.datePath) || findDateLeaf(getMetadataLeaves(card, titleEl));
         if (dateEl) setOwnTextOrHide(dateEl, video.publishDate ? formatDate(video.publishDate) : "");
 
         const viewPaths = tpl.viewPaths?.length ? tpl.viewPaths : tpl.viewPath ? [tpl.viewPath] : [];
@@ -1455,8 +1449,9 @@
             }
         }
 
-        for (const livePvPath of tpl.livePvPaths || []) {
-            const livePvEl = applyPath(card, livePvPath);
+        // Resolve sibling positions before removing any live-view labels.
+        const livePvElements = tpl.livePvPaths.map((path) => applyPath(card, path));
+        for (const livePvEl of livePvElements) {
             if (!livePvEl) continue;
             const livePvText = formatLivePvText(video.livePv, livePvEl.textContent);
             if (livePvText) {

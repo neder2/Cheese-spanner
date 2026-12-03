@@ -307,4 +307,10 @@ test("leaving the page cancels profile lookups in flight and starts no more", as
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(h.calls.length, 4, "queued channels are not requested after pagehide");
     assert.equal(h.icons().length, 0);
+    h.dom.window.dispatchEvent(new h.dom.window.PageTransitionEvent("pageshow", { persisted: true }));
+    await waitForCondition(() => h.calls.length === 8);
+    const resumed = h.calls[4];
+    resumed.respond(profile(resumed.url.slice(API.length)));
+    await waitForCondition(() => h.listIcons().length === 1);
+    assert.equal(h.listIcons()[0].src, imageUrl(resumed.url.slice(API.length)));
 });

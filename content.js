@@ -456,6 +456,8 @@
         schedule,
         onObserved,
         onBodyReady,
+        isCurrentTarget,
+        targetAttributeFilter,
     } = {}) {
         let bodyObserver = null;
         let reconnectObserver = null;
@@ -502,15 +504,12 @@
         const shouldWatchForReconnect = (node) =>
             typeof target === "function" && node !== document.body && node !== document.documentElement;
 
-        // busy polling 없이 documentElement의 childList 변화가 있을 때만 throttle을
-        // 걸어 관찰 노드의 isConnected를 확인한다. 분리됐으면 target을 다시 resolve해
-        // 재관찰하고, 새 대상을 잡았음을 onBodyReady로 알려 소비자가 full-scan 복구를
-        // 하도록 한다(대상이 새로 나타났을 때와 동일한 의미). throttle은 rAF가 아닌
-        // setTimeout으로 건다: 분리된 노드는 더 이상 mutation을 만들지 않으므로,
-        // 백그라운드 탭 등에서 rAF가 멈추면 복구가 영영 안 될 수 있기 때문이다.
+        // Recheck after child-list changes or requested attributes. A caller may also reject a
+        // still-connected node that lost ownership. Use a timer because a hidden tab may pause rAF.
         const checkReconnect = () => {
             reconnectCheckScheduled = false;
-            if (disconnectedAll || !observedNode || observedNode.isConnected) return;
+            if (disconnectedAll || !observedNode) return;
+            if (isCurrentTarget ? isCurrentTarget(observedNode) : observedNode.isConnected) return;
             disconnectObserver();
             const previous = observedNode;
             observedNode = null;
@@ -525,7 +524,7 @@
             startBodyWatch();
         };
         const scheduleReconnectCheck = () => {
-            if (reconnectCheckScheduled || disconnectedAll || observedNode?.isConnected) return;
+            if (reconnectCheckScheduled || disconnectedAll || (!isCurrentTarget && observedNode?.isConnected)) return;
             reconnectCheckScheduled = true;
             window.setTimeout(checkReconnect, RECONNECT_CHECK_THROTTLE_MS);
         };
@@ -533,8 +532,11 @@
         const startReconnectWatch = () => {
             if (reconnectObserver) return;
             reconnectObserver = new MutationObserver(scheduleReconnectCheck);
-            reconnectObserver.observe(document.documentElement, { childList: true, subtree: true });
+            reconnectObserver.observe(document.documentElement, targetWatchOptions);
         };
+
+        const targetWatchOptions = { childList: true, subtree: true };
+        if (targetAttributeFilter?.length) targetWatchOptions.attributeFilter = targetAttributeFilter;
 
         const observeTarget = (node) => {
             observedNode = node;
@@ -554,7 +556,7 @@
                 observeTarget(readyTarget);
                 onBodyReady?.(observer, readyTarget);
             });
-            bodyObserver.observe(document.documentElement, { childList: true, subtree: true });
+            bodyObserver.observe(document.documentElement, targetWatchOptions);
         };
 
         const initialTarget = resolveTarget();

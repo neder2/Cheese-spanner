@@ -25,6 +25,7 @@ async function createCategoryUI(
         options = {},
         metadata,
         categoryCounts = {},
+        followerCounts = {},
         bootstrapOptions = false,
         initialTabUrl,
     } = {}
@@ -196,6 +197,10 @@ async function createCategoryUI(
         },
         fetchJson(url, config = {}) {
             fetches.push({ url, ...config });
+            const follower = url.match(/\/channels\/([^/]+)\/followers\/count$/);
+            if (follower && Object.hasOwn(followerCounts, decodeURIComponent(follower[1]))) {
+                return Promise.resolve({ content: { followerCount: followerCounts[decodeURIComponent(follower[1])] } });
+            }
             const info = url.match(/\/categories\/([^/]+)\/([^/]+)\/info$/);
             if (info)
                 return Promise.resolve({

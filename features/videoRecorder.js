@@ -20,6 +20,7 @@
         createMutationObserverSync,
         createThrottledDomSync,
         ensureUiTheme,
+        fetchJson,
         getMediaFileNameLabel,
         mediaFileNamePart,
         getKstDateKey,
@@ -65,7 +66,9 @@
     const MAX_QUEUED_BYTES = 16 * 1024 * 1024;
     const STATUS_MS = 5000;
     const SOURCE_EVENTS = ["emptied", "loadstart"];
-    const FRAME_EVENTS = ["loadstart", "loadeddata"];
+    const FRAME_EVENTS = ["emptied", "loadstart", "loadeddata"];
+    const NATIVE_BLOB_URL =
+        /^blob:https:\/\/chzzk\.naver\.com\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
     const MAX_SOURCE_URLS = 64;
     const RECORD_ICON =
         '<svg viewBox="0 0 24 24" width="24" height="24" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="12" cy="12" r="4" fill="currentColor"/></svg>';
@@ -91,6 +94,7 @@
         selectedDirectory = null,
         permissionRevision = 0;
     let recording = null;
+    let sourceOwnershipCheck = null;
     const finishing = new Set();
     const auxiliaryButtons = new Map();
     const AUXILIARY = "cheese-spanner:vod-multiview:auxiliary";
@@ -111,21 +115,28 @@
     const mediaLoads = new WeakMap();
     const acceptMediaRoute = root.utils.createMediaRouteGuard();
     const sourceRoutes = new Map();
+    // A later load of the same URL still needs fresh proof. This is a subset of the bounded source table.
+    const recoveredSourceUrls = new Set();
     const streamRoutes = new WeakMap();
     const mediaSource = (target) => target.srcObject || target.currentSrc || null;
+
+    function readNativeSource(path, source) {
+        return sendRecorderMessage({ op: "source-proof", path, source });
+    }
 
     function ownsMainFrame(target) {
         const key = mediaRoute();
         if (!key || target.readyState < HAVE_CURRENT_DATA) return false;
         const source = mediaSource(target);
         const routes = typeof source === "string" ? sourceRoutes : streamRoutes;
+        const load = mediaLoads.get(target);
         // A player may load while detached, then remount an already verified URL or MediaStream.
         const player = target.closest(".pzp-pc") || getPlayerRoot(target);
         if (source && routes.has(source)) {
             return routes.get(source) === key && acceptMediaRoute(target, player, key, true);
         }
-        const load = mediaLoads.get(target);
         if (!load?.ready || load.key !== key || load.source !== source || load.player !== player) return false;
+        if (load.requiresProof) return false;
         // Forgetting an earlier URL would let a different route claim it on a replacement player.
         if (typeof source === "string" && sourceRoutes.size >= MAX_SOURCE_URLS) return false;
         const accepted = acceptMediaRoute(target, player, key);
@@ -136,15 +147,96 @@
         return accepted;
     }
 
+    async function verifyReusedMainFrame(target, targetPlayer) {
+        const load = mediaLoads.get(target);
+        const key = mediaRoute();
+        const path = location.pathname;
+        if (!load?.ready || load.key !== key || load.player !== targetPlayer) return false;
+        const { source } = load;
+        const routes = sourceRoutes;
+        const hasConflictingOwner = () =>
+            routes.has(source) && routes.get(source) !== key && routes.get(source) !== load.unprovenSource;
+        if (
+            typeof source !== "string" ||
+            !NATIVE_BLOB_URL.test(source) ||
+            (!load.requiresProof && !recoveredSourceUrls.has(source)) ||
+            hasConflictingOwner()
+        )
+            return false;
+        const controller = new AbortController();
+        sourceOwnershipCheck = controller;
+        const stillCurrent = () =>
+            !controller.signal.aborted &&
+            active &&
+            location.pathname === path &&
+            target.readyState >= HAVE_CURRENT_DATA &&
+            target.isConnected &&
+            target === video &&
+            target === getMainVideoElement() &&
+            (target.closest(".pzp-pc") || getPlayerRoot(target)) === targetPlayer &&
+            mediaLoads.get(target) === load &&
+            mediaSource(target) === source &&
+            !hasConflictingOwner();
+        try {
+            if (!stillCurrent()) return false;
+            const nativeProof = await readNativeSource(path, source);
+            if (controller.signal.aborted) return null;
+            if (!nativeProof || !stillCurrent()) return false;
+            const live = key.startsWith("/live/");
+            const id = key.split("/")[2];
+            const endpoint = live
+                ? `channels/${encodeURIComponent(id)}/live-detail`
+                : `videos/${encodeURIComponent(id)}`;
+            const response = await fetchJson(`https://api.chzzk.naver.com/service/v3/${endpoint}`, {
+                credentials: "omit",
+                signal: controller.signal,
+                timeoutMs: 3500,
+            });
+            if (controller.signal.aborted) return null;
+            const detail = response?.content;
+            const matchesDetail = live
+                ? detail?.status === "OPEN" &&
+                  detail.channel?.channelId === id &&
+                  Number.isSafeInteger(detail.liveId) &&
+                  String(detail.liveId) === nativeProof.id
+                : String(detail?.videoNo) === id && detail.videoId === nativeProof.id;
+            if (response?.code !== 200 || !matchesDetail || !stillCurrent()) return false;
+            const current = await readNativeSource(path, source);
+            if (controller.signal.aborted) return null;
+            if (current?.id !== nativeProof.id || !stillCurrent()) return false;
+            if (!routes.has(source) && routes.size >= MAX_SOURCE_URLS) return false;
+            if (!acceptMediaRoute(target, targetPlayer, key, true)) return false;
+            routes.set(source, key);
+            recoveredSourceUrls.add(source);
+            return nativeProof.id;
+        } catch {
+            return controller.signal.aborted ? null : false;
+        } finally {
+            if (sourceOwnershipCheck === controller) sourceOwnershipCheck = null;
+        }
+    }
+
     // Listen from document start, including before an option is enabled: the first frame can predate its button.
     function onMediaLoad(event) {
         const target = event.target;
         if (!event.isTrusted || !(target instanceof HTMLVideoElement)) return;
+        if (event.type === "emptied") {
+            if (target === video) sourceOwnershipCheck?.abort();
+            mediaLoads.delete(target);
+            return;
+        }
         const key = mediaRoute();
         const player = target.closest(".pzp-pc") || getPlayerRoot(target);
         if (event.type === "loadstart") {
-            acceptMediaRoute(target, player, key);
-            mediaLoads.set(target, { key, player, source: mediaSource(target), ready: false });
+            if (target === video) sourceOwnershipCheck?.abort();
+            const accepted = acceptMediaRoute(target, player, key);
+            mediaLoads.set(target, {
+                key,
+                player,
+                source: mediaSource(target),
+                ready: false,
+                requiresProof: !accepted,
+            });
             return;
         }
         const load = mediaLoads.get(target);
@@ -157,8 +249,20 @@
             (load.source && load.source !== mediaSource(target))
         )
             return;
+        // A reconnect observed on the previous route's retained player must not become a clean
+        // source if the site reattaches it to a replacement element. Only this load can request proof.
+        const source = mediaSource(target);
+        const current = { ...load, source, ready: true };
+        if (source && load.requiresProof) {
+            if (typeof source === "string") {
+                if (!sourceRoutes.has(source) && sourceRoutes.size < MAX_SOURCE_URLS) {
+                    current.unprovenSource = {};
+                    sourceRoutes.set(source, current.unprovenSource);
+                }
+            } else if (!streamRoutes.has(source)) streamRoutes.set(source, null);
+        }
         // Keep the frame proof on its element even if a preceding main player is still being unmounted.
-        mediaLoads.set(target, { key, player, source: mediaSource(target), ready: true });
+        mediaLoads.set(target, current);
         if (target === getMainVideoElement()) ownsMainFrame(target);
     }
 
@@ -221,7 +325,14 @@
     async function startRecording(auxiliary) {
         const targetVideo = auxiliary?.video || video;
         const targetPlayer = auxiliary?.player || player;
-        if (recording || finishing.size || !active || !targetVideo?.isConnected || !targetPlayer?.contains(targetVideo))
+        if (
+            recording ||
+            sourceOwnershipCheck ||
+            finishing.size ||
+            !active ||
+            !targetVideo?.isConnected ||
+            !targetPlayer?.contains(targetVideo)
+        )
             return;
         const format = pickMimeType();
         if (!format || typeof targetVideo.captureStream !== "function") {
@@ -232,10 +343,36 @@
             showStatus("영상 재생 후 녹화 버튼 다시 누르기", targetPlayer);
             return;
         }
-        if (!auxiliary && (!ownsMainFrame(targetVideo) || targetVideo !== getMainVideoElement())) {
-            showStatus("현재 방송 영상이 로드된 뒤 다시 눌러 주세요. 계속 표시되면 새로고침해 주세요.", targetPlayer);
-            return;
+        const load = mediaLoads.get(targetVideo);
+        const needsRenewedProof = recoveredSourceUrls.has(mediaSource(targetVideo));
+        let recoveredSource = null;
+        if (!auxiliary && (needsRenewedProof || !ownsMainFrame(targetVideo))) {
+            const requestedPath = pathKey();
+            const requestedPathname = location.pathname;
+            const verified =
+                (needsRenewedProof || load?.requiresProof) &&
+                typeof load?.source === "string" &&
+                NATIVE_BLOB_URL.test(load.source)
+                    ? await verifyReusedMainFrame(targetVideo, targetPlayer)
+                    : false;
+            if (
+                verified === null ||
+                !active ||
+                requestedPath !== pathKey() ||
+                targetVideo !== video ||
+                load !== mediaLoads.get(targetVideo)
+            )
+                return;
+            if (!verified) {
+                showStatus(
+                    "현재 방송 영상이 로드된 뒤 다시 눌러 주세요. 계속 표시되면 새로고침해 주세요.",
+                    targetPlayer
+                );
+                return;
+            }
+            recoveredSource = { path: requestedPathname, source: load.source, id: verified };
         }
+        if (!auxiliary && targetVideo !== getMainVideoElement()) return;
         let stream = null;
         let recorder = null;
         function createEncoder(mimeType) {
@@ -387,7 +524,11 @@
                 const opened = await sendRecorderMessage({ op: "ready", id: session.route.id });
                 if (!opened) throw new Error("download-unavailable");
             }
-            if (!currentStart()) {
+            const stillOwned =
+                !recoveredSource ||
+                (currentStart() &&
+                    (await readNativeSource(recoveredSource.path, recoveredSource.source))?.id === recoveredSource.id);
+            if (!stillOwned || !currentStart()) {
                 stopRecording(session);
                 await sendRecorderMessage({ op: "abort", id: session.route.id });
                 return;
@@ -459,6 +600,26 @@
         renderRecording();
     }
 
+    function showRecordingResult(session, text) {
+        if (!active || !session.player.contains(session.video)) return;
+        if (isPlaybackRoute()) {
+            if (session.path !== pathKey()) return;
+            if (
+                session.auxiliary &&
+                !root.vodMultiview
+                    ?.getAuxiliaries()
+                    .some(
+                        (target) =>
+                            target.video === session.video &&
+                            target.player === session.player &&
+                            target.media.videoNo === session.auxiliary.media.videoNo
+                    )
+            )
+                return;
+        } else if (session.auxiliary || !isVideoInPictureInPicture(session.video)) return;
+        showStatus(text, session.player);
+    }
+
     async function finishRecording(session) {
         if (session.finished) return;
         session.finished = true;
@@ -473,7 +634,7 @@
             await session.pending;
             if (!session.sequence && !session.writeFailed) {
                 await sendRecorderMessage({ op: "abort", id: session.route.id });
-                showStatus("녹화 데이터가 없어 파일을 저장하지 못했어요");
+                showRecordingResult(session, "녹화 데이터가 없어 파일을 저장하지 못했어요");
                 return;
             }
             const result = session.writeFailed
@@ -485,7 +646,7 @@
                   });
             if (!result) {
                 void sendRecorderMessage({ op: "abort", id: session.route.id });
-                showStatus("저장이 중단되어 녹화 파일 완성 실패");
+                showRecordingResult(session, "저장이 중단되어 녹화 파일 완성 실패");
                 return;
             }
             const where =
@@ -494,7 +655,8 @@
                     : session.route.routed
                       ? `다운로드 폴더의 ${session.route.folder}`
                       : "다운로드 폴더";
-            showStatus(
+            showRecordingResult(
+                session,
                 session.route.destination === "directory"
                     ? `${session.failed ? "중단 시점까지의 녹화 파일" : "녹화 파일"} ${where}에 저장 완료`
                     : session.failed
@@ -894,6 +1056,7 @@
         const key = pathKey();
         if (key === routeKey) return;
         routeKey = key;
+        sourceOwnershipCheck?.abort();
         // The route event precedes the site's pip_mode class change. Check the original video on DOM sync.
         if (recording && (recording.preparing || recording.auxiliary || (isPlaybackRoute() && key !== recording.path)))
             stopRecording();
@@ -935,6 +1098,7 @@
 
     function stopUI() {
         if (!active) return;
+        sourceOwnershipCheck?.abort();
         if (recording) stopRecording();
         active = false;
         window.removeEventListener("focus", refreshFolderOnFocus);

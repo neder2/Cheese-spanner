@@ -155,7 +155,7 @@
             if (node !== layer && node.matches(BOUNDARY)) valid = false;
             if (node.matches("form, iframe, video, audio, script, style")) valid = false;
             elements.push(node);
-            const shownHere = visible && shown(node);
+            const shownHere = visible && node instanceof HTMLElement && shown(node);
             let text = "";
             for (const child of node.childNodes) {
                 if (!valid) break;
@@ -219,11 +219,7 @@
             return;
         }
         const button = getDeclineButton(root);
-        if (!button) {
-            entry.handled = false;
-            entry.button = null;
-            return;
-        }
+        if (!button) return;
         if (entry.handled && entry.button === button) return;
         if (button.disabled || button.getAttribute("aria-disabled") === "true" || !rendered(button)) return;
         entry.handled = true;

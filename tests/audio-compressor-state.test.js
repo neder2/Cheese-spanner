@@ -9,12 +9,13 @@ const TYPE = "cheese-spanner:audio-compressor-state";
 const KEY = "betterchzzk:audio-compressor-tabs";
 const PREFERENCE_KEY = "betterchzzk:audio-compressor-preference";
 const CLEANUP_KEY = "betterchzzk:audio-compressor-cleanup-pending";
+const isCleanupWrite = (values) => Array.isArray(values[KEY]) && values[KEY].length === 0;
 
 function createBackground(local = {}, session = {}) {
     let receive;
     let removeTab;
     let failGet = false;
-    let failSet = false;
+    let failSet;
     let pausedGet;
     let pausedSet;
     let failSessionGet = false;
@@ -67,8 +68,8 @@ function createBackground(local = {}, session = {}) {
                     } else finish();
                 },
                 set(values, callback) {
-                    const failed = failSet;
-                    failSet = false;
+                    const failed = failSet?.(values);
+                    if (failed) failSet = null;
                     const finish = () => {
                         if (failed) runtime.lastError = { message: "write failed" };
                         else {
@@ -79,7 +80,7 @@ function createBackground(local = {}, session = {}) {
                         callback();
                         runtime.lastError = null;
                     };
-                    if (pausedSet) {
+                    if (pausedSet?.matches(values)) {
                         const gate = pausedSet;
                         pausedSet = null;
                         gate.pause(finish);
@@ -133,10 +134,11 @@ function createBackground(local = {}, session = {}) {
                 true
             );
         });
-    const pauseNext = (kind) => {
+    const pauseNext = (kind, matches = () => true) => {
         let resume;
         let started;
         const gate = {
+            matches,
             started: new Promise((resolve) => {
                 started = resolve;
             }),
@@ -167,12 +169,12 @@ function createBackground(local = {}, session = {}) {
         startup: () => startup.forEach((fn) => fn()),
         idle: () => vm.runInContext("compressorStateQueue", context),
         pauseNextGet: () => pauseNext("get"),
-        pauseNextSet: () => pauseNext("set"),
+        pauseNextSet: (matches) => pauseNext("set", matches),
         failNextGet: () => {
             failGet = true;
         },
-        failNextSet: () => {
-            failSet = true;
+        failNextSet: (matches = () => true) => {
+            failSet = matches;
         },
         failNextSessionGet: () => {
             failSessionGet = true;
@@ -397,7 +399,12 @@ test("browser startup migrates the legacy choice before clearing IDs and ignores
     await h.idle();
     assert.deepEqual(h.local[KEY], []);
     assert.deepEqual(h.local[PREFERENCE_KEY], { active: false, volume: 0 });
-    assert.deepEqual(Object.keys(h.writes[0]).sort(), [KEY, PREFERENCE_KEY].sort());
+    assert.deepEqual(h.writes[0], { [CLEANUP_KEY]: true });
+    assert.deepEqual(h.writes[1], {
+        [KEY]: [],
+        [PREFERENCE_KEY]: { active: false, volume: 0 },
+        [CLEANUP_KEY]: false,
+    });
     assert.deepEqual((await h.get(1)).state, { active: false, volume: 0 });
     const empty = createBackground({ "betterchzzk:audio-compressor-active": true });
     empty.startup();
@@ -415,11 +422,11 @@ test("failed startup cleanup stays pending so reused IDs cannot read a previous 
             });
             const before = structuredClone(h.local);
             if (failure === "get") h.failNextGet();
-            else h.failNextSet();
+            else h.failNextSet(isCleanupWrite);
             h.startup();
             await h.idle();
-            assert.deepEqual(h.local, before);
-            assert.equal(h.writes.length, 0);
+            assert.deepEqual(h.local, { ...before, [CLEANUP_KEY]: true });
+            assert.deepEqual(h.writes, [{ [CLEANUP_KEY]: true }]);
             const state = operation === "get" ? { active: false, volume: 0.7 } : { active: true, volume: 0.5 };
             const response = operation === "get" ? await h.get(1) : await h.set(1, state);
             assert.deepEqual(response, { ok: true, state });
@@ -436,7 +443,7 @@ test("startup cleanup cannot overtake queued choices when its storage read is de
     await gate.started;
     const set = h.set(2, { active: false, volume: 0.8 });
     const get = h.get(1);
-    assert.equal(h.writes.length, 0);
+    assert.deepEqual(h.writes, [{ [CLEANUP_KEY]: true }]);
     gate.release();
     assert.equal((await set).ok, true);
     assert.deepEqual((await get).state, { active: false, volume: 0.8 });
@@ -538,14 +545,14 @@ test("delayed startup failure leaves cleanup pending for already queued get and 
             [KEY]: [{ tabId: 1, active: true, volume: 0.2 }],
             [PREFERENCE_KEY]: { active: false, volume: 0.7 },
         });
-        const gate = failure === "get" ? h.pauseNextGet() : h.pauseNextSet();
+        const gate = failure === "get" ? h.pauseNextGet() : h.pauseNextSet(isCleanupWrite);
         if (failure === "get") h.failNextGet();
-        else h.failNextSet();
+        else h.failNextSet(isCleanupWrite);
         h.startup();
         await gate.started;
         const get = h.get(1);
         const set = h.set(2, { active: true, volume: 0.5 });
-        assert.equal(h.writes.length, 0);
+        assert.deepEqual(h.writes, [{ [CLEANUP_KEY]: true }]);
         gate.release();
         assert.deepEqual((await get).state, { active: false, volume: 0.7 });
         assert.equal((await set).ok, true);
@@ -557,28 +564,32 @@ test("delayed startup failure leaves cleanup pending for already queued get and 
     }
 });
 
-test("failed browser startup cleanup survives worker restart without restoring reused tab IDs", async () => {
+test("failed browser startup cleanup survives worker restart or extension reload without restoring reused tab IDs", async () => {
     for (const failure of ["get", "set"]) {
-        const h = createBackground({
-            [KEY]: [{ tabId: 1, active: true, volume: 0.2 }],
-            [PREFERENCE_KEY]: { active: false, volume: 0.7 },
-        });
-        const before = structuredClone(h.local);
-        if (failure === "get") h.failNextGet();
-        else h.failNextSet();
-        h.startup();
-        await h.idle();
-        assert.deepEqual(h.local, before);
-        assert.equal(h.session[CLEANUP_KEY], true);
-        const restarted = createBackground(h.local, h.session);
-        assert.deepEqual((await restarted.get(1)).state, { active: false, volume: 0.7 });
-        assert.deepEqual(h.local[PREFERENCE_KEY], { active: false, volume: 0.7 });
-        assert.deepEqual(h.local[KEY], [{ tabId: 1, active: false, volume: 0.7 }]);
-        assert.equal(h.session[CLEANUP_KEY], false);
-        await restarted.set(2, { active: true, volume: 0.4 });
-        const ordinaryRestart = createBackground(h.local, h.session);
-        assert.deepEqual((await ordinaryRestart.get(1)).state, { active: false, volume: 0.7 });
-        assert.deepEqual((await ordinaryRestart.get(2)).state, { active: true, volume: 0.4 });
+        for (const reload of [false, true]) {
+            const h = createBackground({
+                [KEY]: [{ tabId: 1, active: true, volume: 0.2 }],
+                [PREFERENCE_KEY]: { active: false, volume: 0.7 },
+            });
+            const before = structuredClone(h.local);
+            if (failure === "get") h.failNextGet();
+            else h.failNextSet(isCleanupWrite);
+            h.startup();
+            await h.idle();
+            assert.deepEqual(h.local, { ...before, [CLEANUP_KEY]: true });
+            assert.equal(h.session[CLEANUP_KEY], true);
+            if (reload) delete h.session[CLEANUP_KEY];
+            const restarted = createBackground(h.local, h.session);
+            assert.deepEqual((await restarted.get(1)).state, { active: false, volume: 0.7 });
+            assert.deepEqual(h.local[PREFERENCE_KEY], { active: false, volume: 0.7 });
+            assert.deepEqual(h.local[KEY], [{ tabId: 1, active: false, volume: 0.7 }]);
+            assert.equal(h.session[CLEANUP_KEY], false);
+            assert.equal(h.local[CLEANUP_KEY], false);
+            await restarted.set(2, { active: true, volume: 0.4 });
+            const ordinaryRestart = createBackground(h.local, h.session);
+            assert.deepEqual((await ordinaryRestart.get(1)).state, { active: false, volume: 0.7 });
+            assert.deepEqual((await ordinaryRestart.get(2)).state, { active: true, volume: 0.4 });
+        }
     }
 });
 
@@ -672,7 +683,7 @@ test("failure to release the session guard leaves cleanup recoverable and does n
         [KEY]: [{ tabId: 1, active: true, volume: 0.2 }],
         [PREFERENCE_KEY]: { active: false, volume: 0.7 },
     });
-    const gate = h.pauseNextSet();
+    const gate = h.pauseNextSet(isCleanupWrite);
     h.startup();
     await gate.started;
     assert.equal(h.session[CLEANUP_KEY], true);

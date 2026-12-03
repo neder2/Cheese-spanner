@@ -254,7 +254,9 @@ test("a real save normalizes phrases and uses raw absent expectations, while a s
     panel.querySelector("textarea").dispatchEvent(new f.dom.window.Event("input", { bubbles: true }));
     panel.querySelector('[data-action="save"]').click();
     assert.equal(f.writes.length, 0);
+    panel.querySelector('[data-action="save"]').focus();
     clickAction(f, "save");
+    assert.equal(f.dom.window.document.activeElement, panel.querySelector('[data-action="close"]'));
     await waitForCondition(() => panel.querySelector('[role="status"]').textContent === "저장 완료");
     assert.deepEqual(f.writes, [
         {

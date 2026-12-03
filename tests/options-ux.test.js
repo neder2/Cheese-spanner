@@ -514,6 +514,8 @@ test("the nondefault list respects conditional rows and updates after an externa
         audioCompressorMakeupGain: 2,
         chatKeywordFilterApplyMode: "individual",
         chatKeywordFilterMatchMode: "exact",
+        chatKeywordFilterWords: "가나다\n마바사",
+        chatKeywordFilterExactWords: "마바사",
     });
     const filter = document.getElementById("nonDefaultOnly");
     const list = document.getElementById("nonDefaultList");
@@ -521,6 +523,7 @@ test("the nondefault list respects conditional rows and updates after an externa
     filter.click();
     assert.equal(result("chatKeywordFilterMatchMode"), null);
     assert.ok(result("chatKeywordFilterApplyMode"));
+    assert.match(result("chatKeywordFilterWords").textContent, /문구 2개 · 완전 일치 마바사/);
     assert.ok(result("audioCompressorMakeupGain"));
     result("audioCompressorMakeupGain").click();
     assert.equal(document.activeElement, queryOption(document, "audioCompressorMakeupGain").labels[0]);

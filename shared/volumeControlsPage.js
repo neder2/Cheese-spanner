@@ -12,7 +12,7 @@
     // Skip controls copy native button classes for appearance, including volume classes.
     // Their identity takes precedence over those copied classes in both execution worlds.
     const NON_VOLUME_CONTROL_SELECTOR =
-        "#cheese-spanner-skip-pill, #cheese-spanner-live-fast-forward, #cheese-spanner-audio-compressor-control, #cheese-spanner-audio-compressor";
+        "#cheese-spanner-skip-pill, #cheese-spanner-live-fast-forward, #cheese-spanner-audio-compressor-control, #cheese-spanner-audio-compressor, [data-cheese-spanner-audio-compressor-control]";
     const VOLUME_CONTROL_SELECTOR = [
         "[class*='pzp'][class*='volume']",
         ".pzp-pc__volume",
@@ -227,7 +227,76 @@
         return Boolean(root && (root.matches(".pzp-pc--adbreak") || root.querySelector(".pzp-pc--adbreak")));
     }
 
+    const soloDisplayEvent = "cheese-spanner:multiview:refresh-volume-display";
+    const temporaryChanges = new WeakMap();
+    const manualChanges = new WeakSet();
+
+    // The site's SDK saves forwarded volumechange events to the shared profile.
+    // Isolate only the events caused by our writes; the SDK display is refreshed in MAIN.
+    function setTemporaryMainAudio(video, field, value) {
+        if (video[field] === value) return;
+        let pending = temporaryChanges.get(video);
+        if (pending && (pending.source !== video.currentSrc || pending.stream !== video.srcObject)) {
+            pending.forget();
+            pending = null;
+        }
+        if (!pending) {
+            pending = {
+                count: 0,
+                active: true,
+                muted: video.muted,
+                volume: video.volume,
+                source: video.currentSrc,
+                stream: video.srcObject,
+            };
+            pending.forget = () => {
+                video.removeEventListener("volumechange", onChange, true);
+                temporaryChanges.delete(video);
+            };
+            const onChange = (event) => {
+                if (manualChanges.has(event)) return;
+                if (
+                    video.muted !== pending.muted ||
+                    video.volume !== pending.volume ||
+                    video.currentSrc !== pending.source ||
+                    video.srcObject !== pending.stream
+                ) {
+                    pending.forget();
+                    return;
+                }
+                event.stopImmediatePropagation();
+                if (!event.isTrusted) return;
+                pending.count = Math.max(0, pending.count - 1);
+                if (!pending.active && !pending.count) pending.forget();
+            };
+            video.addEventListener("volumechange", onChange, true);
+            temporaryChanges.set(video, pending);
+        }
+        pending.active = true;
+        pending.muted = video.muted;
+        pending.volume = video.volume;
+        pending[field] = value;
+        pending.count++;
+        try {
+            video[field] = value;
+        } catch (error) {
+            pending.forget();
+            throw error;
+        }
+        video.dispatchEvent(new Event(soloDisplayEvent, { bubbles: true }));
+    }
+
+    function finishTemporaryMainAudio(video) {
+        const pending = temporaryChanges.get(video);
+        if (!pending) return;
+        pending.active = false;
+        if (!pending.count) pending.forget();
+    }
+
     globalThis.CheeseSpannerVolumeControls = Object.freeze({
+        finishTemporaryMainAudio,
+        setTemporaryMainAudio,
+        preserveManualVolumeEvent: (event) => manualChanges.add(event),
         getVolumeControlCandidates,
         getVolumeControlForVideo,
         getMainVideoElement,

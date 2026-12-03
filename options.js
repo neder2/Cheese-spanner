@@ -1542,9 +1542,15 @@ function describeNonDefault(target, options) {
     if (control === themeSearchTarget.control) display = OPTION_THEMES[value].label;
     else if (control.type === "checkbox") display = value ? "켬" : "끔";
     else if (control.tagName === "SELECT") display = control.selectedOptions[0]?.textContent || display;
-    else if (control.tagName === "TEXTAREA")
-        display = hasInvalidChatKeywords() ? "입력 확인 필요" : `문구 ${value.split("\n").filter(Boolean).length}개`;
-    else if (isShortcutCodeInput(control)) display = getPlaybackSpeedShortcutLabel(value);
+    else if (control.dataset.option === "chatKeywordFilterWords") {
+        const rules = CheeseSpannerSettings.getChatKeywordFilterRules(options);
+        display = `문구 ${rules.length}개`;
+        if (hasInvalidChatKeywords()) display = "입력 확인 필요";
+        else if (options.chatKeywordFilterApplyMode === "individual") {
+            const exact = rules.filter((rule) => rule.matchMode === "exact").map((rule) => rule.phrase);
+            display += exact.length ? ` · 완전 일치 ${exact.join(", ")}` : " · 모두 포함";
+        }
+    } else if (isShortcutCodeInput(control)) display = getPlaybackSpeedShortcutLabel(value);
     else if (control.type === "range") display = control.getAttribute("aria-valuetext") || display;
     else if (control.type === "number") display += target.label.querySelector("em")?.textContent || "";
     return `${target.category} · ${target.caption} · ${display}`;

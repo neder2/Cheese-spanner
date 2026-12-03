@@ -533,6 +533,7 @@ test("monthly displays partial coverage even when no replay in the requested mon
         assert.equal(widget.querySelector(".bcmb-calendar-month").textContent, "2026.06");
         assert.equal(widget.querySelector(".bcmb-calendar-limit").hidden, false);
         assert.match(widget.querySelector(".bcmb-calendar-limit").textContent, /일부만 표시/);
+        assert.equal(widget.querySelectorAll('.bcmb-day[aria-label$="방송 여부 미확인"]').length, 30);
         assert.equal(widget.querySelectorAll(".bcmb-day[data-video-no]").length, 0);
         f.hooks.cacheMonthInfo(CHANNEL, f.hooks.getKstMonthInfo());
         f.hooks.resetCalendarToCurrentMonth(widget);

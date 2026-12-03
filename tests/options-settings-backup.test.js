@@ -75,6 +75,7 @@ async function setup(t, { sync = {}, local = {}, permissionGranted = true } = {}
         ["options.js"],
         ["shared", "data.js"],
         ["shared", "liveStart.js"],
+        ["shared", "categoryExclusions.js"],
         ["shared", "settingsBackup.js"],
         ["optionsSettingsBackup.js"],
     ])
@@ -613,6 +614,19 @@ test("an export that leaves out a section names it and the reason", async (t) =>
     const max = h.dom.window.CheeseSpannerSettingsBackup.MAX_MULTIVIEW_CHANNELS.toLocaleString("ko-KR");
     assert.ok(h.message().includes(`멀티뷰 화질 구역 제외: 저장 채널 ${max}개 한도 초과`));
     assert.doesNotMatch(h.message(), /멀티뷰 딜레이/);
+});
+
+test("an export warns when malformed multiview settings were skipped", async (t) => {
+    const h = await setup(t);
+    const catalog = h.dom.window.CheeseSpannerSettingsBackup;
+    const exported = catalog.createBackup({
+        localData: { [catalog.MULTIVIEW_DELAY_PREFIX + "a".repeat(32)]: { unexpected: true } },
+    });
+    assert.equal(exported.skippedMultiviewValues, 1);
+    h.replies.push({ ok: true, ...exported });
+    h.document.getElementById("exportSettingsFile").click();
+    await waitForCondition(() => h.downloads[0]?.name);
+    assert.match(h.message(), /읽을 수 없는 멀티뷰 딜레이·화질 설정 1개 제외/);
 });
 
 test("denying the permission again keeps a single offer to import without those features", async (t) => {
