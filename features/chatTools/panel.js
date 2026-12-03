@@ -649,6 +649,19 @@
                 const visibleHeight = Math.min(bottom, rect.bottom) - Math.max(top, rect.top);
                 // 긴 메시지는 목록 높이를 기준으로, 그 외에는 행의 절반 이상이 보여야 확인 처리한다.
                 if (visibleHeight < Math.min(rect.height, bottom - top) / 2) continue;
+                if (document.elementFromPoint) {
+                    const visibleLeft = Math.max(left, rect.left);
+                    const visibleRight = Math.min(right, rect.right);
+                    const y = Math.max(top, rect.top) + visibleHeight / 2;
+                    if (
+                        ![0.25, 0.5, 0.75].some((fraction) =>
+                            row.contains(
+                                document.elementFromPoint(visibleLeft + (visibleRight - visibleLeft) * fraction, y)
+                            )
+                        )
+                    )
+                        continue;
+                }
                 readIds.push(message.id);
             }
             if (readIds.length) onRead(readIds);
@@ -809,6 +822,7 @@
             document.removeEventListener("scroll", onModeratorAncestorScroll, true);
             moderatorActivityRenderKey = "";
             document.removeEventListener("visibilitychange", scheduleModeratorReadCheck);
+            document.removeEventListener("cheese-spanner:keyword-settings-closed", scheduleModeratorReadCheck);
             window.removeEventListener("resize", scheduleModeratorReadCheck);
             if (moderatorAnchorObserver) {
                 moderatorAnchorObserver.disconnect();
@@ -1281,6 +1295,7 @@
             moderatorMenuButtonConfirmed = menuButtonConfirmed;
             document.addEventListener("keydown", onModeratorDocumentKeydown, true);
             document.addEventListener("visibilitychange", scheduleModeratorReadCheck);
+            document.addEventListener("cheese-spanner:keyword-settings-closed", scheduleModeratorReadCheck);
             document.addEventListener("scroll", onModeratorAncestorScroll, { capture: true, passive: true });
             window.addEventListener("resize", scheduleModeratorReadCheck);
             if (typeof ResizeObserver === "function") {

@@ -106,6 +106,189 @@ test("states are isolated by VOD and sort order", async (t) => {
     assert.equal(requests.length, 3);
 });
 
+test("restrictions update cached replies and survive a delayed response in another sort of the same video", async (t) => {
+    const late = deferred();
+    const visible = apiComment(1, "부모", { row: { replyComments: [apiComment(2, "답글")] } });
+    const hidden = apiComment(1, "부모", {
+        comment: { replyComments: [apiComment(2, "", { comment: { hideByCleanBot: true } })] },
+    });
+    const f = createRepositoryFixture({
+        fetchPage: ({ orderType }) =>
+            orderType === "ASC" ? late.promise : apiContent({ rows: [orderType === "DESC" ? hidden : visible] }),
+    });
+    t.after(() => f.dom.window.close());
+    const get = (videoNo, order) => f.repository.loadInitial({ videoNo, order });
+    const visibleState = (await get("a", "POPULAR")).state;
+    const otherVideo = (await get("b", "POPULAR")).state;
+    const delayed = get("a", "ASC");
+    await get("a", "DESC");
+    late.resolve(apiContent({ rows: [visible] }));
+    const delayedState = (await delayed).state;
+    const reply = (state) => state.items[0].row.replyComments[0].comment;
+    assert.equal(reply(visibleState).hideByCleanBot, true);
+    assert.equal(reply(delayedState).hideByCleanBot, true);
+    assert.equal(reply(otherVideo).hideByCleanBot, false);
+    assert.equal(reply(otherVideo).content, "답글");
+});
+
+test("a deletion beyond the reply cap masks an earlier response until an explicit refresh confirms restoration", async (t) => {
+    const late = deferred();
+    const parent = (replyComments) => apiComment(1, "부모", { row: { replyComments } });
+    const visible = apiComment(999, "답글 본문");
+    const deleted = apiComment(999, "", { comment: { deleted: true } });
+    const firstFifty = Array.from({ length: 50 }, (_, index) => apiComment(index + 2));
+    const f = createRepositoryFixture({
+        fetchPage: ({ orderType }) => {
+            if (orderType === "ASC") return late.promise;
+            const replies = orderType === "DESC" ? [...firstFifty, deleted] : [visible];
+            return apiContent({ rows: [parent(replies)] });
+        },
+    });
+    t.after(() => f.dom.window.close());
+    f.repository.setVideo("123");
+    const old = f.repository.loadInitial({ order: "ASC" });
+    const hidden = await f.repository.loadInitial({ order: "DESC" });
+    assert.equal(hidden.state.items[0].row.replyComments.length, 50);
+    late.resolve(apiContent({ rows: [parent([visible])] }));
+    const { state } = await old;
+    const reply = () => state.items[0].row.replyComments[0].comment;
+    assert.equal(reply().deleted, true);
+    assert.equal(reply().content, "");
+    await f.repository.refresh();
+    assert.equal(reply().deleted, false);
+    assert.equal(reply().content, "답글 본문");
+});
+
+test("overflow stops all sorts until refresh and only freshly requested regular rows can restore discarded IDs", async (t) => {
+    const late = deferred();
+    const hidden = (id) => apiComment(id, "", { comment: { deleted: true } });
+    const parent = (ids) => apiComment(10, "부모", { row: { replyComments: ids.map(hidden) } });
+    const calls = [];
+    const refreshed = apiContent({ best: [apiComment(1, "오래된 BEST")], rows: [apiComment(4, "복원된 원문")] });
+    const f = createRepositoryFixture({
+        maxCommentsPerOrder: 1,
+        maxRepliesPerOrder: 0,
+        fetchPage: ({ orderType, signal }) => {
+            calls.push({ orderType, signal });
+            if (orderType === "ASC") return late.promise;
+            if (orderType === "DESC") return apiContent({ rows: [parent([4])] });
+            return calls.length === 1 ? apiContent({ rows: [parent([1, 2, 3])] }) : refreshed;
+        },
+    });
+    t.after(() => f.dom.window.close());
+    const popular = f.repository.setVideo("123");
+    await f.repository.loadInitial();
+    const pending = f.repository.loadInitial({ order: "ASC" });
+    const exceeded = await f.repository.loadInitial({ order: "DESC" });
+    assert.equal(exceeded.status, "restriction-limit");
+    assert.equal(calls[1].signal.aborted, true);
+    late.resolve(apiContent({ rows: [apiComment(1, "지연된 원문")] }));
+    assert.equal((await pending).status, "aborted");
+    for (const order of ["POPULAR", "ASC", "DESC"]) {
+        const blocked = f.repository.getState("123", order);
+        assert.equal(blocked.restrictionLimitReached, true);
+        assert.equal(blocked.items.length, 0);
+        assert.equal((await f.repository.loadInitial({ order })).status, "skipped");
+        assert.equal((await f.repository.loadMore({ order })).status, "skipped");
+    }
+    assert.equal(calls.length, 3);
+    await f.repository.refresh();
+    assert.equal(popular.restrictionLimitReached, false);
+    assert.deepEqual(
+        Array.from(popular.items, (item) => item.row.comment.content),
+        ["복원된 원문"]
+    );
+    f.repository.setVideo("456");
+    const next = (await f.repository.loadInitial()).state;
+    assert.equal(next.items[0].row.comment.content, "오래된 BEST");
+});
+
+test("explicit refresh restores moderated comments and replies across sorts and rejects pre-refresh hides", async (t) => {
+    const late = deferred();
+    const parent = (text, hidden) =>
+        apiComment(1, text, {
+            comment: { hideByCleanBot: hidden },
+            row: { replyComments: [apiComment(2, text, { comment: { deleted: hidden } })] },
+        });
+    const masked = parent("", true);
+    const restored = parent("복원된 원문", false);
+    const calls = [];
+    const f = createRepositoryFixture({
+        fetchPage: (request) => {
+            calls.push(request);
+            if (request.orderType === "ASC") return late.promise;
+            return apiContent({
+                rows: [request.orderType === "DESC" ? masked : restored],
+                next: request.offset === 0 ? 1 : null,
+            });
+        },
+    });
+    t.after(() => f.dom.window.close());
+    const popular = f.repository.setVideo("123");
+    await f.repository.loadInitial();
+    const desc = (await f.repository.loadInitial({ order: "DESC" })).state;
+    f.repository.setScrollTop(80, { state: desc });
+    assert.equal(popular.items[0].row.comment.hideByCleanBot, true);
+    assert.equal(popular.items[0].row.replyComments[0].comment.deleted, true);
+    const old = f.repository.prefetchInitial({ order: "ASC" });
+    const oldRequest = calls.at(-1);
+
+    await f.repository.refresh();
+    assert.equal(oldRequest.signal.aborted, true);
+    late.resolve(apiContent({ rows: [masked] }));
+    assert.equal((await old).status, "aborted");
+    await f.repository.loadMore();
+    for (const state of [popular, desc]) {
+        const row = state.items[0].row;
+        assert.equal(row.comment.hideByCleanBot, false);
+        assert.equal(row.comment.content, "복원된 원문");
+        assert.equal(row.replyComments[0].comment.deleted, false);
+        assert.equal(row.replyComments[0].comment.content, "복원된 원문");
+    }
+    assert.equal(desc.scrollTop, 80);
+    assert.equal(calls.filter(({ orderType }) => orderType === "DESC").length, 1);
+});
+
+test("explicit refresh keeps a BEST-only copy masked until the regular page confirms its current text", async (t) => {
+    const masked = (id) => apiComment(id, "", { comment: { deleted: true } });
+    const parent = (text, reply) => apiComment(1, text, { row: { replyComments: [reply] } });
+    const pages = [
+        apiContent({
+            rows: [
+                apiComment(1, "", { comment: { hideByCleanBot: true }, row: { replyComments: [masked(2)] } }),
+                masked(3),
+                masked(4),
+            ],
+        }),
+        apiContent({
+            best: [parent("과거 BEST", apiComment(2, "과거 답글")), apiComment(3, "과거 본문"), masked(4)],
+            rows: [apiComment(3, "새 일반 본문"), apiComment(4, "상충하는 본문")],
+            next: 2,
+        }),
+        apiContent({ rows: [parent("새 일반 댓글", masked(2)), apiComment(4, "늦게 온 사본")] }),
+    ];
+    const f = createRepositoryFixture({ fetchPage: () => pages.shift() });
+    t.after(() => f.dom.window.close());
+    const state = f.repository.setVideo("123");
+    const row = (id) => state.items.find((item) => item.key === `id:${id}`).row;
+    await f.repository.loadInitial();
+    await f.repository.refresh();
+
+    assert.equal(row(1).comment.hideByCleanBot, true);
+    assert.equal(row(1).comment.content, "");
+    assert.equal(row(1).replyComments[0].comment.deleted, true);
+    assert.equal(row(1).replyComments[0].comment.content, "");
+    assert.equal(row(3).comment.content, "새 일반 본문");
+    assert.equal(row(4).comment.deleted, true);
+
+    await f.repository.loadMore();
+    assert.equal(row(1).comment.hideByCleanBot, false);
+    assert.equal(row(1).comment.content, "새 일반 댓글");
+    assert.equal(row(1).replyComments[0].comment.deleted, true);
+    assert.equal(row(4).comment.deleted, true);
+    assert.equal(pages.length, 0);
+});
+
 test("first-page prefetch and foreground load share one in-flight promise", async (t) => {
     const pending = deferred();
     const requests = [];

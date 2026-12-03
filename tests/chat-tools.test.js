@@ -701,6 +701,61 @@ function collectedTexts(document) {
     return moderatorRows(document).map((row) => row.querySelector(".bcct-moderator-row__text")?.textContent);
 }
 
+test("a live entry waits for its chat list while the previous channel's community cards are still mounted", async (t) => {
+    const { dom } = createPageDom(managerChat("현재 운영자", "현재 방송 안내", "live-message"));
+    t.after(() => closeChatToolsDom(dom));
+    const { document, history } = dom.window;
+    const chat = document.querySelector("aside");
+    chat.id = "aside-chatting";
+    chat.remove();
+    const feed = document.createElement("div");
+    feed.className = "_flicking_d0aal_63 _type_news_d0aal_175";
+    for (const text of ["데뷔 일정", "스티커 안내", "방송 공지"]) {
+        feed.insertAdjacentHTML(
+            "beforeend",
+            `<div class="_item_d0aal_82"><span class="_name_jfdor_118">이전 채널<i class="_mark_1pcsq_81 _is_partner_1pcsq_81"></i></span>
+            <div class="_content_jfdor_52">${text} .. 더보기</div><span class="_comment_count_jfdor_218">3</span></div>`
+        );
+    }
+    document.body.append(feed);
+    dom.reconfigure({ url: "https://chzzk.naver.com/previous-channel" });
+    let communityParses = 0;
+    loadChatTools(dom, {
+        onParse(row) {
+            if (feed.contains(row)) communityParses++;
+        },
+    });
+    evalRepoScript(dom, "features", "routeBridgePage.js");
+    await waitForCondition(() => document.getElementById("cheese-spanner-chat-tools-style"));
+
+    const entered = new Promise((resolve) =>
+        dom.window.addEventListener("cheese-spanner:routechange:detected", resolve, { once: true })
+    );
+    history.pushState({}, "", "/live/current-channel");
+    await entered;
+    feed.replaceWith(chat);
+    await waitForCondition(() => collectedTexts(document).includes("현재 방송 안내"));
+    assert.deepEqual(collectedTexts(document), ["현재 방송 안내"]);
+    assert.equal(communityParses, 0, "community cards must never enter the chat parser, even before removal");
+    assert.equal(unreadCount(document), 1);
+});
+
+test("a live chat popup ignores an unrelated log that remains mounted ahead of its chat", async (t) => {
+    const { dom } = createPageDom(managerChat("현재 운영자", "팝업 채팅", "popup-message"));
+    t.after(() => closeChatToolsDom(dom));
+    dom.reconfigure({ url: "https://chzzk.naver.com/live/current-channel/chat" });
+    const document = dom.window.document;
+    document.querySelector("aside").id = "aside-chatting";
+    document.body.insertAdjacentHTML(
+        "afterbegin",
+        `<aside id="vod-aside" class="live_chatting_area"><div role="log">${managerChat("이전 채널", "이전 글", "old")}</div></aside>`
+    );
+    loadChatTools(dom);
+    await waitForCondition(() => moderatorRows(document).length > 0);
+    assert.deepEqual(collectedTexts(document), ["팝업 채팅"]);
+    assert.equal(document.querySelector("#vod-aside [data-bcct-moderator-collected]"), null);
+});
+
 test("a channel change never re-collects previous channel rows that the native list clears later", async (t) => {
     // 치지직은 URL을 먼저 바꾸고 이전 채널 목록을 연결 정리 때 비운다. 그 사이 재파싱이
     // 이전 채널 행을 새 채널 모아보기로 다시 수집하면 안 된다.
@@ -828,15 +883,92 @@ test("retired message IDs never block same-channel re-renders or a later return 
     assert.equal(unreadCount(document), 2);
 });
 
-test("a same-channel route change keeps re-collecting the current list", async (t) => {
-    const { dom } = createPageDom(managerChat("같은 채널 매니저", "현재 방송 공지"));
+test("query changes and cached document restoration keep the same broadcast's collection and read state", async (t) => {
+    const { dom } = createPageDom(managerChat("같은 채널 매니저", "첫 공지", "first"));
     t.after(() => closeChatToolsDom(dom));
     const document = dom.window.document;
     loadChatTools(dom);
     evalRepoScript(dom, "features", "routeBridgePage.js");
     await waitForCondition(() => moderatorRows(document).length === 1);
+    const viewport = installModeratorViewport(dom);
+    openModeratorPanel(document);
+    await waitForCondition(() => unreadCount(document) === 0);
+    const liveList = document.querySelector(".chat-list");
+    liveList.insertAdjacentHTML("beforeend", managerChat("같은 채널 매니저", "다음 공지", "second"));
+    await waitForCondition(() => moderatorRows(document).length === 2);
+    viewport.scrollTop = viewport.scrollHeight;
+    viewport.dispatchEvent(new dom.window.Event("scroll"));
+    await waitForCondition(() => unreadCount(document) === 0);
+    liveList.firstElementChild.remove();
+
     dom.window.history.pushState({}, "", "/live/test-channel?from=search");
-    await waitForCondition(() => collectedTexts(document).join() === "현재 방송 공지" && unreadCount(document) === 1);
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    assert.deepEqual(collectedTexts(document), ["첫 공지", "다음 공지"]);
+    assert.equal(unreadCount(document), 0);
+
+    dom.window.dispatchEvent(new dom.window.PageTransitionEvent("pagehide", { persisted: true }));
+    assert.equal(moderatorRows(document).length, 0);
+    dom.window.dispatchEvent(new dom.window.PageTransitionEvent("pageshow", { persisted: true }));
+    await waitForCondition(() => moderatorRows(document).length === 2);
+    assert.deepEqual(collectedTexts(document), ["첫 공지", "다음 공지"]);
+    assert.equal(unreadCount(document), 0);
+});
+
+test("a connected chat list moved out of the native aside cannot contribute messages", async (t) => {
+    const { dom } = createPageDom(managerChat("관리자", "첫 공지", "first"));
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    loadChatTools(dom);
+    await waitForCondition(() => moderatorRows(document).length === 1);
+    const previous = document.querySelector(".chat-list");
+    const next = previous.cloneNode(false);
+    previous.before(next);
+    document.body.append(previous);
+    previous.insertAdjacentHTML("beforeend", managerChat("관리자", "이전 목록의 지연 항목", "outside"));
+    next.innerHTML = managerChat("관리자", "올바른 목록의 공지", "next");
+    await waitForCondition(() => collectedTexts(document).includes("올바른 목록의 공지"));
+    assert.deepEqual(collectedTexts(document), ["첫 공지", "올바른 목록의 공지"]);
+});
+
+test("observation switches to the preferred log while the previous list remains in a chat aside", async (t) => {
+    for (const scenario of ["new-official-aside", "new-first-log"]) {
+        await t.test(scenario, async (t) => {
+            const { dom } = createPageDom(managerChat("관리자", "첫 공지", "first"));
+            t.after(() => closeChatToolsDom(dom));
+            const { document } = dom.window;
+            loadChatTools(dom);
+            await waitForCondition(() => moderatorRows(document).length === 1);
+            const previous = document.querySelector(".chat-list");
+            const next = previous.cloneNode(false);
+            if (scenario === "new-official-aside") {
+                const aside = document.createElement("aside");
+                aside.id = "aside-chatting";
+                aside.append(next);
+                document.body.append(aside);
+            } else {
+                previous.before(next);
+            }
+            previous.insertAdjacentHTML("beforeend", managerChat("관리자", "이전 목록의 지연 항목", "outside"));
+            next.innerHTML = managerChat("관리자", "우선 목록의 공지", "next");
+            await waitForCondition(() => collectedTexts(document).includes("우선 목록의 공지"));
+            assert.deepEqual(collectedTexts(document), ["첫 공지", "우선 목록의 공지"]);
+        });
+    }
+});
+
+test("a newly assigned log role starts collection without a child-list mutation", async (t) => {
+    const { dom } = createPageDom(managerChat("관리자", "늦게 마운트된 공지", "late-log"));
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    const log = document.querySelector(".chat-list");
+    log.removeAttribute("role");
+    log.className = "pending-mount";
+    loadChatTools(dom);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual(collectedTexts(document), []);
+    log.setAttribute("role", "log");
+    await waitForCondition(() => moderatorRows(document).length === 1);
+    assert.deepEqual(collectedTexts(document), ["늦게 마운트된 공지"]);
 });
 
 test("an emptied id-less chat list refilled with the same backlog keeps one record per message", async (t) => {

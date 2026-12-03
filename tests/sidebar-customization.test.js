@@ -1350,7 +1350,7 @@ test("offline pin ordering also handles offline-only lists and a persisted top o
     }
 });
 
-test("sidebar customization scopes cheese hiding and exposes pin mode beside native refresh", async (t) => {
+test("sidebar customization scopes banner hiding and exposes pin mode beside native refresh", async (t) => {
     const fillers = Array.from({ length: 62 }, (_, index) => `filler-${index}`);
     const chrome = createFakeChrome({
         sidebarCheeseFarmHidden: true,
@@ -1360,11 +1360,22 @@ test("sidebar customization scopes cheese hiding and exposes pin mode beside nat
     const dom = createSidebarDom(chrome);
     t.after(() => dom.window.close());
 
+    const { document } = dom.window;
+    const nconnectHref = "https://ncon.nexon.com?web_referer_service=chzzk&web_referer_session=side_bar";
+    document.querySelector("#mainMenu ul").insertAdjacentHTML(
+        "beforeend",
+        `<li id="nconnectItem"><div><a href="${nconnectHref}">N-CONNECT</a></div></li>
+        <li id="otherPromotion"><a href="https://ncon.nexon.com/event/season-quest/chzzk/1">시즌 퀘스트</a></li>`
+    );
+    document
+        .querySelector("main")
+        .insertAdjacentHTML("beforeend", `<a id="mainNconnect" href="${nconnectHref}">N커넥트</a>`);
+
     evalSidebarScripts(dom);
     await waitForCondition(() => dom.window.document.getElementById("followingList")?.hasAttribute("data-bcsf-list"));
 
-    const { document } = dom.window;
     const style = document.getElementById("cheese-spanner-sidebar-customization-style");
+    const display = (id) => dom.window.getComputedStyle(document.getElementById(id)).display;
     const list = document.getElementById("followingList");
     const liveA = document.getElementById("liveA");
     const offlineB = document.getElementById("offlineB");
@@ -1372,10 +1383,18 @@ test("sidebar customization scopes cheese hiding and exposes pin mode beside nat
     const refreshButton = document.getElementById("followingRefresh");
     const modeButton = document.getElementById("cheese-spanner-following-pin-mode");
 
-    assert.equal(document.documentElement.getAttribute("data-bcsf-cheese-hidden"), "1");
-    assert.match(style.textContent, /#sidebar a\[href="\/cheezefarm"\]/);
-    assert.doesNotMatch(style.textContent, /#sidebar nav:has/);
-    assert.equal(document.getElementById("headerCheese").closest("#sidebar"), null);
+    assert.equal(display("cheeseItem"), "none");
+    assert.equal(display("nconnectItem"), "none");
+    assert.notEqual(display("mainMenu"), "none");
+    assert.notEqual(display("headerCheese"), "none");
+    assert.notEqual(display("mainNconnect"), "none");
+    assert.notEqual(display("otherPromotion"), "none");
+
+    const nconnectIcon = document.createElement("li");
+    nconnectIcon.id = "nconnectItem";
+    nconnectIcon.innerHTML = `<a href="${nconnectHref}">N커넥트</a>`;
+    document.getElementById("nconnectItem").replaceWith(nconnectIcon);
+    assert.equal(display("nconnectItem"), "none", "the collapsed sidebar remount is hidden too");
     assert.equal(list.getAttribute("data-bcsf-list"), "1");
     assert.equal(document.querySelector("[data-bcsf-pin-button]"), null);
     assert.equal(modeButton.nextElementSibling, refreshButton);
@@ -1436,8 +1455,8 @@ test("sidebar customization scopes cheese hiding and exposes pin mode beside nat
     );
 
     chrome.testState.emitSync({ sidebarCheeseFarmHidden: { oldValue: true, newValue: false } });
-    await waitForCondition(() => !document.documentElement.hasAttribute("data-bcsf-cheese-hidden"));
-    assert.equal(document.documentElement.hasAttribute("data-bcsf-cheese-hidden"), false);
+    await waitForCondition(() => display("nconnectItem") !== "none");
+    assert.notEqual(display("cheeseItem"), "none");
     assert.ok(document.getElementById("cheese-spanner-sidebar-customization-style"), "pin styles stay installed");
 });
 

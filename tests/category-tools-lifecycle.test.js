@@ -593,7 +593,11 @@ for (const tab of ["lives", "videos", "clips"]) {
         const prefix = tab === "lives" ? "live" : tab === "videos" ? "video" : "clips";
         const originalItem = tab === "lives" ? originalId : tab === "videos" ? "123" : "originalClip";
         const itemId = tab === "lives" ? "b".repeat(32) : tab === "videos" ? "456" : "nextClip";
-        template.innerHTML = `<a class="title" href="/${prefix}/${originalItem}">Original title</a><a class="profile" href="/${originalId}">Original channel</a><a href="/${originalId}">Original profile</a>`;
+        template.innerHTML =
+            `<a class="title" href="/${prefix}/${originalItem}">Original title</a>` +
+            `<a class="profile" href="/${originalId}" aria-label="Original channel 채널로 이동" title="Original channel 채널로 이동">` +
+            '<span class="name_text">Original channel</span><span class="blind">Original channel 채널로 이동</span></a>' +
+            `<a href="/${originalId}">Original profile</a>`;
         const originalMarkup = template.innerHTML;
         const route = { scope: "category", tab };
         for (const channelId of [
@@ -612,6 +616,11 @@ for (const tab of ["lives", "videos", "clips"]) {
             });
             for (const anchor of card.querySelectorAll("a:not(.title)"))
                 assert.equal(anchor.hasAttribute("href"), false, String(channelId));
+            const profile = card.querySelector("a.profile");
+            assert.equal(profile.hasAttribute("aria-label"), false);
+            assert.equal(profile.hasAttribute("title"), false);
+            assert.equal(profile.querySelector(".blind"), null);
+            assert.equal(profile.querySelector(".name_text").textContent, "Candidate");
             const title = card.querySelector("a.title");
             assert.equal(new URL(title.href).origin, "https://chzzk.naver.com");
             if (tab !== "lives") assert.equal(title.getAttribute("href"), `/${prefix}/${itemId}`);
@@ -621,6 +630,7 @@ for (const tab of ["lives", "videos", "clips"]) {
             const card = f.hooks.buildCard(route, template, { id: itemId, channelId, channelName: "Candidate" });
             for (const anchor of card.querySelectorAll("a:not(.title)"))
                 assert.equal(anchor.getAttribute("href"), "/" + channelId);
+            assert.equal(card.querySelector("a.profile").getAttribute("aria-label"), "Candidate 채널로 이동");
             assert.equal(
                 card.querySelector("a.title").getAttribute("href"),
                 `/${prefix}/${tab === "lives" ? channelId : itemId}`

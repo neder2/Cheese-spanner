@@ -19,6 +19,8 @@ const STATE = "betterchzzk:live-start-state";
 const STATUS = "betterchzzk:live-start-status";
 const TYPE = "cheese-spanner:live-start:channels";
 const ALARM = "betterchzzk:live-start";
+const FAST_ALARM = "betterchzzk:live-start-fast";
+const FAST_WAIT = "betterchzzk:live-start-fast-wait";
 const API_ORIGIN = "https://api.chzzk.naver.com/*";
 const clone = (value) => JSON.parse(JSON.stringify(value));
 const rule = (id = CHANNEL) => ({ channelId: id, channelName: "테스트 방송", notify: true, autoOpen: true });
@@ -53,7 +55,7 @@ function monitor(options = {}) {
     const focused = [];
     const reloaded = [];
     const requests = [];
-    const alarms = new Map();
+    const alarms = new Map(options.alarms);
     let clock = 1000000;
     let response = snapshot();
     let fetcher = null;
@@ -142,6 +144,7 @@ function monitor(options = {}) {
     const context = vm.createContext({
         chrome,
         console: { warn() {} },
+        navigator: { userAgent: `Mozilla/5.0 Chrome/${options.chromeMajor ?? 153}.0.0.0 Safari/537.36` },
         URL,
         AbortController,
         setTimeout,
@@ -150,6 +153,7 @@ function monitor(options = {}) {
         fetch: async (url, init) => {
             requests.push({ url, signal: init.signal });
             const json = fetcher ? await fetcher(url, init) : response;
+            if (json instanceof Response) return json;
             return { ok: true, json: async () => clone(json) };
         },
     });
@@ -208,6 +212,11 @@ function monitor(options = {}) {
         async tick() {
             clock += 60000;
             chrome.alarms.onAlarm.emit({ name: ALARM });
+            await flush();
+        },
+        async fastTick(ms = 5000) {
+            clock += ms;
+            chrome.alarms.onAlarm.emit({ name: FAST_ALARM });
             await flush();
         },
         async options(values) {
@@ -298,6 +307,199 @@ test("offline to online detection, title changes and existing waiting tabs", asy
     assert.equal(m.focused.length, 1);
 });
 
+test("one fast wait shares live IDs, preserves the minute clock and ends on the first live observation", async () => {
+    const m = monitor({ local: { [CHANNELS]: [rule(), rule(SECOND)] } });
+    let live = false;
+    m.setFetch(async (url) => snapshot(live ? 11 : 10, live, url.split("/").at(-2)));
+    await flush();
+    const fromHeader = { id: "test", tab: { id: 1 }, frameId: 0, url: "https://chzzk.naver.com/" };
+    assert.equal((await m.send("start-wait", { channelId: CHANNEL }, { ...fromHeader, frameId: 1 })).ok, false);
+    assert.equal((await m.send("start-wait", { channelId: "c".repeat(32) }, fromHeader)).ok, false);
+    assert.equal((await m.send("start-wait", { channelId: CHANNEL }, fromHeader)).ok, true);
+    assert.equal((await m.send("start-wait", { channelId: SECOND }, fromHeader)).ok, false);
+    assert.equal(m.alarms.get(FAST_ALARM).periodInMinutes, 5 / 60);
+    assert.equal(m.alarms.get(FAST_ALARM).persistAcrossSessions, false);
+    const checkedAt = m.local[STATE].checkedAt;
+    const before = m.requests.length;
+    await m.fastTick();
+    assert.equal(m.requests.length, before + 1);
+    assert.ok(m.requests.at(-1).url.includes(CHANNEL));
+    assert.equal(m.local[STATE].checkedAt, checkedAt);
+    const requests = m.requests.length;
+    m.chrome.alarms.onAlarm.emit({ name: FAST_ALARM, scheduledTime: 1001000 });
+    await flush();
+    assert.equal(m.requests.length, requests, "a late older tick never adds another request");
+    live = true;
+    await m.fastTick();
+    assert.equal(m.local[FAST_WAIT], null);
+    assert.equal(m.alarms.has(FAST_ALARM), false);
+    assert.equal(m.notifications.length, 1);
+    assert.equal(m.opened.length, 1);
+    await m.tick();
+    assert.deepEqual(
+        m.notifications.map((n) => n.id),
+        [CHANNEL, SECOND].map((id) => ALARM + ":" + id + ":11")
+    );
+});
+
+test("Chrome 152 rejects fast wait without using its misleading alarm schedule or interrupting the minute check", async () => {
+    const m = monitor({ chromeMajor: 152 });
+    await flush();
+    let finishCheck;
+    m.setFetch(() => new Promise((resolve) => (finishCheck = resolve)));
+    await m.tick();
+    const checkSignal = m.requests.at(-1).signal;
+    const originalCreate = m.chrome.alarms.create;
+    m.chrome.alarms.create = async (name, info) => {
+        await originalCreate(name, info);
+        // The browser can advertise a five-second schedule with slower repeats.
+        if (name === FAST_ALARM) m.alarms.get(name).scheduledTime = 1065000;
+    };
+
+    const pending = m.send("start-wait", { channelId: CHANNEL });
+    await flush();
+    const checkInterrupted = checkSignal.aborted;
+    m.setResponse(snapshot(11, true));
+    m.setFetch(null);
+    finishCheck(snapshot(11, true));
+    const reply = await pending;
+    await flush();
+
+    assert.equal(reply.ok, false);
+    assert.match(reply.error, /Chrome 153 이상.*1분마다/);
+    assert.equal(checkInterrupted, false);
+    assert.equal(m.alarms.has(FAST_ALARM), false);
+    assert.equal(m.local[FAST_WAIT], undefined);
+    assert.equal(m.alarms.get(ALARM).periodInMinutes, 1);
+
+    assert.equal(m.notifications.length, 1);
+    assert.equal(m.opened.length, 1);
+});
+
+test("an unsupported browser clears a previously saved fast wait and keeps its regular alarm", async () => {
+    const m = monitor({
+        chromeMajor: 152,
+        local: { [CHANNELS]: [rule()], [FAST_WAIT]: { channelId: CHANNEL, expiresAt: 1100000, retryAt: 0 } },
+        alarms: [[FAST_ALARM, { scheduledTime: 1005000, periodInMinutes: 5 / 60 }]],
+    });
+    await flush();
+    assert.equal(m.alarms.has(FAST_ALARM), false);
+    assert.equal(m.local[FAST_WAIT], null);
+    assert.equal(m.alarms.get(ALARM).periodInMinutes, 1);
+});
+
+test("a fast alarm still runs while the normal poll is waiting on another channel", async () => {
+    const m = monitor({ local: { [CHANNELS]: [rule(), rule(SECOND)] } });
+    m.setFetch(async (url) => snapshot(10, false, url.split("/").at(-2)));
+    await flush();
+    await m.send("start-wait", { channelId: CHANNEL });
+    let finishSlow;
+    m.setFetch((url) =>
+        url.includes(SECOND)
+            ? new Promise((resolve) => {
+                  finishSlow = resolve;
+              })
+            : snapshot(11, true)
+    );
+    await m.tick();
+    assert.equal(typeof finishSlow, "function");
+    await m.fastTick();
+    assert.equal(m.notifications.length, 1);
+    assert.equal(m.alarms.has(FAST_ALARM), false);
+    finishSlow(snapshot(12, true, SECOND));
+    await flush();
+    assert.deepEqual(m.local[STATE].channels[CHANNEL].autoOpen, ["10", "11"]);
+    assert.deepEqual(m.local[STATE].channels[SECOND].autoOpen, ["10", "12"]);
+});
+
+test("fast wait respects Retry-After and coalesces repeated alarms, including after a worker wake", async () => {
+    const m = monitor();
+    await flush();
+    await m.send("start-wait", { channelId: CHANNEL });
+    m.setFetch(() => new Response("", { status: 429, headers: { "Retry-After": "120" } }));
+    await m.fastTick();
+    assert.equal(m.local[FAST_WAIT].retryAt, 1125000);
+    const wake = monitor({ local: m.local, alarms: m.alarms });
+    await flush();
+    await wake.fastTick(120000);
+    assert.equal(wake.requests.length, 0);
+    let finish;
+    wake.setFetch(
+        () =>
+            new Promise((resolve) => {
+                finish = resolve;
+            })
+    );
+    await wake.fastTick();
+    await wake.fastTick();
+    assert.equal(wake.requests.length, 1);
+    finish(snapshot(11, true));
+    await flush();
+    assert.equal(wake.notifications.length, 1);
+});
+
+test("fast wait honors a service-unavailable response's retry deadline", async () => {
+    const m = monitor();
+    await flush();
+    await m.send("start-wait", { channelId: CHANNEL });
+    m.setFetch(() => new Response("", { status: 503, headers: { "Retry-After": "300" } }));
+    await m.fastTick();
+    const requests = m.requests.length;
+    await m.fastTick(299999);
+    assert.equal(m.requests.length, requests);
+    await m.fastTick(1);
+    assert.equal(m.requests.length, requests + 1);
+});
+
+test("fast wait expires, cancels on browser restart or loss of rules, and ignores late results after stopping", async () => {
+    const m = monitor();
+    await flush();
+    for (const stop of [
+        () => m.fastTick(3600000),
+        async () => {
+            m.chrome.runtime.onStartup.emit();
+            await flush();
+        },
+        () => m.apiAccess(false),
+    ]) {
+        assert.equal((await m.send("start-wait", { channelId: CHANNEL })).ok, true);
+        await stop();
+        assert.equal(m.local[FAST_WAIT], null);
+        assert.equal(m.alarms.has(FAST_ALARM), false);
+    }
+    await m.apiAccess(true);
+    await m.send("start-wait", { channelId: CHANNEL });
+    let finish;
+    m.setFetch(
+        () =>
+            new Promise((resolve) => {
+                finish = resolve;
+            })
+    );
+    await m.fastTick();
+    const stopped = m.send("stop-wait", { channelId: CHANNEL });
+    assert.equal(m.requests.at(-1).signal.aborted, true);
+    finish(snapshot(22, true));
+    await stopped;
+    assert.equal(m.notifications.length, 0);
+    assert.equal(m.opened.length, 0);
+    assert.equal(m.local[FAST_WAIT], null);
+    await m.send("start-wait", { channelId: CHANNEL });
+    await m.rules([]);
+    assert.equal(m.alarms.size, 0);
+});
+
+test("fast wait on an already processed broadcast ends quietly", async () => {
+    const m = monitor();
+    m.setResponse(snapshot(11, true));
+    await flush();
+    await m.send("start-wait", { channelId: CHANNEL });
+    await m.fastTick();
+    assert.equal(m.local[FAST_WAIT], null);
+    assert.equal(m.opened.length, 0);
+    assert.equal(m.notifications.length, 0);
+});
+
 test("a discarded waiting tab is loaded again for a new broadcast instead of consuming it silently", async () => {
     const m = monitor({
         tabs: [{ id: 7, windowId: 1, url: `https://chzzk.naver.com/live/${CHANNEL}`, discarded: true }],
@@ -308,6 +510,25 @@ test("a discarded waiting tab is loaded again for a new broadcast instead of con
     assert.equal(m.opened.length, 0, "no duplicate tab");
     assert.deepEqual(m.reloaded, [7]);
     assert.equal(m.focused.length, 0, "background auto-entry does not take focus");
+});
+
+test("automatic entry and notification clicks reuse the simple player but not a chat-only tab", async () => {
+    const url = `https://chzzk.naver.com/live/${CHANNEL}`;
+    const m = monitor({
+        tabs: [
+            { id: 6, windowId: 1, url: url + "/chat" },
+            { id: 7, windowId: 2, url: url + "/simple/?from=following#player" },
+        ],
+    });
+    await flush();
+    m.setResponse(snapshot(11, true));
+    await m.tick();
+    assert.deepEqual(m.opened, []);
+    assert.deepEqual(m.focused, []);
+    m.chrome.notifications.onClicked.emit(m.notifications[0].id);
+    await flush();
+    assert.deepEqual(m.focused, [{ id: 7, active: true }]);
+    assert.deepEqual(m.opened, []);
 });
 
 test("a check that takes longer than five seconds does not make the next one-minute alarm skip", async () => {

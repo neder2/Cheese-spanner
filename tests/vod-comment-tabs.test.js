@@ -402,6 +402,41 @@ function createChapterFixture(t, rows, { chrome, fetchComments, folded = false, 
     return { ...fixture, controls, menuAction, player, segments };
 }
 
+test("a hidden duplicate masks BEST text, attachments and chapters even when it arrives on a later page", async (t) => {
+    const text = "0:00 시작\n0:20 추천 댓글\n0:40 마지막 장면";
+    for (const delayed of [false, true]) {
+        await t.test(delayed ? "later page" : "same page", async (t) => {
+            const visible = apiComment(3, text, {
+                buffCount: 10,
+                attaches: [{ attachType: "PHOTO", attachValue: "https://nng-phinf.pstatic.net/sample.jpg" }],
+            });
+            const hidden = apiComment(3, "", { hideByCleanBot: true });
+            const f = createChapterFixture(t, [[3, text]], {
+                fetchComments: ({ offset }) =>
+                    offset
+                        ? apiContent({ rows: [hidden] })
+                        : apiContent({
+                              best: [visible],
+                              rows: [apiComment(1, "대조"), ...(delayed ? [] : [hidden])],
+                              next: delayed ? 1 : null,
+                          }),
+            });
+            clickCommentTab(f.document);
+            const getRow = () => f.document.querySelector("[data-bcvc-comment-key='id:3']");
+            await waitForCondition(getRow);
+            if (delayed) {
+                await waitForCondition(f.controls);
+                assert.ok(getRow().textContent.includes("추천 댓글"));
+                f.document.querySelector("[data-bcvc-action='load-more']").click();
+            }
+            await waitForCondition(() => getRow().textContent.includes("클린봇 감지"));
+            assert.equal(getRow().textContent.includes("추천 댓글"), false);
+            assert.equal(getRow().querySelector(".bcvc-photo"), null);
+            assert.equal(f.controls(), null);
+        });
+    }
+});
+
 test("a folded replay chat applies automatic chapters when the video becomes visible", async (t) => {
     const preview = '긴 댓글... <button type="button" class="_button_more_19chc_53">더보기</button>';
     const full = "0:00 시작\n0:20 추천 댓글\n0:40 마지막 장면";

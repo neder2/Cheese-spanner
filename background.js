@@ -34,6 +34,7 @@ importScripts(
 importScripts("shared/liveStart.js", "shared/liveStartMonitor.js");
 importScripts("shared/followingTitleHistory.js", "shared/followingTitleCollector.js");
 importScripts("shared/followingFolders.js", "shared/chatMultiview.js");
+importScripts("shared/liveMultiviewPreset.js");
 importScripts("shared/followingFoldersRecovery.js");
 importScripts("shared/settingsBackup.js", "shared/settingsStore.js");
 importScripts("shared/donationHistoryImport.js");
@@ -66,6 +67,7 @@ const updateGuide = globalThis.CheeseSpannerUpdateGuideController.createControll
 });
 const categoryExclusions = globalThis.CheeseSpanner.categoryExclusions.createController({ chrome });
 const settingsStore = globalThis.CheeseSpannerSettingsStore.createController({ chrome });
+const liveMultiviewPreset = globalThis.CheeseSpannerLiveMultiviewPreset.createController(chrome);
 globalThis.CheeseSpannerFollowingFoldersRecovery.install(chrome);
 const recordingDownloads = globalThis.CheeseSpannerRecordingDownloads.createController({ chrome });
 // onDeterminingFilename must be registered in the first turn so the event can wake this worker.
@@ -164,12 +166,13 @@ function enqueueCompressorState(task) {
             if (compressorStartupPending) {
                 if (hasCompressorSessionStorage() && !compressorSessionCleanupStored) {
                     await storeCompressorStartupGuard();
-                    if (generation !== compressorSessionGeneration) continue;
+                } else if (data[COMPRESSOR_CLEANUP_KEY] !== true) {
+                    await storageLocalSet({ [COMPRESSOR_CLEANUP_KEY]: true });
                 }
+                if (generation !== compressorSessionGeneration) continue;
                 // Preserve the legacy choice in the same write that retires old session IDs.
-                const cleanup = { [COMPRESSOR_TABS_KEY]: [] };
+                const cleanup = { [COMPRESSOR_TABS_KEY]: [], [COMPRESSOR_CLEANUP_KEY]: false };
                 if (initializePreference) cleanup[COMPRESSOR_PREFERENCE_KEY] = preference;
-                if (data[COMPRESSOR_CLEANUP_KEY] === true) cleanup[COMPRESSOR_CLEANUP_KEY] = false;
                 await storageLocalSet(cleanup);
                 if (generation !== compressorSessionGeneration) continue;
                 if (hasCompressorSessionStorage()) {
@@ -207,16 +210,13 @@ function storageCompressorSession(kind, pending) {
 }
 
 async function storeCompressorStartupGuard() {
-    if (hasCompressorSessionStorage()) {
-        try {
+    try {
+        if (hasCompressorSessionStorage()) {
             await storageCompressorSession("set", true);
             compressorSessionCleanupStored = true;
-        } catch (error) {
-            // Keep the startup signal across worker restarts even when session storage fails.
-            await storageLocalSet({ [COMPRESSOR_CLEANUP_KEY]: true });
-            throw error;
         }
-    } else {
+    } finally {
+        // Extension reload clears session storage before a failed cleanup can be retried.
         await storageLocalSet({ [COMPRESSOR_CLEANUP_KEY]: true });
     }
     compressorStartupGuardPending = false;
@@ -378,6 +378,10 @@ globalThis.CheeseSpannerDonationHistoryImport.install({
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message?.type === globalThis.CheeseSpannerLiveMultiviewPreset.TYPE) {
+        liveMultiviewPreset.handle(message, sender).then(sendResponse);
+        return true;
+    }
     if (message?.type === "cheese-spanner:load-hls") {
         if (
             Object.keys(message).length !== 1 ||

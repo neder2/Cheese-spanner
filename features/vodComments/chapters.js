@@ -319,6 +319,19 @@ button[data-bcvc-chapter-action]::before {
             updateControls();
         }
 
+        function removeRestrictedComments(resultVideoNo, restrictions) {
+            if (videoNo !== resultVideoNo || videoNo !== getVideoNo()) return;
+            if (pendingPopularComments) {
+                pendingPopularComments = pendingPopularComments.filter(
+                    (item) => !restrictions.has(String(item.row?.comment?.commentId))
+                );
+            }
+            if (selection && restrictions.has(selection.rowId.slice("commentBox-".length))) {
+                selection = null;
+                updateControls();
+            }
+        }
+
         function setAutomaticEnabled(enabled) {
             if (automaticEnabled === enabled) return;
             automaticEnabled = enabled;
@@ -611,7 +624,7 @@ button[data-bcvc-chapter-action]::before {
             syncPlayer();
         }
 
-        return Object.freeze({ offerPopularComments, refresh, setAutomaticEnabled });
+        return Object.freeze({ offerPopularComments, removeRestrictedComments, refresh, setAutomaticEnabled });
     }
 
     namespace.chapters = Object.freeze({ createCommentChapters });

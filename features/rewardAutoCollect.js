@@ -28,6 +28,7 @@
     const MAX_COMPLETED_API_CLAIMS = 64;
     const CLICK_DELAY_MS = 800;
     const API_CLAIM_POLL_MS = 30000;
+    const API_REQUEST_TIMEOUT_MS = 12000;
     const WATCH_CLAIM_TYPE = "WATCH_1_HOUR";
     const LOG_POWER_API_ORIGIN = "https://api.chzzk.naver.com";
     const ANCESTOR_STATE_ATTRIBUTES = new Set([
@@ -191,6 +192,31 @@
         );
     }
 
+    async function submitApiClaim(channelId, claimId, signal) {
+        const controller = new AbortController();
+        const abort = () => controller.abort();
+        const timeout = window.setTimeout(abort, API_REQUEST_TIMEOUT_MS);
+        signal.addEventListener("abort", abort, { once: true });
+        try {
+            const canceled = new Promise((resolve) =>
+                controller.signal.addEventListener("abort", () => resolve(null), { once: true })
+            );
+            return await Promise.race([
+                canceled,
+                fetch(getClaimUrl(channelId, claimId), {
+                    method: "PUT",
+                    credentials: "include",
+                    signal: controller.signal,
+                }),
+            ]);
+        } catch (_) {
+            return null;
+        } finally {
+            window.clearTimeout(timeout);
+            signal.removeEventListener("abort", abort);
+        }
+    }
+
     async function collectAvailableApiClaims() {
         if (!isEnabled() || apiCheckInFlight) return;
         const channelId = getLiveChannelId();
@@ -202,18 +228,28 @@
         }
 
         const generation = apiRequestGeneration;
-        const controller = typeof AbortController === "function" ? new AbortController() : null;
+        const controller = new AbortController();
         apiAbortController = controller;
         apiCheckInFlight = true;
+        // The list deadline includes reading its JSON. Each claim has its own deadline.
+        const deadline = window.setTimeout(() => {
+            if (generation !== apiRequestGeneration) return;
+            apiRequestGeneration += 1;
+            apiCheckInFlight = false;
+            apiAbortController = null;
+            controller.abort();
+        }, API_REQUEST_TIMEOUT_MS);
+        controller.signal.addEventListener("abort", () => window.clearTimeout(deadline), { once: true });
 
         try {
             const response = await fetch(getLogPowerUrl(channelId), {
                 credentials: "include",
-                signal: controller?.signal,
+                signal: controller.signal,
             });
             if (!response?.ok) return;
 
             const data = await response.json();
+            window.clearTimeout(deadline);
             if (!isCurrentApiRequest(generation, channelId)) return;
             const claims = Array.isArray(data?.content?.claims) ? data.content.claims : [];
             if (claims.length > MAX_COMPLETED_API_CLAIMS) return;
@@ -232,17 +268,14 @@
                 const claimKey = `${channelId}:${claimId}`;
                 if (completedApiClaims.has(claimKey)) continue;
 
-                const claimResponse = await fetch(getClaimUrl(channelId, claimId), {
-                    method: "PUT",
-                    credentials: "include",
-                    signal: controller?.signal,
-                }).catch(() => null); // Leave a failed claim for the next poll and continue with the others.
+                const claimResponse = await submitApiClaim(channelId, claimId, controller.signal);
                 if (!isCurrentApiRequest(generation, channelId)) return;
                 if (claimResponse?.ok) rememberCompletedApiClaim(claimKey);
             }
         } catch (error) {
             if (error?.name !== "AbortError") return;
         } finally {
+            window.clearTimeout(deadline);
             if (generation === apiRequestGeneration) {
                 apiCheckInFlight = false;
                 apiAbortController = null;

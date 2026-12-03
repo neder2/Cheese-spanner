@@ -201,6 +201,14 @@
         return pickLargestVisible(videos) || videos[0] || null;
     }
 
+    // Check the media already owned by the caller; browse pages can have larger preview videos.
+    function isVideoInPictureInPicture(video) {
+        return Boolean(
+            video?.isConnected &&
+            (document.pictureInPictureElement === video || video.closest(".chzzk_player.pip_mode"))
+        );
+    }
+
     // 광고 구간 신호(2026-11-05 공개 번들 기준): 라이브 프리롤 wrapper는 광고 동안만 마운트되고, 미드롤 wrapper는
     // 남아 있으면서 표시 여부(display)로 광고 구간을 나타낸다. 다시보기는 IMA·GV 광고 동안 본영상 pzp 루트에
     // pzp-pc--adbreak가 붙는다. 이 구간에는 화면의 영상이 광고라 재생·화면 단축키와 볼륨 휠을 소비하지 않고 넘긴다.
@@ -229,6 +237,20 @@
             return !!target.closest("input, textarea, select, [contenteditable='true'], [role='separator']");
         }
         return false;
+    }
+
+    // A new URL on the same player can be a reconnect of the previous broadcast.
+    // Allow a reused video to switch routes after its native player changes, or when
+    // the feature has already verified the current source on the destination route.
+    function createMediaRouteGuard() {
+        const owners = new WeakMap();
+        return (video, player, route, verifiedSource = false) => {
+            if (!player || !route) return false;
+            const previous = owners.get(video);
+            if (previous?.player === player && previous.route !== route && !verifiedSource) return false;
+            owners.set(video, { player, route });
+            return true;
+        };
     }
 
     function getPlayerRoot(video) {
@@ -434,6 +456,8 @@
         schedule,
         onObserved,
         onBodyReady,
+        isCurrentTarget,
+        targetAttributeFilter,
     } = {}) {
         let bodyObserver = null;
         let reconnectObserver = null;
@@ -480,15 +504,12 @@
         const shouldWatchForReconnect = (node) =>
             typeof target === "function" && node !== document.body && node !== document.documentElement;
 
-        // busy polling 없이 documentElement의 childList 변화가 있을 때만 throttle을
-        // 걸어 관찰 노드의 isConnected를 확인한다. 분리됐으면 target을 다시 resolve해
-        // 재관찰하고, 새 대상을 잡았음을 onBodyReady로 알려 소비자가 full-scan 복구를
-        // 하도록 한다(대상이 새로 나타났을 때와 동일한 의미). throttle은 rAF가 아닌
-        // setTimeout으로 건다: 분리된 노드는 더 이상 mutation을 만들지 않으므로,
-        // 백그라운드 탭 등에서 rAF가 멈추면 복구가 영영 안 될 수 있기 때문이다.
+        // Recheck after child-list changes or requested attributes. A caller may also reject a
+        // still-connected node that lost ownership. Use a timer because a hidden tab may pause rAF.
         const checkReconnect = () => {
             reconnectCheckScheduled = false;
-            if (disconnectedAll || !observedNode || observedNode.isConnected) return;
+            if (disconnectedAll || !observedNode) return;
+            if (isCurrentTarget ? isCurrentTarget(observedNode) : observedNode.isConnected) return;
             disconnectObserver();
             const previous = observedNode;
             observedNode = null;
@@ -503,7 +524,7 @@
             startBodyWatch();
         };
         const scheduleReconnectCheck = () => {
-            if (reconnectCheckScheduled || disconnectedAll || observedNode?.isConnected) return;
+            if (reconnectCheckScheduled || disconnectedAll || (!isCurrentTarget && observedNode?.isConnected)) return;
             reconnectCheckScheduled = true;
             window.setTimeout(checkReconnect, RECONNECT_CHECK_THROTTLE_MS);
         };
@@ -511,8 +532,11 @@
         const startReconnectWatch = () => {
             if (reconnectObserver) return;
             reconnectObserver = new MutationObserver(scheduleReconnectCheck);
-            reconnectObserver.observe(document.documentElement, { childList: true, subtree: true });
+            reconnectObserver.observe(document.documentElement, targetWatchOptions);
         };
+
+        const targetWatchOptions = { childList: true, subtree: true };
+        if (targetAttributeFilter?.length) targetWatchOptions.attributeFilter = targetAttributeFilter;
 
         const observeTarget = (node) => {
             observedNode = node;
@@ -532,7 +556,7 @@
                 observeTarget(readyTarget);
                 onBodyReady?.(observer, readyTarget);
             });
-            bodyObserver.observe(document.documentElement, { childList: true, subtree: true });
+            bodyObserver.observe(document.documentElement, targetWatchOptions);
         };
 
         const initialTarget = resolveTarget();
@@ -592,6 +616,7 @@
         getVisibleArea,
         pickLargestVisible,
         getMainVideoElement,
+        isVideoInPictureInPicture,
         NATIVE_AD_MEDIA_SELECTOR,
         isNativeAdBreakActive,
         isLiveAdBreakActive,
@@ -604,6 +629,7 @@
         COMMENT_PHOTO_VIEWER_SELECTOR,
         PLAYER_SHORTCUT_PANEL_SELECTOR,
         getPlayerRoot,
+        createMediaRouteGuard,
         elementMatchesOrContains,
         mutationMatchesSelector,
         createThrottledDomSync,

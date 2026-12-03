@@ -40,7 +40,7 @@
 (() => {
     const root = (window.CheeseSpanner = window.CheeseSpanner || {});
     const SKIP_PILL_ID = "cheese-spanner-skip-pill";
-    const SKIP_PILL_TOOLTIP = "휠 조절, 클릭 초기화";
+    const SKIP_PILL_TOOLTIP = "휠 또는 ↑↓ 조절, 클릭 초기화";
     const LIVE_FAST_FORWARD_BUTTON_ID = "cheese-spanner-live-fast-forward";
     const SKIP_STYLE_ID = "cheese-spanner-skip-style";
     const VOD_TIME_SELECTOR = "div.pzp-vod-time, div.pzp-pc__vod-time, div.pzp-pc-vod-time";
@@ -113,6 +113,7 @@
         getVideoViewportRect,
         isEditableTarget,
         isLiveRoute,
+        isVodRoute,
         isNativeAdBreakActive,
         isPlaybackRoute,
         isVisible,
@@ -1030,6 +1031,8 @@
     function seekVideoBy(video, deltaSeconds) {
         const current = Number.isFinite(video.currentTime) ? video.currentTime : 0;
         video.currentTime = clampSeekTime(video, current + deltaSeconds, deltaSeconds);
+        // The consumed keydown may never reach MAIN's pending timecode/quality restore.
+        if (isVodRoute()) video.dispatchEvent(new Event("cheese-spanner:vod-user-seek", { bubbles: true }));
         // The user's own skip ends the pause-resume restore; the time-shift guard re-arms at the new position.
         if (resumeRestoreState?.video === video) cancelResumeRestore({ clearSnapshot: true });
         syncLiveTimeShiftGuard(video, { allowCurrent: true });
@@ -1536,6 +1539,27 @@
         const pill = document.createElement("button");
         pill.id = SKIP_PILL_ID;
         pill.type = "button";
+        pill.addEventListener("keydown", (event) => {
+            if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+            if (
+                !event.isTrusted ||
+                event.defaultPrevented ||
+                event.isComposing ||
+                event.keyCode === 229 ||
+                event.altKey ||
+                event.ctrlKey ||
+                event.metaKey ||
+                event.shiftKey ||
+                document.activeElement !== pill ||
+                event.target !== pill ||
+                !isPillEnabled()
+            )
+                return;
+            event.preventDefault();
+            event.stopPropagation();
+            const direction = event.key === "ArrowUp" ? 1 : -1;
+            setSkipSeconds(Math.max(1, skipSeconds + direction * featureOptions.skipWheelStep));
+        });
 
         pill.innerHTML = `
 <span class="bc-value">${skipSeconds}</span><span class="bc-unit">s</span>

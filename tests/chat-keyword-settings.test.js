@@ -254,7 +254,9 @@ test("a real save normalizes phrases and uses raw absent expectations, while a s
     panel.querySelector("textarea").dispatchEvent(new f.dom.window.Event("input", { bubbles: true }));
     panel.querySelector('[data-action="save"]').click();
     assert.equal(f.writes.length, 0);
+    panel.querySelector('[data-action="save"]').focus();
     clickAction(f, "save");
+    assert.equal(f.dom.window.document.activeElement, panel.querySelector('[data-action="close"]'));
     await waitForCondition(() => panel.querySelector('[role="status"]').textContent === "저장 완료");
     assert.deepEqual(f.writes, [
         {
@@ -423,6 +425,13 @@ test("editor keyboard events stay out of player shortcuts, Escape restores focus
     words.focus();
     trusted(f.dom, words, "keydown", { key: "ArrowRight", code: "ArrowRight" });
     trusted(f.dom, words, "keyup", { key: "ArrowRight", code: "ArrowRight" });
+    words.value = "편집 중인 문구";
+    for (const composition of [{ isComposing: true }, { keyCode: 229 }]) {
+        const escape = trusted(f.dom, words, "keydown", { key: "Escape", code: "Escape", ...composition });
+        assert.equal(escape.defaultPrevented, false, "the IME can consume Escape");
+        assert.equal(f.document.querySelector(PANEL), panel);
+        assert.equal(words.value, "편집 중인 문구");
+    }
     assert.equal(playerKeys, 0);
     const button = panel.querySelector('[data-action="save"]');
     button.focus();

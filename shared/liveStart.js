@@ -3,6 +3,7 @@
     const CHANNELS_KEY = "betterchzzk:live-start-channels";
     const STATE_KEY = "betterchzzk:live-start-state";
     const STATUS_KEY = "betterchzzk:live-start-status";
+    const FAST_WAIT_KEY = "betterchzzk:live-start-fast-wait";
     const MAX_CHANNELS = 32;
     const CHANNEL_ID = /^[a-f0-9]{32}$/i;
     // Declared in host_permissions, but the browser's site access setting can withhold it. Without it the
@@ -67,6 +68,7 @@
         CHANNELS_KEY,
         STATE_KEY,
         STATUS_KEY,
+        FAST_WAIT_KEY,
         MAX_CHANNELS,
         API_HOST_PERMISSION,
         parseChannelId,

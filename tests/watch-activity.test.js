@@ -1347,6 +1347,34 @@ test("live history stops attaching chat once live-detail keeps failing after the
     assert.deepEqual(f.activityTexts("live:101"), ["새 방송 채팅"]);
 });
 
+for (const [label, badDetail] of [
+    ["another channel", liveDetail({ liveId: "200", channel: { channelId: OTHER_CHANNEL } })],
+    ["a missing live ID", { code: 200, content: {} }],
+]) {
+    test(`repeated live-detail responses with ${label} cannot keep an old broadcast confirmed`, async (t) => {
+        const f = await liveHistoryFixture(t, { detail: liveDetail(), pausedVideo: true });
+        f.appendChat("확인된 방송 채팅");
+        await waitForCondition(() => f.activityTexts("live:100").length === 1);
+
+        f.detail = badDetail;
+        f.paused = false;
+        for (let refresh = 0; refresh < 2; refresh++) {
+            f.elapsed += METADATA_REFRESH_MS;
+            await f.refresh();
+        }
+        f.appendChat("이전 방송으로 저장하면 안 되는 채팅");
+        await f.settle();
+        assert.deepEqual(f.activityTexts("live:100"), ["확인된 방송 채팅"]);
+
+        f.detail = liveDetail({ liveId: "101", liveTitle: "새 방송" });
+        f.elapsed += METADATA_REFRESH_MS;
+        await f.refresh();
+        f.appendChat("새 방송 채팅");
+        await waitForCondition(() => f.activityTexts("live:101").length === 1);
+        assert.deepEqual(f.activityTexts("live:101"), ["새 방송 채팅"]);
+    });
+}
+
 test("chat from a provisional session whose lookups keep failing never moves to the first broadcast confirmed later", async (t) => {
     const f = await liveHistoryFixture(t, { detail: liveDetail(), pausedVideo: true, failDetail: true });
     f.appendChat("오프라인 채팅");

@@ -934,10 +934,26 @@ test("B1 r4 a duplicate removed at the row loop yield does not enter the viewer 
     assert.match(appliedStatus(ui), /확인한 \d+개 중 0개/);
 });
 
-test("B1 r4 a matched first card reused at the row loop yield is not counted and keeps no stale decision", async (t) => {
-    const ui = await createCategoryUI(t);
+test("B1 r4 a matched first card reused at the row loop yield keeps no stale decision or badges", async (t) => {
+    const ui = await createCategoryUI(t, {
+        metadata: [liveMeta("p", { openDate: kstText(Date.now() - 2 * 3600_000) })],
+        options: { categoryToolsFollowerBadgesEnabled: true, categoryToolsLiveElapsedEnabled: true },
+        followerCounts: { "channel-p": 1234 },
+    });
     const first = nativeCard(ui.window, "p", "게임 하나 Zeta");
+    first.insertAdjacentHTML(
+        "beforeend",
+        '<img class="profile" width="40" height="40" src="https://example.com/profile.jpg">'
+    );
     addDistinctCards(ui, 27);
+    const now = ui.window.Date.now;
+    ui.window.Date.now = () => now() + 2000;
+    await ui.hooks.apply();
+    await settle();
+    const elapsed = '[data-bcgt-live-elapsed-badge="1"]';
+    const followers = '[data-bcgt-follower-badge="1"]';
+    assert.match(first.querySelector(elapsed)?.textContent || "", /^02:00:/);
+    assert.equal(first.querySelector(followers)?.title, "팔로워 1,234명");
     const done = changeDuplicateAtRowYield(ui, first, (card) => {
         // 사이트가 검색에 맞던 대표 카드 노드를 다른 방송(q)으로 재사용해요.
         card.querySelectorAll('a[href="/live/channel-p"]').forEach((a) => a.setAttribute("href", "/live/channel-q"));
@@ -950,6 +966,11 @@ test("B1 r4 a matched first card reused at the row loop yield is not counted and
     assert.ok(done.changed && done.readsBefore > 0, "the first card matched before the yield reused it");
     assert.match(appliedStatus(ui), /확인한 \d+개 중 0개/, "p is not counted from a node that now shows q");
     assert.equal(first.getAttribute("data-bcgt-hide"), null, "p's decision is not written to q's card");
+    assert.deepEqual(
+        [first.querySelector(elapsed)?.textContent, first.querySelector(followers)?.title],
+        [undefined, undefined],
+        "neither badge belongs to the card's new broadcast"
+    );
 
     await ui.hooks.apply();
     await settle();

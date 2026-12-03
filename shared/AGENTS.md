@@ -19,17 +19,21 @@
 | `watchHistoryBackupController.js`            | 워커에서 기록 페이지의 발신 문서·확인 토큰·요청 순서를 조정해요. 주입된 기존 기록 큐와 writer만 사용해요                                                                                                            |
 | `donationHistory.js`                         | 본인 일반 후원의 월별 정규화·조회 범위·통합 표시 계산을 제공해요. 시청 세션을 생성하지 않아요                                                                                                                       |
 | `donationHistoryImport.js`                   | background의 사용자 시작 조회·취소·계정 재확인을 소유해요. 결과 저장은 주입된 기록 writer로만 해요                                                                                                                  |
-| `liveStart.js`                               | 등록 채널과 live-detail의 검증을 공유해요. 순수 검증에서 알림·탭 효과를 실행하지 않아요                                                                                                                             |
-| `liveStartMonitor.js`                        | background의 독립 작업 큐·alarm·상태 저장·알림·탭 동작을 소유해요. 페이지 관찰자나 시청 기록 큐를 대신하지 않아요                                                                                                   |
+| `liveStart.js`                               | 등록 채널·5초 빠른 대기 키와 live-detail 검증을 공유해요. 순수 검증에서 알림·탭 효과를 실행하지 않아요                                                                                                              |
+| `liveStartMonitor.js`                        | background의 독립 작업 큐·1분/5초 빠른 대기(1채널·최대 1시간·1회 감지 종료·`429 Retry-After`) alarm·상태 저장·알림·탭 동작을 소유해요. 페이지 관찰자나 시청 기록 큐를 대신하지 않아요                               |
+| `liveMultiviewPreset.js`                     | 워커 전용. 사용자가 직접 저장한 라이브 멀티뷰 채널 목록 1개(`cheese-spanner:live-multiview-preset:v1`)의 검증·직렬 저장 큐를 소유해요                                                                               |
 | `adVideoRegistration.js`                     | 저장 옵션과 동적 MAIN 등록을 일치시켜요. 플레이어의 실제 광고 처리 코드를 넣지 않아요                                                                                                                               |
 | `settingsBackup.js`                          | 백업 대상 키 목록·콘텐츠 쓰기 허용 목록·값 검증·설정 파일 형식·적용 단계 계획을 계산해요. 저장 호출을 넣지 않아요                                                                                                   |
 | `settingsStore.js`                           | 워커의 설정 저장 큐(발신자·키·값·기대값 검증)와 설정 파일 내보내기·미리보기·적용·되돌리기를 설정 저장 잠금 안에서 해요                                                                                              |
+| `recordingDirectory.js`                      | 확장 출처 IndexedDB의 녹화 저장 폴더 핸들 보관과 파일명 검증·안전한 파일 생성을 소유해요                                                                                                                            |
 | `recordingDownloads.js`                      | 워커 전용. 녹화를 시작한 탭·문서의 순서 있는 조각을 일회용 attachment 다운로드로 전달해요. 선택 권한 downloads가 있으면 해당 녹화에만 sync 옵션에서 다시 정규화한 하위 폴더를 지정해요. 전체 파일을 보관하지 않아요 |
 | `followingFolders.js`                        | 팔로잉 폴더 저장값의 엄격 검증과 개별 변경 명령 계산이에요. DOM·chrome 비의존으로 콘텐츠와 워커에서 로드해요                                                                                                        |
+| `followingFoldersRecovery.js`                | 워커 전용. 확장 연결이 끊긴 기존 활성 치지직 탭의 최상위 문서에만 팔로잉 폴더 런타임을 복구 주입해요                                                                                                                |
 | `followingTitleHistory.js`                   | 팔로잉 라이브 제목 이력 저장값 정규화·목록 응답 해석·조회 병합이에요. DOM·chrome 비의존으로 콘텐츠와 워커에서 로드해요                                                                                              |
 | `followingTitleCollector.js`                 | 워커의 1분 알람·목록 조회(일반 치지직 탭 우선, 탭이 없거나 실패하면 같은 알람에서 워커)·제목 이력 단일 저장이에요. 페이지 DOM을 다루지 않아요                                                                       |
 | `chatMultiview.js`                           | 채팅 멀티뷰 구성 검증·변경과 네이티브 채팅 프레임 주소 계산이에요. DOM·chrome 비의존으로 콘텐츠와 워커에서 로드해요                                                                                                 |
 | `uiTheme.js`                                 | 치지직 안 확장 UI의 공통 `--bct-*` 변수·대체값 한 벌·확장 글꼴 선언이에요. isolated 전용이며 기능별 모양·표시 조건은 넣지 않아요                                                                                    |
+| `extensionPageTheme.js`                      | 확장 페이지 파싱 시점에 `optionsTheme`을 즉시 적용하고(옵션 편집 미리보기 제외) 변경을 구독해요                                                                                                                     |
 
 ## 변경 시 지켜야 할 조건
 
@@ -47,7 +51,7 @@
 
 ## 설정 저장 경계
 
-백업 대상 키의 writer는 모두 확장 출처 Web Lock `cheese-spanner:options-storage` 안에서 최신 값을 읽고 써요. 옵션 페이지·워커는 `withOptionsStorageLock`을 직접 쓰고, 콘텐츠는 `settingsStoreSet`으로 워커 큐에 요청해요. 잠금을 잡은 채 네트워크 요청을 기다리지 않아요(방송 대상 채널 조회는 잠금 밖). 설정 파일 적용은 잠금을 한 번 잡은 상태에서 최신 값·미리보기 지문 비교·단계별 쓰기·되돌리기까지 끝내고, 효과 옵션은 끄는 쪽 먼저·켜는 쪽 마지막이에요. 잠금 밖 변경(다른 기기 Chrome sync)이 관측된 키는 이후 단계에서 쓰지 않고 되돌리지도 않으며 결과에 따로 알려요. 시청 기록·카테고리 제외·안내 큐와 합치지 않아요.
+일반 설정 백업 대상 키의 writer는 확장 출처 Web Lock `cheese-spanner:options-storage` 안에서 최신 값을 읽고 써요. 옵션 페이지·워커는 `withOptionsStorageLock`을 직접 쓰고, 콘텐츠는 `settingsStoreSet`으로 워커 큐에 요청해요. 잠금을 잡은 채 네트워크 요청을 기다리지 않아요(방송 대상 채널 조회는 잠금 밖). 설정 파일 적용은 잠금을 한 번 잡은 상태에서 최신 값·미리보기 지문 비교·단계별 쓰기·되돌리기까지 끝내고, 효과 옵션은 끄는 쪽 먼저·켜는 쪽 마지막이에요. 잠금 밖 변경(다른 기기 Chrome sync)이 관측된 키는 이후 단계에서 쓰지 않고 되돌리지도 않으며 결과에 따로 알려요. 시청 기록·안내 큐는 독립적이에요. 선택한 카테고리·태그 제외 목록을 가져올 때만 설정 잠금 안에서 제외 목록 큐를 함께 사용해요. 방송 목록의 개별 추가·해제는 그 큐에서만 실행돼요.
 
 회귀는 `tests/settings-store.test.js`(발신자·허용 목록·기대값 충돌·도착 순서·읽기와 쓰기 사이 끼어든 writer·잠금 없는 대조군·되돌리기 실패/충돌 구분), `tests/live-start.test.js`(복원 직후 진행 중 방송 기준화), `tests/options-settings-backup.test.js`(옵션 UI)와 기존 writer 테스트의 저장 흉내(`tests/helpers/settings-store-emulation.js`)가 보호해요.
 
@@ -55,7 +59,7 @@
 
 유형·ID는 원래 대소문자를 보존하는 정확한 쌍이에요. 태그 제외는 같은 형식에 예약 유형 `CHEESE_SPANNER_TAG`, 소문자 정규화 ID, 표시용 태그로 보관해 저장 키·버전·명령을 바꾸지 않아요. 이름을 바꿔 같은 유형·ID를 다시 추가해도 기존 표시 이름·순서를 갱신하지 않아요. 상태·명령의 허용 필드·버전·길이·최대 100개·중복을 엄격하게 검증하며 잘못된 값을 절삭하거나 빈 목록으로 저장하지 않아요.
 
-같은 확장 ID의 정상 최상위 `/lives` 탭만 get·add·remove를 요청해요. 전체 목록 교체·초기화는 제공하지 않고 전용 큐에서 최신 local 값에 개별 변경을 적용해요. 시청 기록·새 기능 안내·방송 알림의 큐와 분리하고 각 storage 콜백 안에서 lastError를 읽어요. 변경한 revision은 저장 성공 뒤에만 응답하고, 같은 항목 추가·없는 항목 해제는 쓰지 않는 성공이에요. 읽기 실패·손상·상한·쓰기 실패에서도 기존 선택을 보존하며 큐의 다음 요청은 계속 처리해요.
+같은 확장 ID의 정상 최상위 `/lives` 탭만 [카테고리 제외 명령](../docs/contracts.md#카테고리-제외)을 요청해요. 전체 목록 교체·초기화는 제공하지 않고 전용 큐에서 최신 local 값에 개별 변경을 적용해요. 시청 기록·새 기능 안내·방송 알림의 큐와 분리하고 각 storage 콜백 안에서 lastError를 읽어요. 변경한 revision은 저장 성공 뒤에만 응답하고, 같은 항목 추가·없는 항목 해제는 쓰지 않는 성공이에요. 읽기 실패·손상·상한·쓰기 실패에서도 기존 선택을 보존하며 큐의 다음 요청은 계속 처리해요.
 
 이 공용 파일은 DOM 독립으로 워커와 isolated에서 각각 로드해요. MAIN 브리지·DOM 속성·합성 이벤트에서 특권 저장 명령을 받는 경로를 만들지 않아요. 저장소 키 삭제 뒤 늦은 응답을 막는 페이지 세대·revision 반영은 콘텐츠 소유이며 워커 큐의 개별 저장과 구분해요.
 
@@ -69,11 +73,11 @@
 
 알림은 `tests/live-start.test.js`, 등록은 `tests/live-start-registration.test.js`, 동적 스크립트는 `tests/ad-video-registration.test.js`를 확인해요. world·단일 writer·로컬 실행 코드 경계는 `tests/release-safety.test.js`가 보호해요.
 
-공용 계산·유틸의 작은 변경은 직접 테스트와 영향을 받는 소비자 테스트, 변경 파일 lint·포맷 검사로 마쳐요. 설정 스키마·저장 형식·쓰기 큐·권한·발신자 검증·world·로딩 경계·manifest·의존성·검사 설정을 바꾸거나 영향 범위를 특정하기 어렵거나 여러 기능을 넓게 바꿨다면 전체 test:all·lint·format:check를 실행해요. 릴리스 전과 전체 검사 요청에도 전체 검증을 해요. 테스트는 `--test-concurrency=2`로 제한하고 검사 명령을 순차 실행하며 여러 테스트 묶음을 겹치지 않아요. 선택한 검사 범위와 전체 생략 이유를 남겨요.
+검증 범위(관련·소비자 테스트 vs 전체 검증)와 동시 실행 제한은 [작업·검증 규칙](../docs/standards.md#검증-기준)을 따라요.
 
 ## 치지직 안 공통 테마
 
-`uiTheme.js`는 치지직 안 확장 UI의 색·모서리·그림자·글꼴 기준을 소유해요. 변수는 `:root`에 `var(--sem-…, 대체값)` 형태로 선언해 치지직 시맨틱 토큰을 그대로 따르고, 토큰이 없을 때만 대체값을 써요. 대체값은 `docs/measurements/chzzk-design-tokens-2026-10-17.md`의 실측값 한 벌이며 이 파일에만 둬요. 치지직 값이나 표식이 바뀌면 날짜가 있는 실측 기록을 남기고 이 표만 고쳐요.
+`uiTheme.js`는 치지직 안 확장 UI의 색·모서리·그림자·글꼴 기준을 소유해요. 변수는 `:root`에 `var(--sem-…, 대체값)` 형태로 선언해 치지직 시맨틱 토큰을 그대로 따르고, 토큰이 없을 때만 대체값을 써요. 대체값은 내부 문서 저장소(`neder2/cheese-spanner-internal`)에 보관한 치지직 디자인 토큰 실측값 한 벌이며 이 파일에만 둬요. 치지직 값이나 표식이 바뀌면 날짜가 있는 실측 기록을 남기고 이 표만 고쳐요.
 
 - 대체값은 루트 표식으로 골라요. 라이트는 `html.light`·`html[data-theme="light"]`, 다크는 `html.theme_dark`·`html[data-theme="dark"]`·`html[data-theme="theme_dark"]`이고, 표식이 없으면 치지직 기본인 다크예요. 두 표식이 엇갈리면 뒤에 둔 다크 규칙이 이겨요. 근거 없는 `[class*="dark"]` 판별이나 `prefers-color-scheme` 분기를 추가하지 않아요.
 - manifest isolated 목록에서 `content.js` 바로 뒤에 둬요. `content.js`의 `injectStyleOnce`를 쓰고, `shared/updateGuideView.js`와 모든 `features/*`보다 먼저 로드돼야 해요. 더 앞에 로드되면 로드 순서 오류를 던지고 요청 함수를 등록하지 않아요. MAIN world·서비스 워커·확장 페이지(options·history·replay-pending)는 이 파일을 읽지 않아요. 확장 페이지는 `styles.css`의 자체 토큰을 써요.

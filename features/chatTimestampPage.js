@@ -245,7 +245,9 @@
         try {
             const value = JSON.parse(detail);
             return Array.isArray(value) &&
-                (value.length === 2 || (value.length === 3 && typeof value[2] === "boolean")) &&
+                (value.length === 2 ||
+                    (value.length === 3 && typeof value[2] === "boolean") ||
+                    (value.length === 4 && value[2] === false && value[3] === true)) &&
                 typeof value[0] === "string" &&
                 value[0].length <= 200 &&
                 typeof value[1] === "string"
@@ -412,7 +414,12 @@
         const row = readBlindMessage(message);
         let latest = null;
         let snapshot = row;
-        if (isLive && row && matchesVisibleAuthor(row, visible) && NATIVE_BLIND_NOTICES.has(visible[1])) {
+        if (
+            isLive &&
+            row &&
+            matchesVisibleAuthor(row, visible) &&
+            (visible[3] || NATIVE_BLIND_NOTICES.has(visible[1]))
+        ) {
             // On a post-display blind, React can update the notice while the host props still say NORMAL.
             latest = findLatestLiveMessage(chatLog, channelId, row);
             if (latest) snapshot = readBlindMessage(latest.message);
@@ -451,6 +458,7 @@
             normalText: compareBody ? snapshot.normalText : null,
             normalEmojis: compareBody ? snapshot.normalEmojis : null,
         };
+        if (identity && latest && visible?.[3] === true) identity.liveChannelId = channelId;
         if (identity && JSON.stringify(identity).length > MAX_SOURCE_LENGTH) {
             identity.normalText = null;
             identity.normalEmojis = null;

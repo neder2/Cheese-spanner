@@ -43,7 +43,11 @@
         const commentLimit = normalizeLimit(maxCommentsPerOrder, MAX_COMMENTS_PER_ORDER);
         const perCommentReplyLimit = normalizeLimit(maxRepliesPerComment, MAX_REPLIES_PER_COMMENT);
         const totalReplyLimit = normalizeLimit(maxRepliesPerOrder, MAX_REPLIES_PER_ORDER);
+        const restrictionLimit = (commentLimit + totalReplyLimit) * model.SORT_OPTIONS.length;
         const states = new Map();
+        const restrictionsByVideo = new Map();
+        const pendingRestrictionsByVideo = new Map();
+        const restrictionOverflowByVideo = new Map();
         let currentVideoNo = "";
         let activeOrder = DEFAULT_ORDER;
         let generation = 0;
@@ -61,15 +65,17 @@
         }
 
         function createState(videoNo, order) {
+            const restrictionLimitReached = restrictionOverflowByVideo.get(videoNo) === "blocked";
             return {
                 capped: false,
                 commentActive: true,
                 controller: null,
                 error: "",
-                hasMore: true,
+                hasMore: !restrictionLimitReached,
                 inFlight: null,
                 items: [],
-                loaded: false,
+                loaded: restrictionLimitReached,
+                restrictionLimitReached,
                 loading: false,
                 loadingMore: false,
                 moreError: "",
@@ -152,6 +158,7 @@
                 hasMore: true,
                 items: [],
                 loaded: false,
+                restrictionLimitReached: false,
                 moreError: "",
                 nextOffset: 0,
                 scrollTop: 0,
@@ -168,6 +175,9 @@
             abortAll();
             generation += 1;
             states.clear();
+            restrictionsByVideo.clear();
+            pendingRestrictionsByVideo.clear();
+            restrictionOverflowByVideo.clear();
             currentVideoNo = nextVideoNo;
             activeOrder = nextOrder;
             return currentVideoNo ? getActiveState() : null;
@@ -237,13 +247,35 @@
                     if (state.requestToken !== token) {
                         return makeResult(controller.signal.aborted ? "aborted" : "stale", state, { initial });
                     }
+                    // Orders share comment identities within one video. A delayed or cached order must not
+                    // re-expose text another order already knows is hidden.
+                    const restrictions = new Map(restrictionsByVideo.get(state.videoNo));
                     const applied = applyCommentPage(state.items, content, {
                         maxItems: commentLimit,
                         maxRepliesPerComment: perCommentReplyLimit,
                         maxRepliesTotal: totalReplyLimit,
+                        restrictions,
+                        pendingRestrictions: pendingRestrictionsByVideo.get(state.videoNo),
+                        regularRowsOnly: restrictionOverflowByVideo.get(state.videoNo) === "regular-only",
                         offset,
                         pageSize: normalizedPageSize,
                     });
+                    if (restrictions.size > restrictionLimit) {
+                        restrictionOverflowByVideo.set(state.videoNo, "blocked");
+                        restrictionsByVideo.delete(state.videoNo);
+                        pendingRestrictionsByVideo.delete(state.videoNo);
+                        for (const cached of states.values()) {
+                            if (cached.videoNo !== state.videoNo) continue;
+                            resetState(cached);
+                            cached.loaded = true;
+                            cached.hasMore = false;
+                            cached.restrictionLimitReached = true;
+                        }
+                        return { ...makeResult("restriction-limit", state, { initial }), restrictions };
+                    }
+                    // A restricted reply may have been beyond the display cap in every cached order.
+                    // Retain its ID and flag for this video without keeping its text or attachments.
+                    restrictionsByVideo.set(state.videoNo, restrictions);
                     state.items = applied.items;
                     state.capped = applied.capped;
                     state.commentActive = applied.commentActive;
@@ -254,7 +286,23 @@
                     state.error = "";
                     state.moreError = "";
                     touchState(state);
-                    return makeResult("loaded", state, { added: applied.added, initial });
+                    const updatedOrders = new Map();
+                    if (restrictions.size || applied.refreshedRows.size) {
+                        for (const other of states.values()) {
+                            if (other === state || other.videoNo !== state.videoNo) continue;
+                            const changed = model.applyRestrictions(other.items, restrictions, applied.refreshedRows);
+                            if (changed.length) {
+                                touchState(other);
+                                updatedOrders.set(other, changed);
+                            }
+                        }
+                    }
+                    return {
+                        ...makeResult("loaded", state, { added: applied.added, initial }),
+                        updated: applied.updated,
+                        updatedOrders,
+                        restrictions,
+                    };
                 })
                 .catch((error) => {
                     if (generation !== requestGeneration) return makeResult("stale", state, { error, initial });
@@ -328,6 +376,19 @@
 
         function refresh(options = {}) {
             const state = resolveState(options);
+            if (restrictionOverflowByVideo.get(state.videoNo) === "blocked") {
+                // Only freshly requested regular rows can revalidate IDs discarded at the cap.
+                // BEST may still contain an older copy even after an explicit refresh.
+                restrictionOverflowByVideo.set(state.videoNo, "regular-only");
+                for (const cached of states.values()) {
+                    if (cached !== state && cached.videoNo === state.videoNo) resetState(cached);
+                }
+            }
+            // Only a response requested after this refresh may revalidate an older moderation decision.
+            pendingRestrictionsByVideo.set(state.videoNo, new Set(restrictionsByVideo.get(state.videoNo)?.keys()));
+            for (const other of states.values()) {
+                if (other !== state && other.videoNo === state.videoNo && other.inFlight) abortStateObject(other);
+            }
             resetState(state);
             if (!state.videoNo) return skippedResult(state, true);
             return requestPage(state, { foreground: true, initial: true, offset: 0 });

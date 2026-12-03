@@ -446,9 +446,10 @@
                 )
                     return null;
                 const videoHost = getHostFiber(video);
+                const videoParent = ownData(videoHost?.fiber, "return");
                 if (
                     !videoHost ||
-                    ownData(ownData(videoHost.fiber, "return"), "stateNode") !== container.parentElement ||
+                    ownData(videoParent, "stateNode") !== container.parentElement ||
                     ownData(ownData(host.fiber, "return"), "stateNode") !== container.parentElement
                 )
                     return null;
@@ -473,6 +474,7 @@
                     video,
                     host,
                     videoHost,
+                    videoParent,
                     fiber,
                     props,
                     videoRef,
@@ -500,7 +502,12 @@
             owner.container.parentElement === owner.video.parentElement &&
             ownData(owner.container, owner.host.key) === owner.host.fiber &&
             ownData(owner.video, owner.videoHost.key) === owner.videoHost.fiber &&
+            ownData(owner.host.fiber, "stateNode") === owner.container &&
+            ownData(owner.videoHost.fiber, "stateNode") === owner.video &&
             ownData(owner.host.fiber, "return") === owner.chain[0]?.fiber &&
+            ownData(owner.chain[0]?.fiber, "stateNode") === owner.container.parentElement &&
+            ownData(owner.videoHost.fiber, "return") === owner.videoParent &&
+            ownData(owner.videoParent, "stateNode") === owner.video.parentElement &&
             owner.chain.every(
                 ({ fiber, parent, alternate, peers }) =>
                     ownData(fiber, "return") === parent &&

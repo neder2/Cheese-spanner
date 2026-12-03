@@ -128,12 +128,22 @@ function createLockManager() {
 function createPage(
     t,
     chrome,
-    { section = true, list = false, moreAvailable = true, ignoreList = false, delayed = false, locks = null } = {}
+    {
+        section = true,
+        list = false,
+        moreAvailable = true,
+        ignoreList = false,
+        delayed = false,
+        deferRender = false,
+        locks = null,
+        timings,
+        url = "https://chzzk.naver.com/lives",
+    } = {}
 ) {
     const dom = new JSDOM(
         '<body><aside id="sidebar"></aside><main><button aria-label="더보기" aria-expanded="false">본문 더보기</button></main></body>',
         {
-            url: "https://chzzk.naver.com/lives",
+            url,
             runScripts: "outside-only",
             pretendToBeVisual: true,
             virtualConsole: new VirtualConsole(),
@@ -144,6 +154,7 @@ function createPage(
         dom.window.close();
     });
     dom.window.chrome = chrome;
+    timings?.install(dom.window);
     dom.window.fetch = () => {
         throw new Error("No extension fetch is needed for following list state");
     };
@@ -169,7 +180,7 @@ function createPage(
             if (kind === "list" && model.ignoreList) return;
             model[kind] = !model[kind];
         } else clicks.refresh++;
-        render();
+        if (!deferRender) render();
     });
     if (!delayed) mount();
     if (locks) Object.defineProperty(dom.window.navigator, "locks", { value: locks, configurable: true });
@@ -263,6 +274,166 @@ test("following state survives delayed controls, sidebar replacement and SPA nav
     assert.equal(chrome.state.writes.length, 0, "restoring does not write new preferences");
 });
 
+test("a new tab with a folded section never shows its rows or opens the list while the native fold is committing", async (t) => {
+    const chrome = createChrome({ saved: { section: false, list: true } });
+    const page = createPage(t, chrome, { delayed: true, deferRender: true });
+    await wait();
+    page.mount();
+    await until(() => page.clicks.section === 1);
+    const nativeList = page.document.querySelector("ul");
+    assert.equal(
+        page.dom.window.getComputedStyle(nativeList).display,
+        "none",
+        "the first five rows stay out of layout"
+    );
+    page.render();
+    assert.equal(page.document.querySelector("ul"), null);
+    assert.deepEqual(page.clicks, { section: 1, list: 0, refresh: 0 });
+    assert.equal(chrome.state.writes.length, 0);
+});
+
+test("the first rows stay hidden when the saved full list's button mounts later", async (t) => {
+    const chrome = createChrome({ saved: { section: true, list: true } });
+    const page = createPage(t, chrome, { delayed: true, moreAvailable: false });
+    await until(() => page.dom.window.CheeseSpanner.followingListState.canExpandForFolder());
+    page.mount();
+    const list = page.document.querySelector("ul");
+    await until(() => page.document.getElementById("cheese-spanner-following-initial-view"));
+    assert.equal(page.dom.window.getComputedStyle(list).display, "none");
+    assert.equal(page.clicks.list, 0);
+    page.model.moreAvailable = true;
+    page.render();
+    await until(() => page.model.list && !page.document.getElementById("cheese-spanner-following-initial-view"));
+    assert.equal(page.dom.window.getComputedStyle(page.document.querySelector("ul")).display, "block");
+    assert.equal(page.clicks.list, 1);
+    assert.equal(chrome.state.writes.length, 0);
+});
+
+const followings = "https://api.chzzk.naver.com/service/v1/channels/followings";
+const liveList = followings + "/live";
+const fullList = followings + "?page=0&size=505&sortType=FOLLOW";
+
+function resourceTimings() {
+    let observer;
+    let now;
+    const earlyEntries = [];
+    return {
+        install(window) {
+            now = () => window.performance.now();
+            window.PerformanceObserver = class {
+                constructor(callback) {
+                    this.callback = callback;
+                }
+                observe({ buffered }) {
+                    observer = this;
+                    if (buffered && earlyEntries.length) {
+                        const entries = earlyEntries.splice(0);
+                        window.queueMicrotask(() => this.callback({ getEntries: () => entries }));
+                    }
+                }
+                takeRecords() {
+                    return [];
+                }
+                disconnect() {
+                    observer = null;
+                }
+            };
+        },
+        finish(name, { initiatorType = "xmlhttprequest", responseStatus = 200, startTime = now() } = {}) {
+            const entry = { name, initiatorType, responseStatus, startTime, responseEnd: now() };
+            if (observer) observer.callback({ getEntries: () => [entry] });
+            else earlyEntries.push(entry);
+        },
+    };
+}
+
+test("returning from wide mode waits for both native reads before expanding once", async (t) => {
+    const chrome = createChrome({ saved: { list: true } });
+    const timings = resourceTimings();
+    const page = createPage(t, chrome, { timings, url: "https://chzzk.naver.com/live/test" });
+    await until(() => page.model.list);
+    page.document.getElementById("sidebar").remove();
+    await wait(200);
+    page.document.body.insertAdjacentHTML("afterbegin", '<aside id="sidebar"></aside>');
+    timings.finish(liveList);
+    page.model.list = false;
+    page.mount();
+    timings.finish(fullList);
+    // The second live lookup can finish after the first full response. Pin fetches and
+    // other native list queries do not finish the sidebar's second read.
+    timings.finish(fullList, { initiatorType: "fetch" });
+    timings.finish(followings + "?page=0&size=1&sortType=FOLLOW");
+    timings.finish(fullList, { startTime: 0 });
+    await wait(70);
+    assert.equal(page.model.list, false, "no temporary expansion on the first set of five rows");
+    timings.finish(liveList);
+    await wait(340);
+    assert.equal(page.model.list, false, "a confirmed second read keeps restoration on hold");
+    timings.finish(fullList);
+    await until(() => page.model.list);
+    assert.equal(page.clicks.list, 2, "one initial click and one click on return");
+    assert.equal(chrome.state.writes.length, 0);
+});
+
+test("returning from wide mode with one native read restores without waiting for the request timeout", async (t) => {
+    const chrome = createChrome({ saved: { list: true } });
+    const timings = resourceTimings();
+    const page = createPage(t, chrome, { timings, url: "https://chzzk.naver.com/live/test" });
+    await until(() => page.model.list);
+    page.document.getElementById("sidebar").remove();
+    await wait();
+    page.document.body.insertAdjacentHTML("afterbegin", '<aside id="sidebar"></aside>');
+    timings.finish(liveList);
+    page.model.list = false;
+    page.mount();
+    timings.finish(fullList);
+    await until(() => page.model.list);
+    assert.equal(page.clicks.list, 2);
+    assert.equal(chrome.state.writes.length, 0);
+});
+
+test("a user can fold while a native refresh is pending and the late result cannot replace that choice", async (t) => {
+    const chrome = createChrome({ saved: { list: true }, deferRead: true });
+    const timings = resourceTimings();
+    const page = createPage(t, chrome, { timings });
+    await until(() => chrome.state.pendingReads.length);
+    timings.finish(liveList);
+    timings.finish(fullList);
+    chrome.state.releaseReads();
+    await until(() => page.model.list);
+    timings.finish(liveList);
+    userClick(page, "list");
+    await until(() => {
+        chrome.state.releaseReads();
+        return chrome.state.local[KEY]?.list === false;
+    });
+    page.model.list = true;
+    page.render();
+    timings.finish(fullList);
+    await until(() => !page.model.list);
+    assert.equal(chrome.state.writes.length, 1);
+    assert.equal(page.clicks.list, 3);
+});
+
+test("a failed native live lookup releases restoration and disabling drops pending work", async (t) => {
+    const chrome = createChrome({ saved: { list: true }, deferRead: true });
+    const timings = resourceTimings();
+    const page = createPage(t, chrome, { timings });
+    await until(() => chrome.state.pendingReads.length);
+    timings.finish(liveList, { responseStatus: 503 });
+    chrome.state.releaseReads();
+    await until(() => page.model.list);
+    timings.finish(liveList);
+    chrome.state.enable(false);
+    page.model.list = false;
+    page.render();
+    timings.finish(fullList);
+    await wait(80);
+    assert.equal(page.clicks.list, 1);
+    assert.equal(page.model.list, false);
+    assert.equal(chrome.state.writes.length, 0);
+});
+
 test("following state records the native result of a click without fighting a new user choice", async (t) => {
     const chrome = createChrome({ saved: { list: true } });
     const page = createPage(t, chrome);
@@ -289,8 +460,11 @@ test("following state never repeatedly clicks a native button that rejects resto
     assert.equal(page.clicks.list, 1);
     assert.equal(page.model.list, false);
     assert.equal(chrome.state.writes.length, 0);
+    const display = () => page.dom.window.getComputedStyle(page.document.querySelector("ul")).display;
+    await until(() => display() !== "none");
     page.render();
     await until(() => page.clicks.list === 2);
+    assert.notEqual(display(), "none", "a stalled restore never hides an already revealed list again");
     await wait(60);
     assert.equal(page.clicks.list, 2);
 });
@@ -299,7 +473,10 @@ test("following state stops on disable and ignores a late initial storage respon
     const chrome = createChrome({ saved: { list: true }, deferRead: true });
     const page = createPage(t, chrome);
     await until(() => chrome.state.pendingReads.length === 1);
+    const display = () => page.dom.window.getComputedStyle(page.document.querySelector("ul")).display;
+    assert.equal(display(), "none");
     chrome.state.enable(false);
+    assert.notEqual(display(), "none", "turning the feature off immediately releases the native rows");
     chrome.state.releaseReads();
     userClick(page, "list");
     await wait();
@@ -376,7 +553,7 @@ test("following state ignores malformed values and cannot operate on a recycled 
 
 // Like the site (2026-10-13 public bundle, scaled down): the same 더보기 button stays, each click adds a step of rows,
 // and only a fully built list turns it into 접기. refresh() cuts the list back to its length after the first click.
-function createSteppedPage(t, chrome, { total = 11, step = 2, collapsed = 5, endless = false } = {}) {
+function createSteppedPage(t, chrome, { total = 11, step = 2, collapsed = 5, endless = false, timings } = {}) {
     const dom = new JSDOM(
         '<body><aside id="sidebar"><nav aria-label="팔로우"><div><strong>팔로잉 채널</strong><button type="button" data-kind="section" aria-expanded="true" aria-label="펼쳐짐, 접기">구역</button></div><ul></ul><div><button type="button" data-kind="list" aria-expanded="false" aria-label="더보기">더보기</button></div></nav></aside></body>',
         {
@@ -391,6 +568,7 @@ function createSteppedPage(t, chrome, { total = 11, step = 2, collapsed = 5, end
         dom.window.close();
     });
     dom.window.chrome = chrome;
+    timings?.install(dom.window);
     const document = dom.window.document;
     const list = document.querySelector("ul");
     const more = document.querySelector('[data-kind="list"]');
@@ -426,6 +604,55 @@ function createSteppedPage(t, chrome, { total = 11, step = 2, collapsed = 5, end
     document.dispatchEvent(new dom.window.Event("DOMContentLoaded"));
     return page;
 }
+
+test("a long following list waits at the first page until the native refresh for that step finishes", async (t) => {
+    const chrome = createChrome({ saved: { list: true }, deferRead: true });
+    const timings = resourceTimings();
+    const page = createSteppedPage(t, chrome, { total: 205, step: 50, timings });
+    const partyLink = page.document.createElement("a");
+    partyLink.href = "/live/party-member";
+    page.document.querySelector("li").append(partyLink);
+    await until(() => chrome.state.pendingReads.length);
+    timings.finish(liveList);
+    timings.finish(fullList);
+    chrome.state.releaseReads();
+    await until(() => page.clicks > 0);
+    timings.finish(liveList);
+    await wait(85);
+    assert.equal(page.rows(), 55, "one native row can contain more than one link");
+    page.refresh();
+    timings.finish(fullList);
+    await until(() => page.rows() === 205);
+    assert.equal(page.clicks, 4);
+    assert.equal(chrome.state.writes.length, 0);
+});
+
+test("a new tab first displays the remembered full list after its native pages have been restored", async (t) => {
+    const chrome = createChrome({ saved: { list: true }, deferRead: true });
+    const timings = resourceTimings();
+    const page = createSteppedPage(t, chrome, { total: 205, step: 50, timings });
+    const list = page.document.querySelector("ul");
+    // Chrome can hold animation frames until a tab opened in the background becomes visible.
+    page.document.defaultView.requestAnimationFrame = () => 1;
+    const display = () => page.document.defaultView.getComputedStyle(list).display;
+    // Cached native data can arrive before the extension's first options read installs its observer.
+    timings.finish(liveList);
+    timings.finish(fullList);
+    await until(() => chrome.state.pendingReads.length);
+    chrome.state.releaseReads();
+    await until(() => page.rows() === 55);
+    assert.equal(display(), "none", "the partial page must not move the sections below it");
+    assert.notEqual(
+        page.document.defaultView.getComputedStyle(page.document.querySelector("strong").parentNode).display,
+        "none"
+    );
+    timings.finish(liveList);
+    page.refresh();
+    timings.finish(fullList);
+    await until(() => page.rows() === 205 && display() !== "none");
+    assert.equal(page.clicks, 4);
+    assert.deepEqual(chrome.state.writes, []);
+});
 
 test("following state keeps pressing a kept 더보기 until the whole list is restored, also after a site refresh", async (t) => {
     const chrome = createChrome({ saved: { section: true, list: true } });

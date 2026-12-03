@@ -615,7 +615,7 @@
     }
 
     function renderGraph() {
-        const graph = panel.querySelector("svg");
+        const graph = panel.querySelector(".bcsi-graph");
         if (!graph || !view) return;
         const maximum = Math.max(
             1,
@@ -692,13 +692,17 @@
         if (panel !== region || panelRoute !== location.pathname) return null;
         const measured = video?.isConnected && video.readyState > 0 && !isAdvertisement() && !transitioning;
         const native = measured && !livePanel && !auxiliary ? readCurrentNative(video) : null;
-        const heights = livePanel ? tracks.map((track) => Number(track.videoHeight)) : native?.candidateHeights;
+        const isCandidateHeight = (height) => Number.isSafeInteger(height) && height > 0 && height <= 16384;
+        // The live API can also return tracks with no video dimensions.
+        const heights = livePanel
+            ? tracks.map((track) => Number(track.videoHeight)).filter(isCandidateHeight)
+            : native?.candidateHeights;
         const candidates =
             measured &&
             Array.isArray(heights) &&
             heights.length > 0 &&
             heights.length <= 256 &&
-            heights.every((height) => Number.isSafeInteger(height) && height > 0 && height <= 16384)
+            heights.every(isCandidateHeight)
                 ? [...new Set(heights)]
                       .sort((a, b) => b - a)
                       .map((height) => `${height}p`)
@@ -724,6 +728,7 @@
     async function copyDiagnostics(event) {
         if (!event.isTrusted) return;
         const button = event.currentTarget;
+        if (button.getAttribute("aria-busy") === "true") return;
         const region = panel;
         const text = diagnosticText();
         const target = video;
@@ -731,11 +736,13 @@
         const broadcast = liveId;
         const ad = isAdvertisement();
         if (!text) return;
-        region.querySelector("textarea")?.remove();
+        button.setAttribute("aria-busy", "true");
+        button.textContent = "진단 복사";
+        region.querySelector("[data-bcsi-copy-fallback]")?.remove();
         try {
             await navigator.clipboard.writeText(text);
             if (panel === region) button.textContent = "복사됨";
-        } catch {
+        } catch (error) {
             if (
                 panel !== region ||
                 panelRoute !== location.pathname ||
@@ -745,14 +752,26 @@
                 isAdvertisement() !== ad
             )
                 return;
+            const fallback = document.createElement("div");
+            fallback.dataset.bcsiCopyFallback = "";
+            const help = document.createElement("p");
+            help.id = `${ID}-copy-help`;
+            help.textContent =
+                error?.name === "NotAllowedError"
+                    ? "브라우저가 자동 복사를 허용하지 않았어요. 선택된 내용을 Ctrl+C(맥은 ⌘C)로 복사해 주세요."
+                    : "자동 복사에 실패했어요. 선택된 내용을 Ctrl+C(맥은 ⌘C)로 복사해 주세요.";
             const field = document.createElement("textarea");
             field.readOnly = true;
             field.rows = 7;
             field.setAttribute("aria-label", "직접 복사할 스트림 진단");
+            field.setAttribute("aria-describedby", help.id);
             field.value = text;
-            region.querySelector("header").after(field);
+            fallback.append(help, field);
+            region.querySelector("header").after(fallback);
             field.focus();
             field.select();
+        } finally {
+            button.removeAttribute("aria-busy");
         }
     }
 
@@ -826,6 +845,7 @@
                 legend.append(item);
             }
             const graph = svgElement("svg", {
+                class: "bcsi-graph",
                 viewBox: "0 0 300 120",
                 role: "img",
                 "aria-label": "최근 60초의 라이브 지연과 재생 버퍼",
@@ -967,6 +987,7 @@
 #${ID}{position:absolute;z-index:var(--bct-z-player-panel);inset-block-start:8px;inset-inline-end:8px;box-sizing:border-box;inline-size:400px;max-inline-size:calc(100% - 16px);max-block-size:calc(100% - 64px);overflow:auto;overscroll-behavior:contain;padding:0 16px 16px;border:1px solid var(--bct-border);border-radius:var(--bct-radius-lg);background:var(--bct-surface);color:var(--bct-text);font:13px/1.5 var(--bct-font);box-shadow:var(--bct-shadow);cursor:auto;user-select:text;--bcsi-delay:var(--bct-brand-text);--bcsi-buffer:var(--bct-text-muted)}
 #${ID} header{position:sticky;inset-block-start:0;z-index:1;background:inherit;display:flex;align-items:center;justify-content:space-between;gap:12px;padding-block:12px}#${ID} strong{font-size:15px;font-weight:700}
 #${ID} header strong{margin-inline-end:auto}#${ID} textarea{box-sizing:border-box;width:100%;font:inherit;color:inherit;background:var(--bct-surface);border:1px solid var(--bct-border)}
+#${ID}-copy-help{margin:0 0 8px;overflow-wrap:anywhere}
 #${ID} button{background:transparent;color:inherit;border:1px solid var(--bct-border-strong);border-radius:var(--bct-radius-md);min-height:32px;padding:4px 10px;font:inherit;cursor:pointer}
 #${ID} .bcsi-close{display:inline-grid;place-items:center;flex:none;min-height:28px;height:28px;width:28px;padding:0;border:0;border-radius:var(--bct-radius-sm)}
 #${ID} button:hover{background:var(--bct-hover)}
@@ -977,8 +998,8 @@
 #${ID} .bcsi-legend span:before{content:"";display:inline-block;inline-size:18px;border-block-start:2px solid;vertical-align:middle;margin-inline-end:4px}
 #${ID} .bcsi-delay{color:var(--bcsi-delay);stroke:var(--bcsi-delay)}#${ID} .bcsi-buffer{color:var(--bcsi-buffer);stroke:var(--bcsi-buffer);stroke-dasharray:5 4}
 #${ID} .bcsi-legend .bcsi-buffer:before{border-block-start-style:dashed}
-#${ID} svg{display:block;inline-size:100%;block-size:auto;overflow:visible;pointer-events:none;margin-block-start:8px}
-#${ID} svg path{fill:none;stroke-width:2;vector-effect:non-scaling-stroke}#${ID} svg text{fill:currentColor;font-size:10px;font-variant-numeric:tabular-nums}
+#${ID} .bcsi-graph{display:block;inline-size:100%;block-size:auto;overflow:visible;pointer-events:none;margin-block-start:8px}
+#${ID} .bcsi-graph path{fill:none;stroke-width:2;vector-effect:non-scaling-stroke}#${ID} .bcsi-graph text{fill:currentColor;font-size:10px;font-variant-numeric:tabular-nums}
 #${ID} .bcsi-axis,#${ID} .bcsi-mode-marker{stroke:currentColor;opacity:.35;stroke-width:1}#${ID} .bcsi-mode-marker{opacity:.75;stroke-dasharray:2 3}
 #${ID} figcaption{font-size:12px;overflow-wrap:anywhere}#${ID} .bcsi-observation{margin:16px 0 0;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 `

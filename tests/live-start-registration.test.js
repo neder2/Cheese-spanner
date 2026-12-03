@@ -4,7 +4,12 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { JSDOM } = require("jsdom");
 const { createFakeChrome, waitForCondition } = require("./helpers/extension-page-fixture.js");
-const { assertUsesSharedTheme, colorLiterals, computedThemeValue } = require("./helpers/bct-theme-assertions.js");
+const {
+    assertUsesSharedTheme,
+    colorLiterals,
+    computedThemeValue,
+    cssBlocks,
+} = require("./helpers/bct-theme-assertions.js");
 const read = (file) => fs.readFileSync(path.join(__dirname, "..", file), "utf8");
 const CHANNEL = "a".repeat(32),
     SECOND = "b".repeat(32);
@@ -159,6 +164,74 @@ function fixture(t, { channels = [], enabled = true, visible = true, withHeader 
         },
     };
 }
+test("fast wait uses a trusted click on an enabled registered channel and follows worker state", async (t) => {
+    const f = fixture(t, {
+        channels: [CHANNEL, SECOND].map((id) => ({ ...channel(id), notify: true, autoOpen: false })),
+    });
+    await f.open();
+    const key = "betterchzzk:live-start-fast-wait";
+    const wait = f.action(CHANNEL, "fastWait");
+    const otherWait = f.action(SECOND, "fastWait");
+    const bolt = wait.querySelector('svg[aria-hidden="true"]');
+    assert.ok(bolt);
+    assert.equal(wait.querySelector(".bcls-fast-tip").textContent, "5초 주기 대기");
+    assert.deepEqual(
+        [...wait.closest("li").querySelectorAll("button")].map((button) => button.dataset.action),
+        ["fastWait", "notify", "autoOpen", "remove"],
+        "keyboard order follows the bolt, the notification controls, then unregister"
+    );
+    f.setSend((message, reply) => {
+        f.change({
+            [key]:
+                message.kind === "start-wait"
+                    ? { channelId: CHANNEL, expiresAt: Date.now() + 3600000, retryAt: 0 }
+                    : null,
+        });
+        reply({ ok: true });
+    });
+    wait.click();
+    assert.equal(f.sent.length, 0);
+    wait.dataset.channelId = SECOND;
+    f.trustedClick(wait);
+    await waitForCondition(
+        () => wait.getAttribute("aria-disabled") === "false" && wait.getAttribute("aria-pressed") === "true"
+    );
+    assert.deepEqual(f.sent[0].channel, { channelId: CHANNEL });
+    assert.equal(wait.querySelector("svg"), bolt);
+    assert.match(wait.getAttribute("aria-label"), /해제/);
+    f.trustedClick(otherWait);
+    assert.equal(f.sent.length, 1);
+    f.trustedClick(wait);
+    await waitForCondition(() => wait.getAttribute("aria-pressed") === "false");
+    assert.deepEqual(
+        f.sent.map((msg) => msg.kind),
+        ["start-wait", "stop-wait"]
+    );
+});
+
+test("the fast-wait icon follows each channel's effective actions even before a stopped wait clears", async (t) => {
+    const registered = (notify, autoOpen) => ({ ...channel(), notify, autoOpen });
+    const f = fixture(t, { channels: [registered(false, false)] });
+    await f.open();
+    const wait = f.action(CHANNEL, "fastWait");
+    assert.equal(wait.hidden, true);
+    f.change({ [KEY]: [registered(true, false)] });
+    assert.equal(wait.hidden, false);
+    f.change({ "betterchzzk:live-start-fast-wait": { channelId: CHANNEL, expiresAt: Date.now() + 60000, retryAt: 0 } });
+    wait.focus();
+    f.change({ [KEY]: [registered(false, true)] });
+    assert.equal(wait.hidden, true, "auto-open is still disabled in the global options");
+    assert.equal(f.w.document.activeElement, f.action());
+    f.trustedClick(wait);
+    assert.equal(f.sent.length, 0);
+    f.change({ liveStartAutoOpenEnabled: true }, "sync");
+    assert.equal(wait.hidden, false);
+    f.change({ [KEY]: [registered(false, false)] });
+    assert.equal(wait.hidden, true);
+    await f.search();
+    assert.equal(f.action(SECOND, "fastWait").hidden, true, "an unregistered search result has no bolt");
+});
+
 test("one header button opens search on any page and never adds a channel-area button", async (t) => {
     const f = fixture(t);
     await f.open();
@@ -195,6 +268,183 @@ test("one header button opens search on any page and never adds a channel-area b
     assert.equal(f.w.document.querySelectorAll("#" + ID).length, 1);
     assert.equal(f.action(SECOND).closest("li").querySelector("img")?.src, channel(SECOND).channelImageUrl);
 });
+test("the current channel uses verified route details and ignores clicks after navigation", async (t) => {
+    const f = fixture(t);
+    f.setFetch(async () => ({ code: 200, content: channel() }));
+    f.navigate("/live/" + CHANNEL);
+    await f.open();
+    const current = () => f.panel().querySelector('section[aria-label="현재 채널"]');
+    await waitForCondition(() => current().querySelector('[data-action="notify"]'));
+    assert.equal(new URL(f.requests[0].url).pathname, "/service/v1/channels/" + CHANNEL);
+    assert.match(current().textContent, /현재 채널/);
+    const toggle = current().querySelector('[data-action="notify"]');
+    toggle.click();
+    assert.equal(f.sent.length, 0);
+    f.trustedClick(toggle);
+    assert.equal(f.sent[0].channel.channelId, CHANNEL);
+    assert.equal(toggle.getAttribute("aria-pressed"), "true");
+    f.w.history.replaceState({}, "", "/" + SECOND + "/videos");
+    f.trustedClick(toggle);
+    assert.equal(f.sent.length, 1, "a changed location rejects the old row before the route listener runs");
+    f.w.dispatchEvent(new f.w.Event("cheese-spanner:routechange"));
+    await f.open();
+    await waitForCondition(() => current().textContent.includes("확인하지 못"));
+    assert.equal(current().querySelector("button"), null, "mismatched details cannot arm the current row");
+});
+
+test("a late channel detail response cannot populate a reopened panel on a different channel", async (t) => {
+    const f = fixture(t);
+    const replies = [];
+    f.setFetch(() => new Promise((resolve) => replies.push(resolve)));
+    f.navigate("/" + CHANNEL + "/about");
+    await f.open();
+    f.navigate("/" + SECOND + "/videos");
+    assert.equal(f.requests[0].signal.aborted, true);
+    await f.open();
+    replies[1]({ code: 200, content: channel(SECOND) });
+    await waitForCondition(() => f.action(SECOND));
+    replies[0]({ code: 200, content: channel() });
+    await new Promise(setImmediate);
+    assert.equal(f.action(), null);
+    assert.ok(f.action(SECOND));
+    f.navigate("/live/" + CHANNEL + "/chat");
+    await f.open();
+    assert.equal(f.requests.length, 2, "unrelated subroutes do not request a current channel");
+});
+
+test("following channels load only on explicit selection or refresh, filter locally and reuse the action writer", async (t) => {
+    const f = fixture(t);
+    const rows = Array.from({ length: 70 }, (_, i) => ({
+        channel: { ...channel((i + 1).toString(16).padStart(32, "0")), channelName: "팔로잉 " + i },
+    }));
+    const invalid = { channel: { ...channel(), channelId: [CHANNEL] } };
+    f.setFetch(async () => ({ code: 200, content: { followingList: [invalid, ...rows] } }));
+    await f.open();
+    const mode = () => f.panel().querySelector(".bcls-modes button:last-child");
+    mode().click();
+    assert.equal(f.requests.length, 0);
+    f.trustedClick(mode());
+    await waitForCondition(() => f.panel().querySelectorAll(".bcls-list:last-of-type li").length >= 32);
+    assert.equal(f.requests.length, 1);
+    assert.equal(new URL(f.requests[0].url).pathname, "/service/v1/channels/followings");
+    const more = [...f.panel().querySelectorAll("button")].find((el) => el.textContent === "더 보기");
+    assert.equal(more.hidden, false);
+    more.focus();
+    more.click();
+    assert.equal(more.hidden, false);
+    assert.equal(f.w.document.activeElement, f.action(rows[32].channel.channelId).closest("li"));
+    more.focus();
+    more.click();
+    assert.equal(more.hidden, true);
+    assert.equal(f.w.document.activeElement, f.action(rows[64].channel.channelId).closest("li"));
+    const last = rows.at(-1).channel;
+    assert.ok(f.action(last.channelId));
+    f.type(last.channelName);
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.action(rows[0].channel.channelId), null);
+    f.action(last.channelId).click();
+    assert.equal(f.sent.length, 0);
+    f.trustedClick(f.action(last.channelId));
+    assert.equal(f.sent[0].kind, "set-notify");
+    f.type(rows[17].channel.channelName);
+    const retained = f.action(rows[17].channel.channelId);
+    f.type("");
+    assert.deepEqual(
+        Array.from(f.panel().querySelectorAll(".bcls-list:last-of-type .bcls-name"), (el) => el.textContent),
+        rows.slice(0, 32).map(({ channel }) => channel.channelName)
+    );
+    assert.equal(f.action(rows[17].channel.channelId), retained);
+    const submit = f.panel().querySelector("form button");
+    f.setFetch(async () => ({ code: 401 }));
+    f.trustedClick(submit);
+    await waitForCondition(() => f.panel().textContent.includes("로그인한 뒤"));
+    assert.equal(f.sent.length, 1);
+    f.setFetch(async () => ({ code: 200, content: { followingList: [] } }));
+    f.trustedClick(submit);
+    await waitForCondition(() => f.panel().textContent.includes("팔로잉한 채널이 없어요"));
+});
+
+test("space stays in the alert dialog without cancelling its default keyboard action", async (t) => {
+    const f = fixture(t);
+    await f.open();
+    const received = [];
+    f.w.document.addEventListener("keydown", (event) => received.push(event.code));
+    f.w.document.addEventListener("keyup", (event) => received.push(event.code));
+    const button = f.panel().querySelector(".bcls-modes button:last-child");
+    for (const target of [button, f.input()]) {
+        target.focus();
+        for (const type of ["keydown", "keyup"]) {
+            const event = new f.w.KeyboardEvent(type, { key: " ", code: "Space", bubbles: true, cancelable: true });
+            assert.equal(target.dispatchEvent(event), true);
+        }
+    }
+    button.dispatchEvent(new f.w.KeyboardEvent("keydown", { key: "Tab", code: "Tab", bubbles: true }));
+    assert.deepEqual(received, ["Tab"]);
+});
+
+test("switching away cancels following requests and unregistered channels stay disabled at the limit", async (t) => {
+    const f = fixture(t, {
+        channels: Array.from({ length: 32 }, (_, i) => ({
+            ...channel((i + 1).toString(16).padStart(32, "0")),
+            notify: true,
+        })),
+    });
+    await f.open();
+    let finish;
+    f.setFetch(
+        () =>
+            new Promise((resolve) => {
+                finish = resolve;
+            })
+    );
+    const [search, following] = f.panel().querySelectorAll(".bcls-modes button");
+    f.trustedClick(following);
+    const request = f.requests.at(-1);
+    f.trustedClick(search);
+    assert.equal(request.signal.aborted, true);
+    finish({ code: 200, content: { followingList: [{ channel: channel() }] } });
+    await new Promise(setImmediate);
+    assert.equal(f.action(), null);
+    f.setFetch(async () => searchResponse(channel()));
+    await f.search();
+    assert.equal(f.action().disabled, true);
+    assert.match(f.panel().textContent, /등록 한도 32개/);
+    assert.equal(f.sent.length, 0);
+});
+
+test("following lookup handles fetch rejection on tab switch and panel close, then allows retry", async (t) => {
+    const f = fixture(t);
+    await f.open();
+    f.setFetch(
+        (_url, { signal }) =>
+            new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }))
+    );
+    const [search, following] = f.panel().querySelectorAll(".bcls-modes button");
+    f.trustedClick(following);
+    const first = f.requests.at(-1);
+    f.trustedClick(search);
+    assert.equal(first.signal.aborted, true);
+    f.trustedClick(following);
+    const second = f.requests.at(-1);
+    assert.notEqual(first, second);
+    await new Promise(setImmediate);
+    assert.equal(f.panel().querySelector(":scope > .bcls-list").getAttribute("aria-busy"), "true");
+    f.trigger().click();
+    assert.equal(second.signal.aborted, true);
+    await new Promise(setImmediate);
+    assert.equal(f.panel(), null);
+
+    await f.open();
+    f.setFetch(async () => {
+        throw new Error("offline");
+    });
+    f.trustedClick(f.panel().querySelector(".bcls-modes button:last-child"));
+    await waitForCondition(() => f.panel().textContent.includes("팔로잉 목록을 불러오지 못했어요"));
+    f.setFetch(async () => ({ code: 200, content: { followingList: [{ channel: channel() }] } }));
+    f.trustedClick(f.panel().querySelector("form button"));
+    await waitForCondition(() => f.action());
+});
+
 test("registration removal deletes both channel actions and stays synchronized with search and settings", async (t) => {
     const saved = { ...channel(), notify: true, autoOpen: true };
     const other = { ...channel(SECOND), notify: true, autoOpen: false };
@@ -571,6 +821,11 @@ test("the header entry and panel use the shared theme and the shared bundled Pre
     const hint = f.panel().querySelector(".bcls-hint");
     const pressed = f.action(CHANNEL, "notify");
     const idle = f.action(CHANNEL, "autoOpen");
+    const selectedTab = f.panel().querySelector('.bcls-modes button[aria-pressed="true"]');
+    const selectedTabRule = cssBlocks(style.textContent).find(({ selector }) =>
+        selector.endsWith('.bcls-modes button[aria-pressed="true"]')
+    );
+    assert.match(selectedTabRule.declarations, /border-color:var\(--bct-brand-text\)/);
     assert.equal(pressed.getAttribute("aria-pressed"), "true");
     for (const [label, mark, expected] of [
         ["default dark", () => {}, ["#1c1d1f", "#ffffff", "#c9cedc", "#ffffff", "#00ffa326", "#ffffff", "#202224"]],
@@ -597,6 +852,8 @@ test("the header entry and panel use the shared theme and the shared bundled Pre
             expected,
             label
         );
+        assert.equal(value(selectedTab, "color"), value(root, "--bct-text"));
+        assert.equal(value(selectedTab, "background-color"), value(root, "--bct-brand-weak"));
         assert.equal(value(f.panel(), "box-shadow"), value(root, "--bct-shadow"), `${label} shares the popover shadow`);
     }
 });

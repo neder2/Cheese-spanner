@@ -3,7 +3,7 @@
     const root = (window.CheeseSpanner = window.CheeseSpanner || {});
     const model = root.multiviewModel;
     // Delay/quality choices are written through the worker's settings lock (settings restore boundary).
-    const { fetchJson, storageGet, settingsStoreSet, normalizeChzzkMediaUrl } = root.utils;
+    const { fetchJson, storageGet, settingsStoreSet, normalizeChzzkMediaUrl, isLiveAdBreakActive } = root.utils;
     const MEDIA_EVENTS = [
         "loadedmetadata",
         "durationchange",
@@ -36,32 +36,160 @@
     // 탐색 도중이나 완료 뒤 재생 진행을 바꿀 수 있는 알림이에요. 그 밖의 알림은 판정을 마무리하는 신호로만 써요.
     const PLAYBACK_CHANGES = { ratechange: "rate", play: "play", pause: "stop", waiting: "stop", seeking: "seek" };
     const PLAYBACK_ONLY_EVENTS = ["ratechange", "waiting"];
+    const SOLO_DEFAULT_VOLUME = 0.05;
 
     function create({ state, onChange: updatePlayerUi, onGeometry: positionCells, persistSession }) {
         const players = new Map();
+        const ownerDocument = document;
         let active = false,
             routeId = null,
             native = null,
             oldMedia = null;
-        let applyingSlotAudio = false,
+        let soloId = null,
+            soloMain = null,
+            applyingSlotAudio = false,
             saveQueue = Promise.resolve();
         function current(player) {
             return active && state.active && players.get(player.id) === player && !player.abort.signal.aborted;
         }
-        function captureAudio(player) {
+        // Session entries keep the mix before any temporary solo adjustments.
+        function effectiveMute(entry) {
+            return soloId ? entry.id !== soloId : entry.muted;
+        }
+        function effectiveVolume(entry) {
+            return entry.id === soloId && entry.volume === 0 ? SOLO_DEFAULT_VOLUME : entry.volume;
+        }
+        function ownsSoloVideo(player) {
+            const video = player?.video;
+            if (!video || players.get(player.id) !== player || player.abort.signal.aborted) return false;
+            if (!player.main) return true;
+            return (
+                video.isConnected &&
+                video === native?.querySelector("video.webplayer-internal-video") &&
+                (!soloMain ||
+                    (video === soloMain.video &&
+                        video.currentSrc === soloMain.currentSrc &&
+                        video.getAttribute("src") === soloMain.source &&
+                        video.srcObject === soloMain.stream))
+            );
+        }
+        function mainAdActive(video) {
+            return isLiveAdBreakActive() || Boolean(video?.closest(".pzp-pc--adbreak"));
+        }
+        function updateAudioControls() {
+            for (const player of players.values()) updatePlayerUi(player);
+        }
+        function applySolo(id) {
+            if (id && !soloMain) {
+                const video = players.get(routeId).video;
+                soloMain = {
+                    video,
+                    currentSrc: video.currentSrc,
+                    source: video.getAttribute("src"),
+                    stream: video.srcObject,
+                };
+            }
+            soloId = id;
+            const mixer = [];
+            for (const entry of state.channels) {
+                const player = players.get(entry.id);
+                if (ownsSoloVideo(player))
+                    mixer.push({ player, muted: effectiveMute(entry), volume: effectiveVolume(entry) });
+            }
+            applyingSlotAudio = true;
+            try {
+                // Mute first and set each level before making any player audible.
+                for (const { player, muted } of mixer) if (muted) setSoloField(player, "muted", true);
+                for (const { player, volume } of mixer) setSoloField(player, "volume", volume);
+                for (const { player, muted } of mixer) if (!muted) setSoloField(player, "muted", false);
+            } finally {
+                applyingSlotAudio = false;
+                if (!id) {
+                    globalThis.CheeseSpannerVolumeControls.finishTemporaryMainAudio(soloMain?.video);
+                    soloMain = null;
+                }
+            }
+            updateAudioControls();
+        }
+        function setSoloField(player, field, value) {
+            if (player.main) globalThis.CheeseSpannerVolumeControls.setTemporaryMainAudio(player.video, field, value);
+            else if (player.video[field] !== value) player.video[field] = value;
+        }
+        function clearSolo() {
+            if (!soloId) return;
+            // Capture a real mixer edit even if its queued volumechange has not run yet.
+            let changed = false;
+            for (const entry of state.channels) {
+                const player = players.get(entry.id);
+                if (!ownsSoloVideo(player)) continue;
+                const { video } = player;
+                if (video.muted !== effectiveMute(entry) && entry.muted !== video.muted) {
+                    entry.muted = video.muted;
+                    changed = true;
+                }
+                if (video.volume !== effectiveVolume(entry)) {
+                    entry.volume = video.volume;
+                    changed = true;
+                }
+            }
+            applySolo(null);
+            if (changed) persistSession();
+        }
+        function soloUnavailable(player) {
+            if (player && soloId === player.id) return "";
+            const main = players.get(routeId);
+            const video = player?.video;
+            if (
+                !player ||
+                !current(player) ||
+                model.channelFromUrl(location.href) !== routeId ||
+                !video?.isConnected ||
+                !ownsSoloVideo(main) ||
+                video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA ||
+                video.error ||
+                player.error ||
+                video.ended ||
+                (!player.main && !player.hls)
+            )
+                return "영상 연결 대기";
+            if (state.channels.length < 2) return "보조 방송을 추가하면 사용 가능";
+            if (mainAdActive(main.video)) return "광고가 끝난 뒤 사용 가능";
+            if (video.paused) return "이 방송을 먼저 재생하세요";
+            return "";
+        }
+        function toggleSolo(player) {
+            if (player && soloId === player.id) {
+                clearSolo();
+                return;
+            }
+            for (const member of players.values()) if (current(member) && member.video) captureAudio(member);
+            if (!soloUnavailable(player)) applySolo(player.id);
+        }
+        function captureAudio(player, event) {
             if (applyingSlotAudio) return;
             const entry = state.channels.find((item) => item.id === player.id);
             if (!entry || !player.video) return;
-            if (entry.volume === player.video.volume && entry.muted === player.video.muted) {
+            if (
+                effectiveVolume(entry) === player.video.volume &&
+                effectiveMute(entry) === player.video.muted &&
+                (!soloId || ownsSoloVideo(player))
+            ) {
                 updatePlayerUi(player);
+                return;
+            }
+            if (soloId) {
+                if (player.main && event) globalThis.CheeseSpannerVolumeControls.preserveManualVolumeEvent(event);
+                clearSolo();
                 return;
             }
             entry.volume = player.video.volume;
             entry.muted = player.video.muted;
             persistSession();
-            updatePlayerUi(player);
+            if (player.main) updateAudioControls();
+            else updatePlayerUi(player);
         }
         function transferSlotAudio(assignments) {
+            clearSolo();
             // Entries cache the sound of the occupied slot; take every source before changing any occupant.
             const sounds = new Map(
                 state.channels.map((entry) => {
@@ -423,6 +551,7 @@
         }
         function bindVideo(player, video) {
             if (player.video === video) return;
+            if (player.video && (player.main || soloId === player.id)) clearSolo();
             player.unbind?.();
             player.video = video;
             player.liveClock = null;
@@ -430,16 +559,24 @@
             player.pending = null;
             if (!video) return;
             const entry = state.channels.find((item) => item.id === player.id);
-            video.volume = entry.volume;
-            video.muted = entry.muted;
+            video.volume = effectiveVolume(entry);
+            video.muted = effectiveMute(entry);
             const onMedia = (event) => {
                 if (!current(player) || player.video !== video) return;
+                if (
+                    (player.main && event.type === "emptied") ||
+                    (soloId === player.id && ["emptied", "ended", "error", "pause"].includes(event.type))
+                )
+                    clearSolo();
                 notePlayback(player, event);
                 applyDelay(player, event.type, event);
                 if (event.type === "loadedmetadata" || event.type === "resize") positionCells();
             };
-            const onVolume = () => {
-                if (current(player)) captureAudio(player);
+            const onVolume = (event) => {
+                if (current(player)) captureAudio(player, event);
+            };
+            const onSource = () => {
+                if (current(player) && player.video === video && (player.main || soloId === player.id)) clearSolo();
             };
             const onPlayback = (event) => {
                 if (current(player) && player.video === video) notePlayback(player, event);
@@ -452,16 +589,19 @@
                 }
             };
             for (const type of MEDIA_EVENTS) video.addEventListener(type, onMedia);
-            video.addEventListener("volumechange", onVolume);
+            video.addEventListener("volumechange", onVolume, true);
+            video.addEventListener("loadstart", onSource);
             video.addEventListener("seeking", onSeeking);
             for (const type of PLAYBACK_ONLY_EVENTS) video.addEventListener(type, onPlayback);
             player.unbind = () => {
                 for (const type of MEDIA_EVENTS) video.removeEventListener(type, onMedia);
-                video.removeEventListener("volumechange", onVolume);
+                video.removeEventListener("volumechange", onVolume, true);
+                video.removeEventListener("loadstart", onSource);
                 video.removeEventListener("seeking", onSeeking);
                 for (const type of PLAYBACK_ONLY_EVENTS) video.removeEventListener(type, onPlayback);
             };
             applyDelay(player);
+            if (player.main) for (const item of players.values()) updatePlayerUi(item);
         }
         async function play(player) {
             const video = player.video;
@@ -476,6 +616,7 @@
             if (!current(player) || player.video !== video || player.playRequest !== request) return;
             player.playRequest = null;
             player.error = error;
+            if (error && soloId === player.id) clearSolo();
             updatePlayerUi(player);
         }
         function togglePlay(player) {
@@ -547,6 +688,7 @@
                     });
                     hls.on(events.ERROR, (_event, data) => {
                         if (!data?.fatal || !current(player)) return;
+                        if (soloId === player.id) clearSolo();
                         player.playRequest = null;
                         player.error = "재생 실패. ‘재생 재시도’ 선택.";
                         player.status = "unsupported";
@@ -567,6 +709,7 @@
             }
         }
         function dispose(player) {
+            if (player.main || soloId === player.id) clearSolo();
             player.abort.abort();
             player.unbind?.();
             player.hls?.destroy();
@@ -614,6 +757,7 @@
         function syncNative(node = native) {
             native = node;
             const player = players.get(routeId);
+            if (soloId && (!ownsSoloVideo(player) || mainAdActive(player.video))) clearSolo();
             if (!player?.metaReady || !native?.isConnected) return;
             const video = native.querySelector("video.webplayer-internal-video");
             if (!video || (oldMedia?.video === video && oldMedia.src === video.currentSrc)) return;
@@ -640,21 +784,32 @@
             }
         }
 
+        function onVisibilityChange() {
+            if (ownerDocument.hidden) clearSolo();
+        }
         function reconcile(mainId, node) {
-            if (!active) chrome.storage?.onChanged?.addListener(storageChanged);
+            if (!active) {
+                chrome.storage?.onChanged?.addListener(storageChanged);
+                ownerDocument.addEventListener("visibilitychange", onVisibilityChange);
+            }
             active = true;
             routeId = mainId;
             native = node;
             ensurePlayers();
         }
         function prepareRoute() {
-            for (const player of players.values()) if (current(player) && player.video) captureAudio(player);
+            const ownsMainMix = !soloId || ownsSoloVideo(players.get(routeId));
+            clearSolo();
+            for (const player of players.values())
+                if (current(player) && player.video && (!player.main || ownsMainMix)) captureAudio(player);
             const video = players.get(routeId)?.video;
             oldMedia = video ? { video, src: video.currentSrc } : null;
         }
         function clear(clearMediaGuard) {
+            clearSolo();
             active = false;
             chrome.storage?.onChanged?.removeListener(storageChanged);
+            ownerDocument.removeEventListener("visibilitychange", onVisibilityChange);
             for (const player of [...players.values()]) dispose(player);
             native = null;
             if (clearMediaGuard) oldMedia = null;
@@ -666,6 +821,12 @@
                 return players.size;
             },
             current,
+            get soloId() {
+                return soloId;
+            },
+            soloUnavailable,
+            toggleSolo,
+            clearSolo,
             reconcile,
             syncNative,
             prepareRoute,

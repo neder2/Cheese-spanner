@@ -171,6 +171,7 @@ function setup(
     };
     w.HTMLMediaElement.prototype.load = function () {};
     const evalFile = (file) => w.eval(fs.readFileSync(path.join(repo, file), "utf8"));
+    evalFile("shared/chatMultiview.js");
     evalFile("shared/settings.js");
     evalFile("shared/data.js");
     evalFile("content.js");
@@ -251,6 +252,7 @@ function setup(
     w.Hls = Hls;
     if (savedSession) w.sessionStorage.setItem("betterChzzkMultiviewSession", JSON.stringify(savedSession));
     evalFile("shared/liveTiming.js");
+    evalFile("shared/volumeControls.js");
     evalFile("features/liveMultiview/model.js");
     for (const name of ["view", "playback", "layoutControls", "settingsPanel"])
         evalFile(`features/liveMultiview/${name}.js`);
@@ -5937,4 +5939,564 @@ test("multiview styles take theme colors, radii, shadow and states from the shar
     assert.match(cssRule(css, "#cheese-spanner-multiview .bcmv-controls button::after"), /border-radius:14px/);
     for (const [, value] of css.matchAll(/box-shadow:([^;}]*)/g))
         assert.match(value, /^(?:var\(--bct-shadow\)|none)$/, `shadow ${value}`);
+});
+
+test("incognito live panels offer tab layout controls without profile preset actions", async (t) => {
+    const h = setup(t);
+    h.w.chrome.extension = { inIncognitoContext: true };
+    await h.start();
+    const panel = h.w.document.querySelector(".bcmv-panel");
+    assert.ok(panel.querySelector(".bcmv-layout-toggle"));
+    assert.equal(panel.querySelector('[data-action^="preset-"]'), null);
+});
+
+test("an explicit local preset lists candidates without a media request; one selection adds just one muted stream", async (t) => {
+    const h = setup(t);
+    const d = h.w.document;
+    const slots = [
+        { id: A, name: "메인" },
+        { id: B, name: "보조" },
+        { id: C, name: "다음" },
+    ];
+    const commands = [];
+    let saved = slots;
+    let holdRead = false;
+    let finishRead;
+    const sent = h.w.chrome.runtime.sendMessage;
+    h.w.chrome.runtime.sendMessage = (message, callback) => {
+        if (message.type !== "cheese-spanner:live-multiview-preset") return sent(message, callback);
+        commands.push(structuredClone(message));
+        if (holdRead) {
+            finishRead = callback;
+            return;
+        }
+        if (message.action === "save") saved = structuredClone(message.channels);
+        if (message.action === "delete" && !saved) {
+            queueMicrotask(() => callback({ ok: false, conflict: true }));
+            return;
+        }
+        if (message.action === "delete") saved = null;
+        queueMicrotask(() => callback({ ok: true, saved }));
+    };
+    const button = (action) => d.querySelector('[data-action="preset-' + action + '"]');
+    const click = (action) => h.trustedClick(button(action));
+    await h.start();
+    assert.deepEqual(commands, [], "mount is not a preset read");
+    const mediaCount = h.instances.length;
+    const requests = h.requests.length;
+    const session = h.w.sessionStorage.getItem("betterChzzkMultiviewSession");
+    button("open").click();
+    assert.equal(commands.length, 0, "synthetic DOM clicks do not access the profile preset");
+    click("open");
+    await waitForCondition(() => button("add"));
+    const add = [...d.querySelectorAll('[data-action="preset-add"]')];
+    assert.equal(add[0].disabled, true);
+    assert.equal(h.instances.length, mediaCount);
+    assert.equal(h.requests.length, requests);
+    assert.equal(h.w.sessionStorage.getItem("betterChzzkMultiviewSession"), session);
+    assert.deepEqual(
+        commands.map((row) => row.action),
+        ["list"]
+    );
+    const leakedKeys = [];
+    for (const type of ["keydown", "keyup"]) {
+        d.addEventListener(type, (event) => leakedKeys.push(event.type), { once: true });
+        const key = new h.w.KeyboardEvent(type, { key: " ", bubbles: true, cancelable: true });
+        assert.equal(add[1].dispatchEvent(key), true, "native button activation remains available");
+    }
+    assert.deepEqual(leakedKeys, []);
+    h.trustedClick(add[1]);
+    await tick();
+    assert.equal(d.activeElement.getAttribute("aria-label"), "다음 음소거로 추가");
+    assert.equal(d.querySelectorAll('[data-action="preset-add"]').length, 3);
+    let current = JSON.parse(h.w.sessionStorage.getItem("betterChzzkMultiviewSession"));
+    assert.deepEqual(
+        current.channels.map((c) => c.id),
+        [A, B]
+    );
+    assert.equal(current.channels[1].muted, true);
+    assert.equal(commands.length, 1, "adding or editing a tab never automatically saves its composition");
+
+    click("save");
+    await waitForCondition(() => button("confirm"));
+    assert.equal(commands.at(-1).action, "list");
+    click("cancel");
+    assert.deepEqual(saved, slots);
+    click("save");
+    await waitForCondition(() => button("confirm"));
+    click("confirm");
+    await waitForCondition(() => commands.at(-1).action === "save" && button("delete"));
+    assert.deepEqual(commands.at(-1).expected, slots);
+    assert.deepEqual(
+        saved.map((c) => c.id),
+        [A, B]
+    );
+    assert(saved.every((c) => Object.keys(c).sort().join(",") === "id,name"));
+    click("delete");
+    click("cancel");
+    assert(saved);
+    click("delete");
+    const competing = saved;
+    saved = null;
+    button("confirm").focus();
+    click("confirm");
+    await waitForCondition(() => d.activeElement === button("open"));
+    assert.match(d.querySelector(".bcmv-preset [role=status]").textContent, /다른 탭/);
+    saved = competing;
+    click("open");
+    await waitForCondition(() => button("delete"));
+    click("delete");
+    click("confirm");
+    await waitForCondition(
+        () => !saved && d.querySelector(".bcmv-preset [role=status]").textContent === "저장 목록 삭제 완료."
+    );
+    current = JSON.parse(h.w.sessionStorage.getItem("betterChzzkMultiviewSession"));
+    assert.deepEqual(
+        current.channels.map((c) => c.id),
+        [A, B]
+    );
+
+    holdRead = true;
+    const before = commands.length;
+    click("save");
+    h.click("close-panel");
+    finishRead({ ok: true, saved: null });
+    await tick();
+    assert.equal(commands.length, before + 1, "a late read after closing cannot issue a save");
+});
+
+test("video panel selects only secondary chats, preserves existing cells and opens chat only after confirmation", async (t) => {
+    const key = "betterchzzk:chat-multiview:v1";
+    const occupied = ["c", "d", "e"].map((c) => ({ channelId: c.repeat(32), channelName: c }));
+    const h = setup(t);
+    const model = h.w.CheeseSpannerChatMultiview;
+    const old = { ...JSON.parse(JSON.stringify(model.DEFAULT_CONFIG)), channels: occupied, scale: 120 };
+    h.storage[key] = old;
+    h.evalFile("features/chatMultiview.js");
+    h.setOptions({ chatMultiviewEnabled: true });
+    await h.start();
+    await h.add(B, { keepPanelOpen: true });
+    await h.add(C, { keepPanelOpen: true });
+    const other = "f".repeat(32);
+    await h.add(other, { keepPanelOpen: true });
+    const d = h.w.document;
+    const button = (action) => d.querySelector('[data-action="preset-' + action + '"]');
+    const cells = () => [...d.querySelectorAll("#cheese-spanner-chat-multiview-panel iframe")];
+    const before = h.w.sessionStorage.getItem("betterChzzkMultiviewSession");
+    const requests = h.requests.length;
+    h.trustedClick(button("chat"));
+    const choices = [...d.querySelectorAll('[data-action="preset-chat-select"]')];
+    assert.equal(choices.length, 3, "main is not a candidate");
+    assert(choices[1].disabled, "existing chat stays in place");
+    choices[0].click();
+    assert(button("chat-confirm").disabled, "untrusted selection cannot edit chat");
+    h.trustedClick(choices[0]);
+    assert(choices[2].disabled, "only one vacancy");
+    assert.equal(cells().length, 0);
+    assert.equal(h.requests.length, requests);
+    assert.deepEqual(h.storage[key], old);
+    h.trustedClick(button("chat-confirm"));
+    await waitForCondition(() => cells().length === 4);
+    assert.deepEqual(
+        h.storage[key].channels.map((c) => c.channelId),
+        [C, "d".repeat(32), "e".repeat(32), B]
+    );
+    assert.equal(h.storage[key].scale, 120);
+    assert.deepEqual(
+        cells().map((frame) => frame.src),
+        h.storage[key].channels.map((c) => "https://chzzk.naver.com/live/" + c.channelId + "/chat")
+    );
+    assert.equal(h.w.sessionStorage.getItem("betterChzzkMultiviewSession"), before);
+    assert.equal(h.requests.length, requests);
+    h.w.dispatchEvent(new h.w.Event("pagehide"));
+});
+
+test("a full live layout can inspect a profile list but cannot add another channel", async (t) => {
+    const h = setup(t);
+    await h.start();
+    for (const id of [B, C, "d".repeat(32), "e".repeat(32), "f".repeat(32)]) await h.add(id, { keepPanelOpen: true });
+    const d = h.w.document;
+    const before = h.w.sessionStorage.getItem("betterChzzkMultiviewSession");
+    const other = "0".repeat(32);
+    h.w.CheeseSpanner.utils.runtimeSendMessage = async () => ({ ok: true, saved: [{ id: other, name: "다른 방송" }] });
+    const net = h.requests.length;
+    h.trustedClick(d.querySelector('[data-action="preset-open"]'));
+    await waitForCondition(() => d.querySelector('[data-action="preset-add"]'));
+    const add = d.querySelector('[data-action="preset-add"]');
+    assert.equal(add.textContent, "빈 자리 없음");
+    assert.equal(add.disabled, true);
+    h.trustedClick(add);
+    assert.equal(h.requests.length, net);
+    assert.equal(h.w.sessionStorage.getItem("betterChzzkMultiviewSession"), before);
+});
+
+test("restoring the last removed auxiliary's mix requires its own explicit action in this tab", async (t) => {
+    const h = setup(t);
+    const d = h.w.document;
+    const video = (id) => d.querySelector(`[data-bcmv-channel="${id}"] video`);
+    const control = (action, id) => d.querySelector(`[data-action="${action}"]${id ? `[data-channel="${id}"]` : ""}`);
+    const session = () => JSON.parse(h.w.sessionStorage.getItem("betterChzzkMultiviewSession"));
+    function openAdd() {
+        if (d.querySelector(".bcmv-panel").hidden) h.click("controls");
+        if (!d.querySelector('input[name="liveUrl"]')) h.click("add");
+    }
+    await h.start();
+    await h.add(B);
+    await h.add(C);
+    const main = d.querySelector(".webplayer-internal-video");
+    const other = video(C);
+    const mainMix = [main.volume, main.muted, main.currentTime, main.paused];
+    const otherMix = [other.volume, other.muted, other.currentTime, other.paused];
+
+    for (const muted of [false, true]) {
+        const removed = video(B);
+        removed.volume = 0.46;
+        removed.muted = muted;
+        removed.dispatchEvent(new h.w.Event("volumechange"));
+        h.trustedClick(control("remove", B));
+        assert.equal(
+            session().channels.some((entry) => entry.id === B),
+            false
+        );
+        openAdd();
+        const restore = control("restore-audio");
+        assert.ok(restore);
+        assert.match(restore.textContent, /채널 b.*이전 소리.*46%/);
+        assert.equal(restore.textContent.includes("음소거"), muted);
+        const count = h.requests.length;
+        restore.click();
+        assert.equal(h.requests.length, count);
+        assert.equal(video(B), null);
+        h.trustedClick(restore);
+        await tick();
+        assert.deepEqual([video(B).volume, video(B).muted], [0.46, muted]);
+        assert.deepEqual([main.volume, main.muted, main.currentTime, main.paused], mainMix);
+        assert.deepEqual([other.volume, other.muted, other.currentTime, other.paused], otherMix);
+        assert.equal(h.requests.filter((request) => request.id === B).length, muted ? 3 : 2);
+        assert.deepEqual(h.writes, []);
+        assert.equal(h.w.localStorage.length, 0);
+    }
+
+    h.trustedClick(control("remove", B));
+    const fresh = setup(t, { savedSession: session() });
+    await tick();
+    fresh.click("controls");
+    fresh.click("add");
+    assert.equal(fresh.w.document.querySelector('[data-action="restore-audio"]'), null);
+    await h.add(B);
+    assert.deepEqual([video(B).volume, video(B).muted], [0.3, true]);
+    openAdd();
+    assert.equal(control("restore-audio"), null);
+});
+
+test("removal sound expires and cannot follow a route change or a disabled multiview", async (t) => {
+    const h = setup(t);
+    const d = h.w.document;
+    const restore = () => d.querySelector('[data-action="restore-audio"]');
+    async function removeAndOpen() {
+        await h.add(B);
+        h.trustedClick(d.querySelector(`[data-action="remove"][data-channel="${B}"]`));
+        if (d.querySelector(".bcmv-panel").hidden) h.click("controls");
+        h.click("add");
+        assert.ok(restore());
+    }
+    await h.start();
+    await removeAndOpen();
+    const before = h.requests.length;
+    const now = h.w.Date.now;
+    h.w.Date.now = () => now() + 300001;
+    h.trustedClick(restore());
+    assert.equal(restore(), null);
+    assert.equal(h.requests.length, before);
+    h.w.Date.now = now;
+    await removeAndOpen();
+    const oldButton = restore();
+    h.navigate(C);
+    await tick();
+    h.trustedClick(oldButton);
+    assert.equal(d.querySelector(`[data-bcmv-channel="${B}"]`), null);
+    await removeAndOpen();
+    h.configure(false);
+    h.configure(true);
+    await tick();
+    h.click("controls");
+    h.click("add");
+    assert.equal(restore(), null);
+});
+
+test("only the latest explicitly removed live auxiliary is offered, and stopping or leaving clears it", async (t) => {
+    const h = setup(t);
+    const d = h.w.document;
+    const restore = () => d.querySelector('[data-action="restore-audio"]');
+    const remove = (id) => h.trustedClick(d.querySelector(`[data-action="remove"][data-channel="${id}"]`));
+    function openAdd() {
+        if (d.querySelector(".bcmv-panel").hidden) h.click("controls");
+        if (!d.querySelector('input[name="liveUrl"]')) h.click("add");
+    }
+    await h.start();
+    await h.add(B);
+    await h.add(C);
+    remove(B);
+    openAdd();
+    const old = restore();
+    remove(C);
+    openAdd();
+    assert.equal(restore().dataset.channel, C);
+    h.trustedClick(old);
+    assert.ok(!d.querySelector(`video[data-channel="${B}"]`));
+    d.querySelector("#cheese-spanner-multiview-launcher").click();
+    await h.start();
+    openAdd();
+    assert.equal(restore(), null);
+
+    await h.add(B);
+    remove(B);
+    openAdd();
+    assert.ok(restore());
+    h.w.dispatchEvent(new h.w.PageTransitionEvent("pagehide", { persisted: true }));
+    assert.equal(restore(), null);
+    await h.add(C);
+    h.click("remove", C);
+    openAdd();
+    assert.equal(restore(), null, "a synthetic removal never prepares an audible re-add action");
+});
+
+async function openSoloFixture(t) {
+    const mix = [
+        { id: A, volume: 0.72, muted: false },
+        { id: B, volume: 0.24, muted: false },
+        { id: C, volume: 0.48, muted: true },
+    ];
+    const h = setup(t, { savedSession: { version: 1, active: true, channels: mix } });
+    await tick();
+    const d = h.w.document;
+    const media = (id) =>
+        id === A ? d.querySelector(".webplayer-internal-video") : d.querySelector(`[data-bcmv-channel="${id}"] video`);
+    const control = (action, id) =>
+        d.querySelector(`.bcmv-panel [data-action="${action}"]${id ? `[data-channel="${id}"]` : ""}`);
+    const button = (id) => {
+        if (d.querySelector(".bcmv-panel").hidden) h.click("controls");
+        return control("solo-audio", id);
+    };
+    const ordinary = () => JSON.parse(h.w.sessionStorage.getItem("betterChzzkMultiviewSession")).channels;
+    const solo = (id) => h.trustedClick(button(id));
+    return { h, d, mix, media, control, button, solo, ordinary };
+}
+
+test("live solo changes the native mixer and uses 5% only at zero volume despite delayed volumechange", async (t) => {
+    const { h, media, button, solo, ordinary } = await openSoloFixture(t);
+    const audio = () => [A, B, C].map((id) => [media(id).muted, media(id).volume]);
+    for (const id of [A, B, C]) {
+        const video = media(id);
+        for (const field of ["muted", "volume"]) {
+            let current = video[field];
+            Object.defineProperty(video, field, {
+                get: () => current,
+                set(value) {
+                    if (current === value) return;
+                    current = value;
+                    h.w.setTimeout(() => video.dispatchEvent(new h.w.Event("volumechange")), 0);
+                },
+            });
+        }
+    }
+    const savedAudio = [];
+    media(A).addEventListener("volumechange", () => savedAudio.push([media(A).muted, media(A).volume]));
+    const focus = button(B);
+    assert.equal(focus.disabled, false, "audible main needs no compressor connection");
+    focus.click();
+    assert.deepEqual(audio(), [
+        [false, 0.72],
+        [false, 0.24],
+        [true, 0.48],
+    ]);
+    for (const { muted, volume } of [
+        { muted: true, volume: 0 },
+        { muted: false, volume: 0 },
+        { muted: true, volume: 0.24 },
+    ]) {
+        media(B).muted = muted;
+        media(B).volume = volume;
+        await tick();
+        const before = ordinary();
+        assert.equal(focus.disabled, false);
+        solo(B);
+        await tick();
+        assert.equal(focus.getAttribute("aria-pressed"), "true");
+        assert.deepEqual(audio(), [
+            [true, 0.72],
+            [false, volume || 0.05],
+            [true, 0.48],
+        ]);
+        assert.deepEqual(ordinary(), before);
+        media(A).dispatchEvent(new h.w.Event("volumechange"));
+        assert.deepEqual(savedAudio, [], "late media notifications cannot leak a temporary preference");
+        solo(B);
+        await tick();
+        assert.equal(focus.getAttribute("aria-pressed"), "false");
+        assert.deepEqual(audio(), [
+            [false, 0.72],
+            [muted, volume],
+            [true, 0.48],
+        ]);
+        assert.deepEqual(ordinary(), before);
+    }
+
+    assert.deepEqual(savedAudio, [], "solo and restoration never reach the native preference writer");
+    media(A).volume = 0;
+    media(A).muted = false;
+    await tick();
+    const before = ordinary();
+    solo(A);
+    await tick();
+    assert.deepEqual(audio(), [
+        [false, 0.05],
+        [true, 0.24],
+        [true, 0.48],
+    ]);
+    solo(A);
+    await tick();
+    assert.deepEqual(audio(), [
+        [false, 0],
+        [true, 0.24],
+        [true, 0.48],
+    ]);
+    assert.deepEqual(ordinary(), before);
+    assert.deepEqual(savedAudio, [[false, 0]], "manual volume reached the writer, the temporary 5% did not");
+    solo(B);
+    await tick();
+    media(A).volume = 0.45;
+    await tick();
+    assert.deepEqual(savedAudio.at(-1), [false, 0.45], "manual edit saves its ordinary mute setting");
+});
+
+test("live solo switches targets and restores the ordinary mix of a removed auxiliary", async (t) => {
+    const { h, media, button, solo, ordinary, control } = await openSoloFixture(t);
+    media(C).muted = false;
+    media(C).dispatchEvent(new h.w.Event("volumechange"));
+    const original = ordinary();
+    solo(B);
+    assert.equal(media(A).muted, true);
+    assert.equal(media(C).muted, true);
+    solo(C);
+    assert.equal(media(A).muted, true);
+    assert.equal(media(B).muted, true);
+    assert.equal(media(C).muted, false);
+    assert.deepEqual(ordinary(), original);
+    media(A).volume = 0.35;
+    media(A).dispatchEvent(new h.w.Event("volumechange"));
+    assert.equal(button(C).getAttribute("aria-pressed"), "false");
+    assert.equal(media(A).volume, 0.35);
+    assert.equal(media(A).muted, false);
+    assert.equal(media(B).muted, false);
+    const edited = ordinary();
+    solo(B);
+    h.trustedClick(control("remove", C));
+    assert.equal(button(B).getAttribute("aria-pressed"), "true");
+    h.click("add");
+    const restore = control("restore-audio");
+    assert(restore);
+    assert.match(restore.textContent, /48%/);
+    assert.doesNotMatch(restore.textContent, /음소거/);
+    h.trustedClick(restore);
+    await tick();
+    assert.equal(media(C).muted, true, "the re-added channel stays muted during solo");
+    assert.equal(button(B).getAttribute("aria-pressed"), "true");
+    solo(B);
+    assert.equal(media(C).muted, false);
+    assert.deepEqual(
+        ordinary().map((entry) => [entry.id, entry.volume, entry.muted]),
+        edited.map((entry) => [entry.id, entry.volume, entry.muted])
+    );
+    solo(B);
+    h.w.dispatchEvent(new h.w.Event("pagehide"));
+    assert.equal(button(B).getAttribute("aria-pressed"), "false");
+    assert.equal(media(A).muted, false);
+    assert.equal(media(C).muted, false);
+});
+
+test("re-adding an ordinary muted or unavailable auxiliary keeps the selected broadcast playing alone", async (t) => {
+    const { h, media, button, solo, control, ordinary } = await openSoloFixture(t);
+    const storedMix = () => ordinary().map(({ id, volume, muted }) => [id, volume, muted]);
+    const initial = storedMix();
+    solo(A);
+    for (const available of [true, false]) {
+        h.trustedClick(control("remove", C));
+        h.click("add");
+        if (!available) h.w.Hls.isSupported = () => false;
+        h.trustedClick(control("restore-audio"));
+        await tick();
+        assert.equal(button(A).getAttribute("aria-pressed"), "true");
+        assert.equal(media(B).muted, true);
+        assert.equal(media(C).muted, true);
+        assert.deepEqual(storedMix(), initial);
+        if (!available)
+            assert.match(
+                button(C).closest(".bcmv-stream").querySelector("[data-bcmv-status]").textContent,
+                /이 환경에서는 보조 방송 재생 미지원/
+            );
+    }
+    solo(A);
+    assert.equal(media(B).muted, false);
+    assert.equal(media(C).muted, true);
+});
+
+test("lifecycle and explicit volume edits cancel tab audio focus without transferring a held mute to another slot", async (t) => {
+    const { h, media, button, solo, ordinary } = await openSoloFixture(t);
+    const original = ordinary();
+    const native = media(A),
+        aux = media(B);
+    solo(A);
+    assert.equal(aux.muted, true);
+    const d = h.w.document;
+    const volumeButton = d.querySelector(`.bcmv-controls [data-action="mute"][data-channel="${B}"]`);
+    h.trustedClick(volumeButton);
+    assert.equal(button(A).getAttribute("aria-pressed"), "false");
+    assert.equal(aux.muted, false);
+    assert.deepEqual(ordinary(), original);
+    solo(B);
+    native.setAttribute("src", "blob:replacement");
+    native.volume = 0.13;
+    native.dispatchEvent(new h.w.Event("loadstart"));
+    assert.equal(button(B).getAttribute("aria-pressed"), "false");
+    assert.deepEqual([native.muted, native.volume], [true, 0.13], "the old mix is not applied to a new source");
+    assert.deepEqual(ordinary(), original);
+    native.removeAttribute("src");
+    native.muted = false;
+    native.volume = 0.72;
+    native.dispatchEvent(new h.w.Event("volumechange"));
+    solo(A);
+    const replacement = native.cloneNode(true);
+    native.replaceWith(replacement);
+    await tick();
+    assert.equal(button(A).getAttribute("aria-pressed"), "false");
+    assert.equal(aux.muted, false);
+    solo(B);
+    assert.equal(replacement.muted, true);
+    h.configure(false);
+    assert.equal(replacement.muted, false);
+    assert.equal(aux.muted, false);
+    assert.deepEqual(ordinary(), original);
+    h.configure(true);
+    await tick();
+    assert.equal(button(A).getAttribute("aria-pressed"), "false");
+    assert.equal(media(B).muted, false);
+    assert.deepEqual(ordinary(), original);
+    solo(B);
+    Object.defineProperty(d, "hidden", { configurable: true, value: true });
+    d.dispatchEvent(new h.w.Event("visibilitychange"));
+    assert.equal(button(B).getAttribute("aria-pressed"), "false");
+    assert.equal(media(A).muted, false);
+    Object.defineProperty(d, "hidden", { configurable: true, value: false });
+    media(A).closest(".pzp-pc").classList.add("pzp-pc--adbreak");
+    await tick();
+    solo(B);
+    assert.equal(button(B).getAttribute("aria-pressed"), "false");
+    assert.equal(media(A).muted, false);
+    media(A).closest(".pzp-pc").classList.remove("pzp-pc--adbreak");
+    solo(A);
+    h.navigate(B);
+    await tick();
+    assert.equal(button(B).getAttribute("aria-pressed"), "false");
+    assert(ordinary().filter((entry) => !entry.muted).length >= 1);
 });

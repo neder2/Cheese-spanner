@@ -285,6 +285,157 @@ function delayedWatchHistory(seconds) {
     };
 }
 
+test("an in-flight calendar or stats walk restarts at the refreshed first page after a replay is removed", async (t) => {
+    for (const kind of ["calendar", "stats"]) {
+        await t.test(kind, async (t) => {
+            const now = Date.parse("2026-07-20T12:00:00+09:00");
+            const clock = { now };
+            const videos = Array.from({ length: 32 }, (_, i) => ({
+                videoNo: 300 - i,
+                videoType: "REPLAY",
+                duration: i === 30 ? 7200 : 1800,
+                liveOpenDate: kstText(now - (i + 1) * 3 * HOUR_MS),
+                publishDate: kstText(now - (i + 1) * 3 * HOUR_MS + 2 * HOUR_MS),
+            }));
+            const loadingDetail = Promise.withResolvers();
+            const detail = Promise.withResolvers();
+            let rows = [{ ...videos[0], liveOpenDate: undefined }, ...videos.slice(1)];
+            const f = fixture({
+                clock,
+                fetchJson: async (href) => {
+                    const url = new URL(href);
+                    if (url.pathname.endsWith("/videos/300")) {
+                        loadingDetail.resolve();
+                        return detail.promise;
+                    }
+                    const page = Number(url.searchParams.get("page"));
+                    return { content: { data: rows.slice(page * 30, (page + 1) * 30), last: page === 1 } };
+                },
+            });
+            t.after(() => f.dom.window.close());
+            const repo = f.window.CheeseSpanner.monthlyBroadcastRepository.createRepository({
+                fetchJson: f.window.CheeseSpanner.utils.fetchJson,
+            });
+            await repo.fetchVideoPageCached(CHANNEL, 0);
+            clock.now += 10 * 60000 - 1;
+            const compute = () =>
+                kind === "calendar"
+                    ? repo.calculateCalendarMonth(CHANNEL, 2026, 7, { maxCalendarPages: 3 })
+                    : repo.calculateStats(CHANNEL, {
+                          windowDays: 30,
+                          maxPages: 3,
+                          maxCalendarPages: 3,
+                          calendarEnabled: true,
+                      });
+            const inFlight = compute();
+            await loadingDetail.promise;
+            rows = videos.slice(1);
+            clock.now += 2;
+            await repo.fetchVideoPageCached(CHANNEL, 0);
+            detail.resolve({ content: videos[0] });
+            const outcome = await inFlight;
+            const month = kind === "stats" ? outcome.month : outcome;
+            const ids = Object.values(month.startKeyIndex).map((start) => Number(start.videoNo));
+            assert.deepEqual(
+                ids.sort((a, b) => b - a),
+                rows.map((row) => row.videoNo)
+            );
+            assert.equal(month.partial, false);
+            const expectedSeconds = rows.reduce((sum, row) => sum + row.duration, 0);
+            assert.equal(
+                Object.values(month.dailySeconds).reduce((sum, n) => sum + n, 0),
+                expectedSeconds
+            );
+            if (kind === "stats") assert.equal(outcome.totalSeconds, expectedSeconds);
+        });
+    }
+});
+
+test("a single monthly walk finishes after the page TTL without restarting its unchanged list", async (t) => {
+    const now = Date.parse("2026-07-20T12:00:00+09:00");
+    const clock = { now };
+    const video = {
+        videoNo: 300,
+        videoType: "REPLAY",
+        duration: 3600,
+        liveOpenDate: kstText(now - 2 * HOUR_MS),
+        publishDate: kstText(now - HOUR_MS),
+    };
+    const pages = [];
+    const f = fixture({
+        clock,
+        fetchJson: async (href) => {
+            const url = new URL(href);
+            if (url.pathname.endsWith("/videos/300")) {
+                clock.now += 11 * 60000;
+                return { content: video };
+            }
+            pages.push(Number(url.searchParams.get("page")));
+            return { content: { data: [{ ...video, liveOpenDate: undefined }], last: true } };
+        },
+    });
+    t.after(() => f.dom.window.close());
+    const repo = f.window.CheeseSpanner.monthlyBroadcastRepository.createRepository({
+        fetchJson: f.window.CheeseSpanner.utils.fetchJson,
+    });
+    const month = await repo.calculateCalendarMonth(CHANNEL, 2026, 7, { maxCalendarPages: 3 });
+    assert.deepEqual(pages, [0]);
+    assert.equal(clock.now - now, 11 * 60000);
+    assert.equal(month.partial, false);
+    assert.equal(month.dailySeconds["2026-07-20"], 3600);
+});
+
+for (const removeFirst of [true, false]) {
+    const scenario = removeFirst ? "shifts" : "stays unchanged twice";
+    test(`a single monthly walk rechecks an expired first page before another network page when the list ${scenario}`, async (t) => {
+        const now = Date.parse("2026-07-20T12:00:00+09:00");
+        const clock = { now };
+        const videos = Array.from({ length: 63 }, (_, i) => ({
+            videoNo: 300 - i,
+            videoType: "REPLAY",
+            duration: 1800,
+            liveOpenDate: kstText(now - (i + 1) * HOUR_MS),
+            publishDate: kstText(now - (i + 1) * HOUR_MS + HOUR_MS / 2),
+        }));
+        let rows = videos.map((video, i) =>
+            i === 0 || (!removeFirst && i === 30) ? { ...video, liveOpenDate: undefined } : video
+        );
+        const pages = [];
+        const f = fixture({
+            clock,
+            fetchJson: async (href) => {
+                const url = new URL(href);
+                if (url.pathname.includes("/service/v2/videos/")) {
+                    const id = Number(url.pathname.split("/").pop());
+                    if (id === 300 && removeFirst) rows = rows.slice(1);
+                    clock.now += 11 * 60000;
+                    return { content: videos.find(({ videoNo }) => videoNo === id) };
+                }
+                const page = Number(url.searchParams.get("page"));
+                pages.push(page);
+                return {
+                    content: { data: rows.slice(page * 30, (page + 1) * 30), last: (page + 1) * 30 >= rows.length },
+                };
+            },
+        });
+        t.after(() => f.dom.window.close());
+        const repo = f.window.CheeseSpanner.monthlyBroadcastRepository.createRepository({
+            fetchJson: f.window.CheeseSpanner.utils.fetchJson,
+        });
+        await repo.fetchVideoPageCached(CHANNEL, 0);
+        clock.now += 10 * 60000 - 1;
+        const month = await repo.calculateCalendarMonth(CHANNEL, 2026, 7, { maxCalendarPages: 3 });
+        assert.equal(month.partial, false);
+        assert.deepEqual(pages, removeFirst ? [0, 0, 1, 2] : [0, 0, 1, 0, 2]);
+        assert.deepEqual(
+            Object.values(month.startKeyIndex)
+                .map((start) => Number(start.videoNo))
+                .sort((a, b) => b - a),
+            rows.map((row) => row.videoNo)
+        );
+    });
+}
+
 function delayedReadFixture(t, initialSeconds) {
     const local = { betterChzzkLiveWatchHistory: delayedWatchHistory(initialSeconds) };
     const heldReads = [];

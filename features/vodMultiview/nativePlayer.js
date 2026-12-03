@@ -12,7 +12,11 @@
     const { readRewindSource } = window.CheeseSpannerVodRewind;
 
     function find(host, video) {
-        if (!host?.isConnected || !host.matches(HOST) || !video?.matches(MEDIA) || !host.contains(video)) return null;
+        return host?.matches(HOST) ? findOwnedPlayer(host, video) : null;
+    }
+
+    function findOwnedPlayer(host, video) {
+        if (!host?.isConnected || !video?.matches(MEDIA) || !host.contains(video)) return null;
         const key = Object.getOwnPropertyNames(host).find((name) => name.startsWith("__reactFiber$"));
         const fiber = host[key];
         if (!fiber) return null;
@@ -49,6 +53,18 @@
         return host[key] === fiber && matches.size === 1 ? matches.values().next().value : null;
     }
 
+    // Native media events update the Vue mixer and also trigger the site's shared preference
+    // writer. For temporary multiview edits only run the former, using the SDK's own view.
+    document.addEventListener("cheese-spanner:multiview:refresh-volume-display", (event) => {
+        const video = event.target;
+        if (!(video instanceof HTMLVideoElement)) return;
+        const host = video.closest(".chzzk_player.type_live, #player_layout.chzzk_player.type_vod");
+        const view = findOwnedPlayer(host, video)?._view;
+        if (typeof view?.notifyVideoStateChanged !== "function") return;
+        view.notifyVideoStateChanged("setVolume", video.volume);
+        view.notifyVideoStateChanged("setMuted", video.muted);
+    });
+
     function mediaId(player, video) {
         if (!video.isConnected || player.shadowRoot?.querySelector(MEDIA) !== video) return null;
         const provider = player.srcObject;
@@ -61,6 +77,100 @@
 
     function ownsMedia(player, video, id) {
         return typeof id === "string" && mediaId(player, video) === id;
+    }
+
+    const recorderSources = new WeakMap();
+    function recorderMediaId(player, video, vod) {
+        const provider = player.srcObject;
+        const core = player._corePlayer;
+        const controller = core?.player?._mediaController;
+        if (!provider || provider.player !== core || controller?._hls?.media !== video) return null;
+        if (vod) {
+            const id = mediaId(player, video);
+            return provider.protocol === "vod3:" && provider.data?.["@nvod:videoId"] !== id ? null : id;
+        }
+        if (provider.protocol !== "live:") return null;
+        const id = provider.data?.meta?.liveId;
+        return typeof id === "string" && /^[1-9]\d{0,15}$/.test(id) && Number.isSafeInteger(Number(id)) ? id : null;
+    }
+
+    function observeRecorderSource(event) {
+        const video = event.target;
+        if (!event.isTrusted || !(video instanceof HTMLVideoElement)) return;
+        if (event.type === "emptied" || event.type === "loadstart") recorderSources.delete(video);
+        if (event.type === "emptied") return;
+        const route = location.pathname;
+        const vod = /^\/video\/[1-9]\d{0,14}\/?$/.test(route);
+        if (!vod && !/^\/live\/[a-f0-9]{32}(?:\/simple)?\/?$/i.test(route)) return;
+        const host = video.closest(vod ? HOST : ".chzzk_player.type_live");
+        const player = findOwnedPlayer(host, video);
+        const root = player?.shadowRoot;
+        const provider = player?.srcObject;
+        const core = player?._corePlayer;
+        const controller = core?.player?._mediaController;
+        const source = video.currentSrc;
+        const stream = video.srcObject;
+        if (
+            !player ||
+            !provider ||
+            (!source && !stream) ||
+            host.matches(".pip_mode, .miniplayer") ||
+            root.matches(".pzp-pc--adbreak")
+        )
+            return;
+        const id = recorderMediaId(player, video, vod);
+        if (
+            !/^[A-Za-z0-9_-]{1,128}$/.test(id || "") ||
+            route !== location.pathname ||
+            player !== findOwnedPlayer(host, video) ||
+            root !== player.shadowRoot ||
+            provider !== player.srcObject ||
+            core !== player._corePlayer ||
+            controller !== core?.player?._mediaController ||
+            source !== video.currentSrc ||
+            stream !== video.srcObject ||
+            id !== recorderMediaId(player, video, vod)
+        )
+            return;
+        if (event.type === "loadstart") {
+            recorderSources.set(video, { route, player, root, provider, controller, source, stream, id, ready: false });
+            return;
+        }
+        const snapshot = recorderSources.get(video);
+        if (
+            snapshot?.route !== route ||
+            snapshot.player !== player ||
+            snapshot.root !== root ||
+            snapshot.provider !== provider ||
+            snapshot.controller !== controller ||
+            snapshot.source !== source ||
+            snapshot.stream !== stream ||
+            snapshot.id !== id
+        )
+            return;
+        snapshot.ready = true;
+    }
+
+    const recorderFrameReader = "__cheeseSpannerRecorderOwnsFrame";
+    if (!Object.hasOwn(window, recorderFrameReader)) {
+        Object.defineProperty(window, recorderFrameReader, {
+            value(video, route, player, provider, id, source) {
+                const snapshot = recorderSources.get(video);
+                return (
+                    snapshot?.ready === true &&
+                    snapshot.route === route &&
+                    snapshot.player === player &&
+                    snapshot.root === player.shadowRoot &&
+                    snapshot.provider === provider &&
+                    snapshot.controller === player._corePlayer?.player?._mediaController &&
+                    snapshot.id === id &&
+                    snapshot.source === source &&
+                    snapshot.stream === video.srcObject
+                );
+            },
+        });
+        for (const type of ["emptied", "loadstart", "loadeddata"])
+            document.addEventListener(type, observeRecorderSource, true);
     }
 
     function canAllocate(player) {

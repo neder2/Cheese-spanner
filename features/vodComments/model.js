@@ -159,6 +159,53 @@
         };
     }
 
+    function restrictCommentRow(row, restrictions, refreshedRows) {
+        const id = String(row?.comment?.commentId ?? "");
+        const fresh = refreshedRows?.get(id);
+        if (fresh) {
+            row = {
+                ...fresh,
+                comment: { ...fresh.comment, replyComments: [] },
+                replyComments: row.replyComments,
+                replyCommentsTruncated: row.replyCommentsTruncated,
+            };
+        }
+        const comment = row?.comment;
+        const flag = restrictions.get(id);
+        if (!flag || comment[flag] === true || comment.deleted === true) return row;
+        return { ...row, comment: { ...comment, [flag]: true, content: "", attaches: [] } };
+    }
+
+    function collectRestrictions(rows, restrictions = new Map(), pendingRestrictions) {
+        root.utils.forEachChzzkComment(rows, (comment) => {
+            const id = String(comment.commentId ?? "");
+            if (!id || (comment.deleted !== true && comment.hideByCleanBot !== true)) return;
+            pendingRestrictions?.delete(id);
+            if (comment.deleted === true) restrictions.set(id, "deleted");
+            else if (comment.hideByCleanBot === true && !restrictions.has(id)) restrictions.set(id, "hideByCleanBot");
+        });
+        return restrictions;
+    }
+
+    // Stored replies are already normalized onto row.replyComments. Only replace affected rows.
+    function applyRestrictions(items, restrictions, refreshedRows) {
+        const updated = [];
+        if (!restrictions.size && !refreshedRows?.size) return updated;
+        for (const [index, item] of items.entries()) {
+            if (!item?.row) continue;
+            let row = restrictCommentRow(item.row, restrictions, refreshedRows);
+            const replies = row.replyComments;
+            if (replies?.length) {
+                const next = replies.map((reply) => restrictCommentRow(reply, restrictions, refreshedRows));
+                if (next.some((reply, i) => reply !== replies[i])) row = { ...row, replyComments: next };
+            }
+            if (row === item.row) continue;
+            items[index] = { ...item, row };
+            updated.push(items[index]);
+        }
+        return updated;
+    }
+
     function mergeCommentItems(
         existingItems,
         bestRows,
@@ -167,6 +214,9 @@
             maxItems = MAX_COMMENTS_PER_ORDER,
             maxRepliesPerComment = MAX_REPLIES_PER_COMMENT,
             maxRepliesTotal = MAX_REPLIES_PER_ORDER,
+            restrictions = new Map(),
+            pendingRestrictions,
+            regularRowsOnly = false,
             offset = 0,
         } = {}
     ) {
@@ -177,7 +227,7 @@
         const itemIndexes = new Map();
         const bestIdlessObjects = new Map();
         const bestIdlessSignatures = new Map();
-        const added = [];
+        const previousCount = items.length;
         let capped = false;
         let replyCount = 0;
         let repliesCapped = false;
@@ -232,18 +282,34 @@
                 };
                 itemIndexes.set(key, items.length);
                 items.push(item);
-                added.push(item);
                 replyCount += normalized.replyCount;
                 if (normalized.repliesCapped) repliesCapped = true;
             }
         }
 
-        appendSource(bestRows, { best: true, fallbackOffset: -1000 });
+        if (!regularRowsOnly) appendSource(bestRows, { best: true, fallbackOffset: -1000 });
         appendSource(rows, { best: false, fallbackOffset: normalizeLimit(offset, 0) });
         if (items.length >= itemLimit) capped = true;
 
+        const refreshedRows = new Map();
+        // A regular row can confirm that a pre-refresh restriction was lifted. BEST may be an older copy.
+        if (pendingRestrictions?.size) {
+            root.utils.forEachChzzkComment(rows, (comment, row) => {
+                const id = String(comment.commentId ?? "");
+                if (!pendingRestrictions.delete(id)) return;
+                restrictions.delete(id);
+                refreshedRows.set(id, normalizeReplyRow(row));
+            });
+        }
+        collectRestrictions([bestRows, rows], restrictions, pendingRestrictions);
+        const updated = applyRestrictions(items, restrictions, refreshedRows).filter(
+            (item) => itemIndexes.get(item.key) < previousCount
+        );
         return {
-            added,
+            added: items.slice(previousCount),
+            updated,
+            restrictions,
+            refreshedRows,
             capped,
             items,
             repliesCapped,
@@ -258,6 +324,9 @@
             maxItems = MAX_COMMENTS_PER_ORDER,
             maxRepliesPerComment = MAX_REPLIES_PER_COMMENT,
             maxRepliesTotal = MAX_REPLIES_PER_ORDER,
+            restrictions,
+            pendingRestrictions,
+            regularRowsOnly,
             offset = 0,
             pageSize = COMMENT_PAGE_SIZE,
         } = {}
@@ -267,6 +336,9 @@
             maxItems,
             maxRepliesPerComment,
             maxRepliesTotal,
+            restrictions,
+            pendingRestrictions,
+            regularRowsOnly,
             offset,
         });
         const itemLimit = normalizeLimit(maxItems, MAX_COMMENTS_PER_ORDER);
@@ -424,6 +496,8 @@
     }
 
     namespace.model = Object.freeze({
+        applyRestrictions,
+        collectRestrictions,
         COLLAPSED_COMMENT_MAX_CHARS,
         COMMENT_PAGE_SIZE,
         DEFAULT_ORDER,

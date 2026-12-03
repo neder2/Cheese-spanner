@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
+const { createFakeChrome, evalRepoScript, waitForAsyncCallbacks } = require("./helpers/extension-page-fixture.js");
 
 const readFeature = (name) => fs.readFileSync(path.join(__dirname, "../features", name), "utf8");
 const RESUME_KEY = "betterchzzk:vod-chat-resume";
@@ -206,6 +207,37 @@ test("a comment timecode overrides a pending URL seek without rewriting the link
     assert.equal(f.video.currentTime, 300);
     assert.equal(f.w.location.search, "?currentTime=12");
     assert.equal(f.writes.includes(12), false);
+});
+
+test("an arrow skip after a VOD timecode wins even if automatic quality was enabled after the skip handler", async (t) => {
+    const f = fixture(t, { time: 30, quality: false });
+    f.loadQuality();
+    const link = f.w.document.createElement("button");
+    link.textContent = "3:07";
+    f.w.document.body.append(link);
+    f.w.chrome = createFakeChrome({
+        sync: { skipControlEnabled: true, skipKeyboardEnabled: true, skipPillEnabled: false, skipSeconds: 5 },
+    });
+    evalRepoScript(f.dom, "shared", "settings.js");
+    evalRepoScript(f.dom, "shared", "data.js");
+    evalRepoScript(f.dom, "content.js");
+    evalRepoScript(f.dom, "features", "skipControl.js");
+    f.w.document.dispatchEvent(new f.w.Event("DOMContentLoaded", { bubbles: true }));
+    await waitForAsyncCallbacks();
+    f.setQualityState(true);
+    for (const [key, expected] of [
+        ["ArrowRight", 192],
+        ["ArrowLeft", 182],
+    ]) {
+        link.click();
+        f.media("seeking", 187);
+        const arrow = new f.w.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+        link.dispatchEvent(arrow);
+        assert.equal(arrow.defaultPrevented, true);
+        assert.equal(f.video.currentTime, expected);
+        await f.advance(4000);
+        assert.equal(f.video.currentTime, expected, "the click's outstanding retries must yield to the arrow");
+    }
 });
 
 test("a settled URL intent allows a later quality reset to restore the current position", async (t) => {
@@ -698,6 +730,9 @@ test("a comment timecode retry still corrects a seek the player did not apply on
     f.w.document.body.insertAdjacentHTML("beforeend", '<button id="timecode">1:23:45</button>');
     f.loadQuality();
     f.w.document.getElementById("timecode").click();
+    const otherVideo = f.w.document.createElement("video");
+    f.w.document.body.append(otherVideo);
+    otherVideo.dispatchEvent(new f.w.Event("cheese-spanner:vod-user-seek", { bubbles: true }));
     f.w.history.replaceState({}, "", "/video/111?tab=comments");
     await f.advance(5000);
     assert.equal(f.writes.includes(5025), true, "the clicked VOD still receives its timecode");

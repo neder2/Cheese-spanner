@@ -2,9 +2,9 @@
  * features/videoSearch.js — 채널 다시보기(/videos) 탭에 제목·댓글 검색 바를 주입한다.
  *
  * 동작 위치: https://chzzk.naver.com/<channelId>/videos 경로의 영상 그리드
- * 하는 일: 채널의 영상 목록을 페이지네이션 API로 전부 인덱싱해 제목/댓글 텍스트로 필터링한다.
+ * 하는 일: 설정한 페이지 범위의 채널 영상을 인덱싱해 제목/댓글 텍스트로 필터링한다.
  *   기존 그리드 카드를 템플릿으로 복제해 검색 결과 카드를 만들고, 원본 카드는 숨긴다.
- *   댓글 검색은 별도로 영상별 인기 댓글을 지연 로딩하며, 댓글 히트 아이콘과 툴팁을 붙인다.
+ *   댓글 검색은 입력 대기 후 영상별 인기 댓글을 묶음 단위로 조회하고, 일치 결과를 표시한다.
  *   MutationObserver와 라우트 변경 감지로 SPA 네비게이션에도 검색 바를 재마운트한다.
  * 의존: CheeseSpannerSettings, CheeseSpanner.utils, CheeseSpanner.videoSearchModel/videoSearchRepository
  * 옵션 키: videoSearchEnabled, videoSearchCommentEnabled, videoSearchMaxPages,
@@ -57,6 +57,9 @@
     let lastIndexApplyAt = 0;
     let lastCommentApplyAt = 0;
     let commentApplyTimer = 0;
+    let checkedCommentVideos = 0;
+    let commentResultsDirty = false;
+    let completedCommentSearchEntry = null;
     let commentAlignFrame = 0;
 
     let runtimeInstalled = false;
@@ -96,11 +99,13 @@
     function syncSearchContext() {
         repository.setContext(currentChannelId, currentQuery, featureOptions);
     }
-    function clearCommentApplyTimer() {
+    function resetCommentSearchView() {
         if (commentApplyTimer) {
             window.clearTimeout(commentApplyTimer);
             commentApplyTimer = 0;
         }
+        commentResultsDirty = false;
+        completedCommentSearchEntry = null;
     }
     const scheduleThrottledMount = createThrottledDomSync(runScheduledMount, 160);
 
@@ -246,6 +251,15 @@
   visibility:hidden;
 }
 #${BAR_ID}[data-loading="1"] .bcvs-spinner{visibility:visible;}
+@media (max-width:720px){
+  :has(> #${BAR_ID}[data-mode="inline"]){flex-wrap:wrap;}
+  #${BAR_ID}[data-mode="inline"]{flex-basis:100%;margin-inline-start:0;}
+  #${BAR_ID}[data-mode]{display:grid;grid-template-columns:minmax(0,220px);gap:4px;}
+  #${BAR_ID}[data-mode] .bcvs-input-wrap{width:100%;min-width:0;}
+  #${BAR_ID} .bcvs-meter{min-height:0;white-space:normal;overflow-wrap:anywhere;}
+  #${BAR_ID}[data-loading="0"] .bcvs-spinner{display:none;}
+  #${BAR_ID} .bcvs-meter:has(.bcvs-status:empty){display:none;}
+}
 @keyframes bcvs-spin{to{transform:rotate(360deg);}}
 @media (prefers-reduced-motion:reduce){#${BAR_ID} .bcvs-spinner{animation:none;}}
 [${HIDE_ATTR}="1"]{display:none !important;}
@@ -279,6 +293,7 @@
   position:relative !important;
   align-self:start !important;
 }
+.bcvs-result-tags{display:flex;flex-wrap:wrap;gap:4px 8px;}
 .bcvs-comment-hit{
   display:inline-flex !important;
   align-items:center;
@@ -388,25 +403,33 @@
     function findCardLinks(root = document) {
         const links = [];
         for (const a of root.querySelectorAll('a[href*="/video/"]')) {
-            if (/\/video\/\d+/.test(a.getAttribute("href") || "")) links.push(a);
+            if (getVideoNoFromHref(a.getAttribute("href"))) links.push(a);
         }
         return links;
     }
 
     function getVideoNoFromHref(href) {
-        const m = (href || "").match(/\/video\/(\d+)/);
+        const m = (href || "").match(/^(?:https:\/\/chzzk\.naver\.com)?\/video\/([1-9]\d{0,14})\/?(?:[?#].*)?$/);
         return m ? m[1] : null;
     }
 
     function findGrid() {
-        const links = findCardLinks();
+        const scope = document.getElementById("videos-PANEL") || document.querySelector("main") || document;
+        const links = findCardLinks(scope).filter((link) => !link.closest(`[${INJECTED_ATTR}]`));
+        const firstCard = links[0]?.closest("li, article");
+        if (
+            firstCard &&
+            scope.contains(firstCard) &&
+            links.every((link) => link.closest("li, article")?.parentElement === firstCard.parentElement)
+        )
+            return firstCard.parentElement;
         if (links.length < 2) return null;
 
         const counts = new Map();
         for (const a of links) {
             let p = a.parentElement;
             let depth = 0;
-            while (p && depth < 8) {
+            while (p && scope.contains(p) && depth < 8) {
                 counts.set(p, (counts.get(p) || 0) + 1);
                 p = p.parentElement;
                 depth++;
@@ -446,15 +469,17 @@
     }
 
     function setLoading(on, reason = "index") {
+        if (on && reason === "comments") checkedCommentVideos = 0;
         setLoadingReason(loadingReasons, on, reason, () => {
             const bar = document.getElementById(BAR_ID);
             if (bar) bar.setAttribute("data-loading", loadingReasons.size ? "1" : "0");
+            if (reason === "comments") updateStatus();
         });
     }
 
     function stopActiveFetch() {
         syncSearchContext();
-        clearCommentApplyTimer();
+        resetCommentSearchView();
         repository.stopActiveFetch();
     }
 
@@ -464,7 +489,7 @@
 
     function cancelCommentSearch() {
         syncSearchContext();
-        clearCommentApplyTimer();
+        resetCommentSearchView();
         repository.cancelCommentSearch();
     }
 
@@ -474,14 +499,19 @@
             commentApplyTimer = 0;
         }
         lastCommentApplyAt = performance.now();
-        lastFilterKey = null;
-        applyFilter();
+        if (commentResultsDirty) {
+            commentResultsDirty = false;
+            lastFilterKey = null;
+            applyFilter();
+        }
         updateStatus();
     }
 
-    function scheduleCommentSearchFilterApply({ force = false } = {}) {
-        updateStatus();
+    function scheduleCommentSearchFilterApply({ force = false, checked, matchesChanged = false }) {
+        checkedCommentVideos = checked;
+        commentResultsDirty ||= matchesChanged;
         if (force) {
+            completedCommentSearchEntry = getEntry();
             applyCommentSearchFilter();
             return;
         }
@@ -498,6 +528,7 @@
 
     function scheduleCommentSearch() {
         syncSearchContext();
+        resetCommentSearchView();
         repository.scheduleCommentSearch();
     }
 
@@ -526,9 +557,14 @@
         if (entry.loading) notes.push("로딩중");
         else if (!entry.complete && entry.error) notes.push("일부 조회 실패");
         else if (entry.complete && entry.limitReached) notes.push("조회 상한까지");
-        if (isCommentSearchEnabled()) {
+        const commentsEnabled = isCommentSearchEnabled();
+        if (commentsEnabled) {
+            if (loadingReasons.has("comments")) notes.push(`댓글 검색 중 · 영상 ${checkedCommentVideos}개 조회`);
             const commentFailures = entry.videos.filter((video) => video.commentError).length;
             if (commentFailures) notes.push(`댓글 ${commentFailures}개 조회 실패`);
+        }
+        if (!notes.length && entry.complete && (!commentsEnabled || completedCommentSearchEntry === entry)) {
+            notes.push("검색 완료");
         }
         status.textContent = `${matches.length} / ${total}${notes.length ? ` (${notes.join(", ")})` : ""}`;
     }
@@ -557,18 +593,18 @@
         return node;
     }
 
-    function getLeafElements(root) {
-        return Array.from(root.querySelectorAll("*")).filter((el) => el.children.length === 0);
+    function getMetadataLeaves(root, titleEl) {
+        return Array.from(root.querySelectorAll("*")).filter(
+            (el) => el.children.length === 0 && !titleEl?.contains(el)
+        );
     }
 
-    function findElementByPredicate(root, predicate, { leafOnly = false } = {}) {
+    function findElementByPredicate(root, predicate) {
         let best = null;
         let bestChildCount = Infinity;
 
         for (const el of root.querySelectorAll("*")) {
-            if (leafOnly && el.children.length > 0) continue;
             if (!predicate(normSpace(el.textContent || ""))) continue;
-            if (leafOnly) return el;
 
             const childCount = el.children.length;
             if (childCount < bestChildCount) {
@@ -595,25 +631,59 @@
         });
     }
 
-    function findDurationLeaf(root) {
-        return findElementByPredicate(root, (t) => /^\d{1,2}:\d{2}(:\d{2})?$/.test(t), { leafOnly: true });
+    function findCardTitle(card, links, video) {
+        const nativeTitle = links.find((link) => link.matches('[class*="_title_"]'));
+        if (nativeTitle) return nativeTitle;
+        for (const link of links) {
+            const heading = link.querySelector("strong, h2, h3");
+            if (heading) return heading;
+            if (video) {
+                const title = findElementByExactText(link, video.title) || findElementByContainsText(link, video.title);
+                if (title) return title;
+            }
+            if (
+                !link.querySelector("img") &&
+                Array.from(link.childNodes).some(
+                    (node) => node.nodeType === Node.TEXT_NODE && normSpace(node.textContent)
+                )
+            )
+                return link;
+        }
+        // Some card layouts keep the visible title beside the thumbnail link.
+        const isStandalone = (el) => el && !el.closest("a, button") && !el.querySelector("a, img, button");
+        if (video) {
+            const title = findElementByExactText(card, video.title) || findElementByContainsText(card, video.title);
+            if (isStandalone(title)) return title;
+        }
+        const headings = Array.from(card.querySelectorAll("strong, h2, h3")).filter(
+            (el) => isStandalone(el) && normSpace(el.textContent)
+        );
+        return headings.length === 1 ? headings[0] : null;
     }
 
-    function findDateLeaf(root) {
-        return findElementByPredicate(root, looksLikeDateText, { leafOnly: true });
+    function findDurationLeaf(leaves) {
+        return leaves.find((el) => /^\d{1,2}:\d{2}(:\d{2})?$/.test(normSpace(el.textContent || "")));
+    }
+
+    function findDateLeaf(leaves) {
+        return leaves.find((el) => looksLikeDateText(normSpace(el.textContent || "")));
     }
 
     function looksLikePlaybackStateText(text) {
         return /이어\s*보기|시청\s*중|재생\s*기록|보던\s*곳|남은\s*시간|%/.test(text);
     }
 
-    function findViewCountElements(root, video) {
+    function findViewCountElements(leaves, video) {
         const candidates = [];
 
-        for (const el of getLeafElements(root)) {
+        for (const el of leaves) {
             const text = normSpace(el.textContent || "");
-            if (!text || looksLikePlaybackStateText(text)) continue;
-            if (/(조회수|views?)/i.test(text) && /\d/.test(text)) candidates.push(el);
+            if (!text || el.closest('a[href^="/videos?tags="]') || looksLikePlaybackStateText(text)) continue;
+            if (
+                (/(조회수|views?)/i.test(text) && /\d/.test(text)) ||
+                /^[\d,]+(?:\.\d+)?\s*(?:천|만|억)?\s*회$/.test(text)
+            )
+                candidates.push(el);
         }
 
         if (candidates.length) return candidates;
@@ -622,7 +692,7 @@
         const n = Math.max(0, Math.floor(video.readCount));
         const variants = [formatCountNumber(n), n.toLocaleString("ko-KR"), String(n)].map((v) => normalize(v));
 
-        for (const el of getLeafElements(root)) {
+        for (const el of leaves) {
             const raw = normSpace(el.textContent || "");
             if (!/(회|views?)/i.test(raw) || looksLikePlaybackStateText(raw)) continue;
             const text = normalize(raw);
@@ -632,20 +702,18 @@
         return candidates;
     }
 
-    function findViewCountElement(root, video) {
-        return (
-            findViewCountElements(root, video)[0] ||
-            findElementByPredicate(root, (t) => {
-                if (looksLikePlaybackStateText(t)) return false;
-                if (!/(조회수|views?)/i.test(t) || !/\d/.test(t)) return false;
-                const text = normalize(t);
-                return !/\d+\s*(분|시간|일|주|개월|년)\s*전/.test(text);
-            })
-        );
+    function findViewCountElement(root, titleEl) {
+        const candidate = findElementByPredicate(root, (t) => {
+            if (looksLikePlaybackStateText(t)) return false;
+            if (!/(조회수|views?)/i.test(t) || !/\d/.test(t)) return false;
+            const text = normalize(t);
+            return !/\d+\s*(분|시간|일|주|개월|년)\s*전/.test(text);
+        });
+        return candidate && !titleEl?.contains(candidate) && !candidate.contains(titleEl) ? candidate : null;
     }
 
-    function findLivePvElements(root) {
-        return getLeafElements(root).filter((el) => {
+    function findLivePvElements(leaves) {
+        return leaves.filter((el) => {
             const text = normSpace(el.textContent || "");
             return /\d/.test(text) && /시청된\s*라이브/.test(text);
         });
@@ -695,7 +763,7 @@
         return `${countText}회 시청된 라이브`;
     }
 
-    function getPlaybackStateElements(card) {
+    function getPlaybackStateElements(card, titleEl) {
         const progressSelector = [
             "progress",
             '[role="progressbar"]',
@@ -708,24 +776,19 @@
         ].join(",");
 
         const candidates = [];
-        for (const el of card.querySelectorAll(progressSelector)) {
-            if (!(el instanceof HTMLElement)) continue;
-            if (el === card) continue;
-            if (el.querySelector('a[href*="/video/"], img')) continue;
-            candidates.push(el);
-        }
-
         for (const el of card.querySelectorAll("*")) {
             if (!(el instanceof HTMLElement)) continue;
-            if (el.querySelector('a[href*="/video/"], img')) continue;
-            if (looksLikePlaybackStateText(normSpace(el.textContent || ""))) candidates.push(el);
+            if (el.matches("a") || el.querySelector("a, img") || titleEl?.contains(el) || el.contains(titleEl))
+                continue;
+            if (el.matches(progressSelector) || looksLikePlaybackStateText(normSpace(el.textContent || "")))
+                candidates.push(el);
         }
 
-        return Array.from(new Set(candidates));
+        return candidates;
     }
 
-    function removeClonedPlaybackState(card) {
-        const candidates = getPlaybackStateElements(card);
+    function removeClonedPlaybackState(card, titleEl) {
+        const candidates = getPlaybackStateElements(card, titleEl);
         for (const el of candidates) {
             if (!(el instanceof HTMLElement)) continue;
             if (el === card) continue;
@@ -739,8 +802,8 @@
         }
     }
 
-    function capturePlaybackTemplates(root) {
-        return getPlaybackStateElements(root)
+    function capturePlaybackTemplates(root, titleEl) {
+        return getPlaybackStateElements(root, titleEl)
             .map((el) => {
                 const parent = el.parentElement;
                 if (!parent) return null;
@@ -814,39 +877,36 @@
         for (const child of currentGrid.children) {
             if (!(child instanceof HTMLElement)) continue;
             if (child.getAttribute(INJECTED_ATTR) === "1") continue;
-            const link = child.querySelector('a[href*="/video/"]');
-            const href = link?.getAttribute("href") || "";
-            const videoNo = getVideoNoFromHref(href);
-            if (!videoNo) continue;
-
-            const tplVideo = entry.videos.find((v) => v.videoNo === videoNo);
-            if (!tplVideo) continue;
-
             // Template images remain inert until the result's validated sources and referrer policy are ready.
             const cloned = document.createElement("template").content.ownerDocument.importNode(child, true);
+            const links = findCardLinks(cloned);
+            const videoNo = getVideoNoFromHref(links[0]?.getAttribute("href"));
+            if (!videoNo || links.some((link) => getVideoNoFromHref(link.getAttribute("href")) !== videoNo)) continue;
+            const tplVideo = entry.videos.find((v) => v.videoNo === videoNo);
+            // The displayed page (or native sort order) can be entirely outside the configured search range.
+            const titleEl = findCardTitle(cloned, links, tplVideo);
+            if (!titleEl) continue;
+            const titlePath = computePath(cloned, titleEl);
+            const metadataLeaves = getMetadataLeaves(cloned, titleEl);
 
-            const titleEl =
-                findElementByExactText(cloned, tplVideo.title) || findElementByContainsText(cloned, tplVideo.title);
-            const titlePath = titleEl ? computePath(cloned, titleEl) : null;
-
-            const durEl = findDurationLeaf(cloned);
+            const durEl = findDurationLeaf(metadataLeaves);
             const durPath = durEl ? computePath(cloned, durEl) : null;
 
-            const dateEl = findDateLeaf(cloned);
+            const dateEl = findDateLeaf(metadataLeaves);
             const datePath = dateEl ? computePath(cloned, dateEl) : null;
 
-            const viewEls = findViewCountElements(cloned, tplVideo);
+            const viewEls = findViewCountElements(metadataLeaves, tplVideo);
             const viewPaths = viewEls.map((el) => computePath(cloned, el)).filter(Boolean);
-            const viewEl = viewEls[0] || findViewCountElement(cloned, tplVideo);
+            const viewEl = viewEls[0] || findViewCountElement(cloned, titleEl);
             const viewPath = viewEl ? computePath(cloned, viewEl) : null;
-            const livePvPaths = findLivePvElements(cloned)
+            const livePvPaths = findLivePvElements(metadataLeaves)
                 .map((el) => computePath(cloned, el))
                 .filter(Boolean);
-            const playbackTemplates = capturePlaybackTemplates(cloned);
+            const playbackTemplates = capturePlaybackTemplates(cloned, titleEl);
 
             cardTemplate = {
                 node: cloned,
-                tplVideo,
+                videoNo,
                 titlePath,
                 durPath,
                 datePath,
@@ -1306,21 +1366,42 @@
         el.style.visibility = text ? "" : "hidden";
     }
 
+    function replaceTemplateLabels(card, video, sameVideo) {
+        const tagLinks = card.querySelectorAll('a[href^="/videos?tags="]');
+        const sample = tagLinks[0];
+        if ((!sameVideo || !sample) && (sample || video.tags.length)) {
+            const container = sample?.parentElement || card.appendChild(card.ownerDocument.createElement("div"));
+            if (!sample) container.className = "bcvs-result-tags";
+            for (const tag of video.tags) {
+                const link = sample ? sample.cloneNode(true) : card.ownerDocument.createElement("a");
+                link.setAttribute("href", `/videos?${new URLSearchParams({ tags: tag })}`);
+                (link.querySelector("span") || link).textContent = tag;
+                if (link.hasAttribute("title")) link.title = tag;
+                if (link.hasAttribute("aria-label")) link.setAttribute("aria-label", tag);
+                container.insertBefore(link, sample || null);
+            }
+            for (const link of tagLinks) link.remove();
+        }
+        if (sameVideo) return;
+        for (const link of card.querySelectorAll('a[href^="/category/"]')) link.remove();
+        for (const badge of card.querySelectorAll('[class*="_badge_"] > *')) {
+            const text = normSpace(badge.textContent);
+            if (text === "다시보기" && video.type === "REPLAY") continue;
+            if (video.livePv >= 10000 && /시청된\s*라이브/.test(text)) continue;
+            badge.remove();
+        }
+    }
+
     function buildInjectedCard(video) {
         if (!/^[1-9]\d{0,14}$/.test(String(video.videoNo))) return null;
         const tpl = captureTemplate();
         if (!tpl) return null;
         const card = tpl.node.cloneNode(true);
+        card.removeAttribute(HIDE_ATTR);
         card.setAttribute(INJECTED_ATTR, "1");
 
-        for (const a of card.querySelectorAll("a")) {
-            const href = a.getAttribute("href") || "";
-            if (/\/video\/\d+/.test(href)) {
-                a.setAttribute(
-                    "href",
-                    href.replace(/\/video\/\d+/, () => `/video/${video.videoNo}`)
-                );
-            }
+        for (const a of findCardLinks(card)) {
+            a.setAttribute("href", `/video/${video.videoNo}`);
             if (a.hasAttribute("aria-label")) a.setAttribute("aria-label", video.title);
             if (a.hasAttribute("title")) a.setAttribute("title", video.title);
         }
@@ -1351,8 +1432,7 @@
         const durEl = applyPath(card, tpl.durPath);
         if (durEl) setOwnTextOrHide(durEl, formatDuration(video.duration));
 
-        const dateEl =
-            applyPath(card, tpl.datePath) || findElementByPredicate(card, looksLikeDateText, { leafOnly: true });
+        const dateEl = applyPath(card, tpl.datePath) || findDateLeaf(getMetadataLeaves(card, titleEl));
         if (dateEl) setOwnTextOrHide(dateEl, video.publishDate ? formatDate(video.publishDate) : "");
 
         const viewPaths = tpl.viewPaths?.length ? tpl.viewPaths : tpl.viewPath ? [tpl.viewPath] : [];
@@ -1369,8 +1449,9 @@
             }
         }
 
-        for (const livePvPath of tpl.livePvPaths || []) {
-            const livePvEl = applyPath(card, livePvPath);
+        // Resolve sibling positions before removing any live-view labels.
+        const livePvElements = tpl.livePvPaths.map((path) => applyPath(card, path));
+        for (const livePvEl of livePvElements) {
             if (!livePvEl) continue;
             const livePvText = formatLivePvText(video.livePv, livePvEl.textContent);
             if (livePvText) {
@@ -1380,9 +1461,10 @@
             }
         }
 
-        attachCommentMatch(card, video);
-        removeClonedPlaybackState(card);
+        removeClonedPlaybackState(card, titleEl);
         applyPlaybackProgress(card, tpl, video);
+        replaceTemplateLabels(card, video, video.videoNo === tpl.videoNo);
+        attachCommentMatch(card, video);
         return card;
     }
 
@@ -1953,13 +2035,15 @@
 
         // The repository cache outlives tab changes and OFF, and previousOptions is consumed here, so data built
         // under the old limits is invalidated before any early return below.
-        if (previousOptions.videoSearchMaxPages !== options.videoSearchMaxPages) {
+        const videoPageLimitChanged = previousOptions.videoSearchMaxPages !== options.videoSearchMaxPages;
+        if (videoPageLimitChanged) {
             repository.clearIndex();
             lastFilterKey = null;
         }
 
+        const commentBatchSizeChanged =
+            previousOptions.videoSearchCommentMaxVideos !== options.videoSearchCommentMaxVideos;
         const commentLimitsChanged =
-            previousOptions.videoSearchCommentMaxVideos !== options.videoSearchCommentMaxVideos ||
             previousOptions.videoSearchCommentMaxPagesPerVideo !== options.videoSearchCommentMaxPagesPerVideo ||
             previousOptions.videoSearchCommentDelayMs !== options.videoSearchCommentDelayMs;
 
@@ -1996,7 +2080,11 @@
             lastFilterKey = null;
         }
 
-        if ((!wasCommentEnabled || commentLimitsChanged) && isCommentSearchEnabled() && hasActiveQuery()) {
+        if (
+            (!wasCommentEnabled || videoPageLimitChanged || commentLimitsChanged || commentBatchSizeChanged) &&
+            isCommentSearchEnabled() &&
+            hasActiveQuery()
+        ) {
             scheduleCommentSearch();
         }
 

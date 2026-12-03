@@ -141,6 +141,8 @@ test("stored state validation keeps exact order and rejects corruption instead o
         { ...state(), revision: "1" },
         { ...state(), revision: Number.MAX_SAFE_INTEGER + 1 },
         { ...state(), categories: {} },
+        { ...state(), applied: "false" },
+        { ...state(), applied: null },
         state([category(), category("League_of_Legends", "GAME", "renamed")]),
         state([category(".")]),
         state(Array.from({ length: 101 }, (_, index) => category(String(index)))),
@@ -161,6 +163,40 @@ test("an absent local key yields an unsaved empty state; an existing empty key r
     assert.deepEqual(await h.send({ kind: "get" }), { ok: true, state: state([], 42) });
     assert.deepEqual(h.storage.categoryWrites, []);
     assert.deepEqual(h.local.unrelated, { retained: true });
+});
+
+test("the application switch preserves concurrent edits and survives worker restart without migrating legacy lists on read", async () => {
+    const original = state([category()], 5);
+    const h = controllerHarness({ [KEY]: original });
+    const apply = (applied) => h.send({ kind: "setApplied", applied });
+    assert.deepEqual((await apply(true)).state, original);
+    assert.equal(h.storage.categoryWrites.length, 0);
+
+    const gate = h.storage.pauseNext("set");
+    const paused = apply(false);
+    await gate.started;
+    const extra = category("second");
+    const addition = h.send({ kind: "add", category: extra });
+    gate.release();
+    assert.deepEqual((await paused).state, { ...original, revision: 6, applied: false });
+    const saved = { ...state([category(), extra], 7), applied: false };
+    assert.deepEqual((await addition).state, saved);
+    h.restart();
+    assert.deepEqual((await h.send({ kind: "get" })).state, saved);
+    assert.deepEqual((await apply(false)).state, saved);
+    assert.equal(h.storage.categoryWrites.length, 2);
+    await h.send({ kind: "remove", categoryType: extra.categoryType, categoryId: extra.categoryId });
+    assert.equal(h.local[KEY].applied, false);
+    assert.deepEqual((await apply(true)).state, { ...state([category()], 9), applied: true });
+});
+
+test("an empty list can be paused before its first entry and stays paused when the last entry is removed", async () => {
+    const h = controllerHarness();
+    const tag = h.module.createTagExclusion("테스트");
+    assert.deepEqual((await h.send({ kind: "setApplied", applied: false })).state, { ...state([], 1), applied: false });
+    await h.send({ kind: "add", category: tag });
+    await h.send({ kind: "remove", categoryType: tag.categoryType, categoryId: tag.categoryId });
+    assert.deepEqual((await h.send({ kind: "get" })).state, { ...state([], 3), applied: false });
 });
 
 test("each add/remove reads the newest durable state and preserves same-name different categories", async () => {
@@ -492,7 +528,7 @@ test("only the same extension's integer tab, top frame and exact lives URL may a
         });
 });
 
-test("request validation permits only version one and the three exact operation schemas", async () => {
+test("request validation permits only version one and the exact operation schemas", async () => {
     const h = controllerHarness();
     for (const message of [
         null,
@@ -503,6 +539,9 @@ test("request validation permits only version one and the three exact operation 
         { ...request(), operation: [] },
         { ...request(), operation: { kind: "replace", categories: [] } },
         { ...request(), operation: { kind: "get", categories: [] } },
+        request({ kind: "setApplied" }),
+        request({ kind: "setApplied", applied: 0 }),
+        request({ kind: "setApplied", applied: false, categories: [] }),
         { ...request(), operation: { kind: "add" } },
         { ...request(), operation: { kind: "add", category: category(".") } },
         { ...request(), operation: { kind: "add", category: category(), categories: [] } },

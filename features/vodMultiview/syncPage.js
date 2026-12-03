@@ -4,6 +4,8 @@
     const native = window.CheeseSpannerVodNative;
     const COMMAND = "cheese-spanner:vod-multiview:command";
     const STATUS = "cheese-spanner:vod-multiview:status";
+    const SOLO_STATUS = "cheese-spanner:vod-multiview:solo-status";
+    const AUDIO_REFERENCE = "cheese-spanner:vod-multiview:audio-reference";
     const REFERENCE = "cheese-spanner:vod-multiview:reference";
     const AUXILIARY = "cheese-spanner:vod-multiview:auxiliary";
     const MEDIA = "video.webplayer-internal-video";
@@ -39,8 +41,11 @@
     const TOLERANCE = 0.5;
     const PREPARATION_TIMEOUT = 15000;
     const MAX_SEEK_LEAD = 6;
+    const SOLO_DEFAULT_VOLUME = 0.05;
+    const SOLO_INTERRUPTION_EVENTS = ["play", "pause", "ended", "seeking", "emptied", "loadstart", "error"];
     const sessions = new Map();
     let main = null;
+    let solo = null;
     let mainEpoch = 0;
     let timer = null;
 
@@ -142,6 +147,7 @@
             session.mainDeadline = 0;
             return main;
         }
+        stopSolo();
         main?.listeners.abort();
         main = null;
 
@@ -226,6 +232,158 @@
         return host.matches(".pip_mode, .miniplayer");
     }
 
+    function ownsSoloMedia(member) {
+        const { player, root, video } = member;
+        return (
+            root.parentElement === member.parent &&
+            player.shadowRoot === root &&
+            root.dataset.bcvmVideoNo === member.videoNo &&
+            player.srcObject === member.provider &&
+            video.getAttribute("src") === member.source &&
+            video.currentSrc === member.currentSrc &&
+            video.srcObject === member.stream &&
+            native.ownsMedia(player, video, member.id)
+        );
+    }
+
+    function applySoloAudio({ player, video, request }, muted, volume) {
+        if (request === null) {
+            const { setTemporaryMainAudio } = globalThis.CheeseSpannerVolumeControls;
+            if (muted) setTemporaryMainAudio(video, "muted", true);
+            setTemporaryMainAudio(video, "volume", volume);
+            if (!muted) setTemporaryMainAudio(video, "muted", false);
+            return video.muted === muted && video.volume === volume;
+        }
+        if (muted && !video.muted) player.muted = true;
+        if (video.volume !== volume) player.volume = volume;
+        if (video.muted !== muted) player.muted = muted;
+        return player.muted === muted && video.muted === muted && video.volume === volume;
+    }
+
+    function showSolo({ panel, request }, active) {
+        panel.dispatchEvent(new CustomEvent(SOLO_STATUS, { detail: { request, active } }));
+    }
+
+    function stopSolo() {
+        const active = solo;
+        if (!active) return;
+        solo = null;
+        active.listeners.abort();
+        active.observer.disconnect();
+        for (const member of active.members) {
+            if (!ownsSoloMedia(member)) continue;
+            const { video, muted, volume, before } = member;
+            // Restore fields that still hold our values and keep any manual edits.
+            try {
+                applySoloAudio(
+                    member,
+                    video.muted === muted ? before.muted : video.muted,
+                    video.volume === volume ? before.volume : video.volume
+                );
+            } catch {
+                // A native setter can fail during teardown. Still release the other players.
+            }
+        }
+        const mainMember = active.members.find((member) => member.request === null);
+        globalThis.CheeseSpannerVolumeControls.finishTemporaryMainAudio(mainMember?.video);
+        showSolo(active, false);
+    }
+
+    function startSolo(panel, request) {
+        const group = [...sessions.values()].filter((session) => session.panel === panel);
+        const first = group[0];
+        if (
+            !first ||
+            document.hidden ||
+            isMiniMode(first.host) ||
+            group.some((session) => !canToggleSync(session)) ||
+            main.ad ||
+            !durationMatches(first.mainInfo, main.video)
+        )
+            return;
+        const players = [
+            { request: null, root: main.root, player: main.player, video: main.video, id: first.mainInfo.id },
+            ...group.map(({ request, slot, subInfo }) => ({
+                request,
+                root: slot.root,
+                player: slot.player,
+                video: slot.media,
+                id: subInfo.id,
+            })),
+        ];
+        const target = players.find((member) => member.request === request);
+        if (
+            !target ||
+            players.some(
+                ({ video }) => video.readyState < 2 || video.paused || video.ended || video.seeking || video.error
+            )
+        )
+            return;
+
+        stopSolo();
+        const peers = players.filter((member) => member !== target);
+        const members = [target, ...peers];
+        for (const member of members) {
+            const { player, root, video } = member;
+            Object.assign(member, {
+                parent: root.parentElement,
+                videoNo: root.dataset.bcvmVideoNo,
+                provider: player.srcObject,
+                source: video.getAttribute("src"),
+                currentSrc: video.currentSrc,
+                stream: video.srcObject,
+                before: { muted: video.muted, volume: video.volume },
+                muted: member !== target,
+                volume: member === target && video.volume === 0 ? SOLO_DEFAULT_VOLUME : video.volume,
+            });
+        }
+        const listeners = new AbortController();
+        const observer = new MutationObserver(() => {
+            if (members.some((member) => !ownsSoloMedia(member))) stopSolo();
+        });
+        const active = (solo = { panel, host: first.host, request, members, listeners, observer });
+        try {
+            // Silence the other players before making the selected one audible.
+            for (const member of [...peers, target]) {
+                if (!ownsSoloMedia(member) || !applySoloAudio(member, member.muted, member.volume)) {
+                    stopSolo();
+                    return;
+                }
+            }
+        } catch {
+            stopSolo();
+            return;
+        }
+        const { signal } = listeners;
+        for (const { video, muted, volume } of members) {
+            listen(video, SOLO_INTERRUPTION_EVENTS, stopSolo, signal);
+            video.addEventListener(
+                "volumechange",
+                (event) => {
+                    if (video.muted !== muted || video.volume !== volume) {
+                        globalThis.CheeseSpannerVolumeControls.preserveManualVolumeEvent(event);
+                        stopSolo();
+                    }
+                },
+                { signal, capture: true }
+            );
+        }
+        document.addEventListener(
+            "visibilitychange",
+            () => {
+                if (document.hidden) stopSolo();
+            },
+            { signal }
+        );
+        observer.observe(first.host, {
+            subtree: true,
+            childList: true,
+            attributes: true,
+            attributeFilter: ["src", "data-bcvm-video-no"],
+        });
+        showSolo(active, true);
+    }
+
     function reference(session) {
         const main = findMain(session);
         if (!main) return { status: "waiting-main" };
@@ -262,6 +420,7 @@
     }
 
     function detach(session) {
+        if (solo?.panel === session.panel) stopSolo();
         session.subListeners?.abort();
         const slot = session.slot;
         session.slot = null;
@@ -582,6 +741,7 @@
     }
 
     function tickAll() {
+        if (solo && (main?.ad || isMiniMode(solo.host))) stopSolo();
         for (const session of sessions.values()) tick(session);
     }
 
@@ -589,6 +749,26 @@
         const panel = event.target;
         const command = event.detail;
         if (!(panel instanceof HTMLElement) || panel.id !== "cheese-spanner-vod-multiview") return;
+        if (command?.action === "solo-start") {
+            startSolo(panel, command.request);
+            return;
+        }
+        if (command?.action === "solo-stop") {
+            if (solo?.panel === panel) stopSolo();
+            return;
+        }
+        if (command?.action === "read-audio") {
+            const session = sessions.get(command.request);
+            if (!session || session.panel !== panel || !canToggleSync(session) || isMiniMode(session.host)) return;
+            const { player, media } = session.slot;
+            if (main.ad || player.muted !== media.muted || !durationMatches(session.mainInfo, main.video)) return;
+            media.dispatchEvent(
+                new CustomEvent(AUDIO_REFERENCE, {
+                    detail: { request: session.request, id: session.subInfo.id, status: session.status },
+                })
+            );
+            return;
+        }
         if (command?.action === "stop" || command?.action === "resync" || command?.action === "sync") {
             const session = sessions.get(command.request);
             if (session?.panel !== panel) return;
@@ -658,6 +838,7 @@
             if (time >= video.duration) return;
             try {
                 player.currentTime = time;
+                video.dispatchEvent(new Event("cheese-spanner:vod-user-seek", { bubbles: true }));
             } catch {
                 // A replaced native source must not receive a retry or a playback toggle.
             }

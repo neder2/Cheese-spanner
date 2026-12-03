@@ -289,6 +289,24 @@
         }
 
         Promise.resolve(promise).then((result) => {
+            if (result.status === "restriction-limit") {
+                if (
+                    runtimeInstalled &&
+                    result.state.videoNo === currentVideoNo &&
+                    getActiveState().restrictionLimitReached
+                ) {
+                    commentChapters.removeRestrictedComments(currentVideoNo, result.restrictions);
+                    if (commentView.isCommentsVisible()) commentView.renderState(getActiveState());
+                }
+                return;
+            }
+            if (result.updatedOrders && runtimeInstalled && result.state.videoNo === currentVideoNo) {
+                if (result.restrictions.size)
+                    commentChapters.removeRestrictedComments(currentVideoNo, result.restrictions);
+                const active = getActiveState();
+                const updated = result.updatedOrders.get(active);
+                if (updated && commentView.isCommentsVisible()) commentView.appendRows(active, [], updated);
+            }
             if (
                 runtimeInstalled &&
                 isFeatureEnabled() &&
@@ -308,7 +326,7 @@
 
             if (result.status === "loaded" && !result.initial) {
                 if (focusRequest && result.added[0]) focusRequest.resultKey = result.added[0].key;
-                commentView.appendRows(result.state, result.added);
+                commentView.appendRows(result.state, result.added, result.updated);
             } else if (result.initial) {
                 commentView.renderState(result.state, { restoreScroll: false });
             } else {

@@ -71,7 +71,7 @@ function rewindDetail(
     return response;
 }
 
-function fixture(t) {
+function fixture(t, { captureTrustedClicks = false } = {}) {
     const dom = new JSDOM('<div id="player_layout" class="chzzk_player type_vod"></div>', {
         url: url(1),
         runScripts: "outside-only",
@@ -79,6 +79,15 @@ function fixture(t) {
     });
     const w = dom.window;
     w.Promise.allSettled = undefined;
+    // jsdom clicks are untrusted. Capture the real button callback for explicit-gesture cases only.
+    const clickHandlers = new WeakMap();
+    if (captureTrustedClicks) {
+        const listen = w.HTMLButtonElement.prototype.addEventListener;
+        w.HTMLButtonElement.prototype.addEventListener = function (type, callback, ...options) {
+            if (type === "click") clickHandlers.set(this, callback);
+            return listen.call(this, type, callback, ...options);
+        };
+    }
     const { document } = w;
     const host = document.getElementById("player_layout");
     const files = (names) => {
@@ -242,6 +251,18 @@ function fixture(t) {
         get paused() {
             return this.state.paused;
         }
+        get muted() {
+            return this.video.muted;
+        }
+        set muted(value) {
+            this.video.muted = value;
+        }
+        get volume() {
+            return this.video.volume;
+        }
+        set volume(value) {
+            this.video.volume = value;
+        }
         set playbackRate(value) {
             this.state.playbackRate = value;
         }
@@ -281,6 +302,7 @@ function fixture(t) {
     files(["shared/data.js", "content.js", "features/routeBridgePage.js"]);
     w.CheeseSpanner.utils.bindFeatureOptions = (handler) => handlers.push(handler);
     files([
+        "shared/volumeControlsPage.js",
         "features/liveMultiview/model.js",
         "features/liveMultiview/view.js",
         "features/vodMultiview/rewindSourcePage.js",
@@ -356,6 +378,10 @@ function fixture(t) {
         status,
         move,
         byText,
+        trustedClick(button) {
+            assert.ok(clickHandlers.has(button));
+            clickHandlers.get(button).call(button, { target: button, currentTarget: button, isTrusted: true });
+        },
     };
 }
 
@@ -929,7 +955,11 @@ test("compact replay actions retain accessible status and retry without a perman
     assert.equal(mainRow.querySelector(".bcvm-role").textContent, "메인");
     assert.equal(mainRow.querySelector(".bcvm-channel").textContent, "메인 채널");
     assert.equal(mainRow.querySelector(".bcvm-title").textContent, "다시보기 1");
-    assert.equal(mainRow.querySelector("button"), null);
+    const mainActions = mainRow.querySelectorAll("button");
+    assert.equal(mainActions.length, 1);
+    assert.ok(mainActions[0].classList.contains("bcvm-solo"));
+    assert.equal(mainActions[0].getAttribute("aria-disabled"), "true");
+    assert.match(f.document.getElementById(mainActions[0].getAttribute("aria-describedby")).textContent, /재생/);
     assert.equal(row.querySelector(".bcvm-role").textContent, "서브 1");
     assert.equal(toggle.nextElementSibling, remove);
     assert.equal(remove.textContent, "");
@@ -1891,18 +1921,55 @@ test("common interval jump seeks the owned main once and preserves pause, rate a
     f.main.volume = 0.35;
     f.main.muted = false;
     const button = timeline.querySelector(".bcvm-timeline-jump");
-    assert.equal(button.disabled, false);
+    assert.equal(button.getAttribute("aria-disabled"), "false");
+    const seekCommands = [];
+    f.document.addEventListener("cheese-spanner:vod-multiview:command", ({ detail }) => {
+        if (detail.action === "seek") seekCommands.push(detail.at);
+    });
+    button.focus();
     button.click();
     assert.deepEqual(f.main.seeks, [30]);
     assert.equal(f.main.paused, true);
     assert.equal(f.main.state.playbackRate, 1.5);
     assert.equal(f.main.volume, 0.35);
     assert.equal(f.main.muted, false);
-    assert.equal(button.disabled, true, "a pending native seek disables another jump");
+    assert.equal(button.getAttribute("aria-disabled"), "true");
+    assert.equal(button.disabled, false, "the pending button remains keyboard focusable");
+    assert.equal(f.document.activeElement, button);
+    button.click();
+    assert.equal(seekCommands.length, 1, "a pending native seek prevents a second jump command");
     f.main.seeked();
     assert.equal(timeline.querySelector(".bcvm-timeline-now").textContent, "현재 20:00:30");
-    assert.equal(button.disabled, false);
+    assert.equal(button.getAttribute("aria-disabled"), "false");
+    assert.equal(f.document.activeElement, button);
     assert.equal(f.main.playCalls, 0);
+});
+
+test("a common interval jump takes precedence over a previous comment timestamp", async (t) => {
+    const f = fixture(t);
+    f.apply(true);
+    f.open();
+    f.add(2);
+    await flush();
+    const timeline = f.document.querySelector(TIMELINE);
+    await toggleTimeline(timeline);
+    f.files(["features/autoQualityPage.js"]);
+    f.document.documentElement.setAttribute(QUALITY_STATE_ATTR, '{"enabled":true,"quality":"1080p"}');
+    f.w.dispatchEvent(new f.w.Event(QUALITY_STATE_EVENT));
+
+    const comment = f.document.createElement("button");
+    comment.textContent = "01:15";
+    f.document.body.append(comment);
+    comment.addEventListener("click", () => f.move(75));
+    comment.click();
+    assert.equal(f.main.video.currentTime, 75);
+
+    timeline.querySelector(".bcvm-timeline-jump").click();
+    f.main.seeked();
+    assert.equal(f.main.video.currentTime, 30);
+    // The first delayed comment seek runs 500 ms after the original click.
+    await new Promise((resolve) => setTimeout(resolve, 620));
+    assert.equal(f.main.video.currentTime, 30);
 });
 
 test("the last frame of the main replay still permits a jump to the shared interval", async (t) => {
@@ -1918,7 +1985,7 @@ test("the last frame of the main replay still permits a jump to the shared inter
     f.move(120);
     f.main.emit("ended");
     const jump = timeline.querySelector(".bcvm-timeline-jump");
-    assert.equal(jump.disabled, false);
+    assert.equal(jump.getAttribute("aria-disabled"), "false");
     assert.match(timeline.querySelector(".bcvm-timeline-now").textContent, /20:02:00/);
     jump.click();
     assert.deepEqual(f.main.seeks, [30]);
@@ -2032,18 +2099,18 @@ test("timeline distinguishes disjoint and unverified ranges and updates after re
     const timeline = f.document.querySelector(TIMELINE);
     await toggleTimeline(timeline);
     assert.match(timeline.textContent, /함께 겹치는 구간은 없습니다/);
-    assert.equal(timeline.querySelector(".bcvm-timeline-jump").disabled, true);
+    assert.equal(timeline.querySelector(".bcvm-timeline-jump").getAttribute("aria-disabled"), "true");
     assert.equal(timeline.querySelectorAll(".bcvm-timeline-overlap").length, 0);
     f.remove();
     assert.equal(timeline.querySelectorAll(".bcvm-timeline-point").length, 4);
     assert.equal(timeline.querySelectorAll(".bcvm-timeline-track").length, 1);
-    assert.equal(timeline.querySelector(".bcvm-timeline-jump").disabled, false);
+    assert.equal(timeline.querySelector(".bcvm-timeline-jump").getAttribute("aria-disabled"), "false");
     f.responses.set(4, detail(4, { liveOpenDate: null }));
     f.add(4);
     await flush();
     assert.equal(timeline.querySelectorAll(".bcvm-timeline-point").length, 4);
     assert.equal(timeline.querySelector('[data-video-no="4"]'), null);
-    assert.equal(timeline.querySelector(".bcvm-timeline-jump").disabled, true);
+    assert.equal(timeline.querySelector(".bcvm-timeline-jump").getAttribute("aria-disabled"), "true");
     assert.match(timeline.textContent, /방송 시각이 확인된 영상부터/);
     assert.ok(!timeline.innerHTML.includes("NaN"));
     assert.deepEqual(f.main.seeks, []);
@@ -2158,7 +2225,7 @@ test("closed timeline metadata cannot recreate rows after navigation", async (t)
     f.add(2);
     const timeline = f.document.querySelector(TIMELINE);
     await toggleTimeline(timeline);
-    assert.equal(timeline.querySelector(".bcvm-timeline-jump").disabled, true);
+    assert.equal(timeline.querySelector(".bcvm-timeline-jump").getAttribute("aria-disabled"), "true");
     assert.ok(!timeline.innerHTML.includes("NaN"));
     f.w.history.pushState({}, "", "/");
     await flush();
@@ -2227,6 +2294,10 @@ test("replay panel opens with addition collapsed and keeps playback while adding
     const toolbar = f.document.querySelector(TOOLBAR);
     const toggle = toolbar.querySelector(".bcvm-add-toggle");
     const add = f.document.getElementById(toggle.getAttribute("aria-controls"));
+    const empty = toolbar.querySelector(".bcvm-empty");
+    assert.match(empty.textContent, /채널 이름/);
+    const exampleUrl = empty.textContent.match(/https:\/\/[^\s)]+/)?.[0];
+    assert.ok(f.w.CheeseSpanner.vodMultiviewMetadata.videoNoFromUrl(exampleUrl));
     assert.equal(add.hidden, true);
     assert.equal(toggle.getAttribute("aria-expanded"), "false");
     assert.equal(f.document.activeElement, toggle);
@@ -2702,6 +2773,12 @@ test("toggles the controls beside the video and falls back below it when the sid
     const source = sub.srcObject;
     const mainSource = f.main.srcObject;
     assert.equal(sub.paused, false);
+
+    f.w.innerWidth = 420;
+    f.w.dispatchEvent(new f.w.Event("resize"));
+    const left = row.getBoundingClientRect().left + parseFloat(toolbar.style.getPropertyValue("--bcvm-toolbar-left"));
+    assert.ok(left >= row.getBoundingClientRect().left + 8);
+    assert.ok(left + parseFloat(toolbar.style.getPropertyValue("--bcvm-toolbar-width")) <= f.w.innerWidth - 8);
 
     f.w.innerWidth = 900;
     f.w.dispatchEvent(new f.w.Event("resize"));
@@ -3230,4 +3307,360 @@ test("reuses one native slot across 100 additions, removals, option changes and 
     }
     assert.equal(sub.providers.length, 100);
     assert.ok(sub.providers.every((provider) => provider.closed));
+});
+
+test("an explicitly re-added replay mutes both the reused SDK player and its owned media before playback", async (t) => {
+    const f = fixture(t);
+    f.apply(true);
+    f.open();
+    f.add(2);
+    await flush();
+    const [main, sub] = f.players;
+    const native = [main.srcObject, main.video.currentTime, main.paused, main.video.muted, main.playCalls];
+    const slot = f.w.CheeseSpannerVodNative.getAuxiliaries()[0];
+    for (const muted of [false, true]) {
+        sub.muted = muted;
+        sub.video.muted = muted;
+        const previous = sub.srcObject;
+        f.remove();
+        assert.equal(await slot.idle, true);
+        assert.equal(sub.video.muted, true);
+        f.add(2);
+        await flush();
+        assert.equal(f.w.CheeseSpannerVodNative.getAuxiliaries()[0], slot);
+        assert.notEqual(sub.srcObject, previous);
+        assert.deepEqual([sub.muted, sub.video.muted], [true, true]);
+        sub.loaded(60);
+        sub.seeked();
+        await flush();
+        assert.equal(sub.paused, false);
+        assert.deepEqual([sub.muted, sub.video.muted], [true, true]);
+        assert.deepEqual(
+            [main.srcObject, main.video.currentTime, main.paused, main.video.muted, main.playCalls],
+            native
+        );
+    }
+});
+
+test("only explicitly re-adding the same verified replay restores its mute state at the same volume", async (t) => {
+    const f = fixture(t, { captureTrustedClicks: true });
+    const undo = () => f.document.querySelector(".bcvm-restore-audio");
+    const remove = () => f.trustedClick(f.document.querySelector(".bcvm-remove"));
+    f.apply(true);
+    f.open();
+    f.add(2);
+    await flush();
+    const [main, sub] = f.players;
+    const toggle = sub.querySelector(".pzp-pc__volume-button");
+    let muteClicks = 0;
+    toggle.addEventListener("click", () => {
+        muteClicks++;
+        sub.video.muted = sub.muted = !sub.muted;
+    });
+    const native = [main.srcObject, main.video.currentTime, main.video.muted, main.paused, main.playCalls];
+    const ready = async () => {
+        sub.loaded(60);
+        sub.seeked();
+        await flush();
+    };
+    await ready();
+    for (const { muted, before, after, expectedClicks } of [
+        { muted: false, before: 0.62, after: 0.62, expectedClicks: 1 },
+        { muted: true, before: 0.19, after: 0.19, expectedClicks: 0 },
+        { muted: false, before: 0.12, after: 0.97, expectedClicks: 0 },
+    ]) {
+        sub.video.volume = before;
+        sub.video.muted = sub.muted = muted;
+        remove();
+        await flush();
+        const calls = sub.playCalls;
+        const requests = f.requests.length;
+        f.openAdd();
+        assert.equal(undo().hidden, false);
+        assert.ok(undo().textContent.includes("다시보기 2"));
+        undo().click();
+        assert.equal(f.requests.length, requests);
+        assert.equal(sub.playCalls, calls);
+        assert.equal(sub.srcObject, null);
+        const clicks = muteClicks;
+        f.trustedClick(undo());
+        await flush();
+        assert.equal(sub.video.muted, true);
+        sub.video.volume = after;
+        await ready();
+        assert.equal(muteClicks - clicks, expectedClicks);
+        assert.deepEqual([sub.video.muted, sub.muted], [!expectedClicks, !expectedClicks]);
+        assert.deepEqual(
+            [main.srcObject, main.video.currentTime, main.video.muted, main.paused, main.playCalls],
+            native
+        );
+        if (before !== after) assert.match(f.document.querySelector(".bcvm-notice").textContent, /음소거로 추가/);
+    }
+    sub.video.muted = sub.muted = false;
+    remove();
+    await flush();
+    f.add(2);
+    await flush();
+    await ready();
+    assert.equal(sub.muted, true);
+    f.openAdd();
+    assert.equal(undo().hidden, true);
+});
+
+test("mute restore rejects changed metadata, source replacement, ordinary selection and delayed synchronization", async (t) => {
+    for (const mode of [
+        "id",
+        "channel",
+        "timeline",
+        "main",
+        "adjacent",
+        "overlap",
+        "late",
+        "source",
+        "disable",
+        "expiry",
+    ]) {
+        await t.test(mode, async (t) => {
+            const f = fixture(t, { captureTrustedClicks: true });
+            const undo = () => f.document.querySelector(".bcvm-restore-audio");
+            const remove = () => f.trustedClick(f.document.querySelector(".bcvm-remove"));
+            f.apply(true);
+            f.open();
+            f.add(2);
+            await flush();
+            const sub = f.players[1];
+            const ready = async () => {
+                sub.loaded(60);
+                sub.seeked();
+                await flush();
+            };
+            await ready();
+            sub.video.muted = sub.muted = false;
+            let toggles = 0;
+            sub.querySelector(".pzp-pc__volume-button").addEventListener("click", () => {
+                toggles++;
+                sub.video.muted = sub.muted = !sub.muted;
+            });
+            remove();
+            await flush();
+            f.openAdd();
+            assert.equal(undo().hidden, false);
+            if (mode === "source" || mode === "disable" || mode === "expiry") {
+                if (mode === "source") f.main.emit("emptied");
+                if (mode === "disable") {
+                    f.apply(false);
+                    f.apply(true);
+                    f.open();
+                    f.openAdd();
+                }
+                if (mode === "expiry") {
+                    const now = f.w.Date.now;
+                    f.w.Date.now = () => now() + 300001;
+                    f.trustedClick(undo());
+                }
+                assert.equal(undo().hidden, true);
+                assert.equal(sub.srcObject, null);
+                return;
+            }
+            if (mode === "adjacent") {
+                f.add(3);
+                await flush();
+                await ready();
+                assert.equal(sub.muted, true);
+                assert.equal(toggles, 0);
+                return;
+            }
+            if (mode === "id") f.responses.set(2, detail(2, { videoId: "media_changed" }));
+            if (mode === "channel") f.responses.set(2, detail(2, { channel: { channelId: "b".repeat(32) } }));
+            if (mode === "timeline") f.responses.set(2, detail(2, { liveOpenDate: "2026-11-09 20:00:29" }));
+            if (mode === "main") f.responses.set(1, detail(1, { channel: { channelId: "c".repeat(32) } }));
+            if (mode === "overlap") f.move(3);
+            let finish;
+            if (mode === "late") f.responses.set(2, new Promise((resolve) => (finish = resolve)));
+            f.trustedClick(undo());
+            await flush();
+            if (mode === "late") {
+                remove();
+                finish(detail(2));
+                await flush();
+                assert.equal(sub.srcObject, null);
+                assert.equal(toggles, 0);
+                return;
+            }
+            if (mode === "overlap") {
+                assert.equal(sub.srcObject, null);
+                f.move(40);
+                await flush();
+            }
+            await ready();
+            assert.equal(sub.muted, true);
+            assert.equal(toggles, 0);
+        });
+    }
+});
+
+async function prepareSoloReplays(t) {
+    const f = fixture(t, { captureTrustedClicks: true });
+    f.apply(true);
+    f.open();
+    for (const no of [2, 3]) {
+        f.add(no);
+        await flush();
+        const sub = f.players[no - 1];
+        sub.loaded(60);
+        sub.seeked();
+        await flush();
+    }
+    for (const [index, player] of f.players.entries()) {
+        player.muted = false;
+        player.volume = (index + 1) / 4;
+    }
+    await flush();
+    const button = (index) => f.document.querySelectorAll(TOOLBAR + " .bcvm-solo")[index];
+    const mix = () => f.players.map((player) => [player.muted, player.volume, player.playCalls]);
+    return { f, button, mix };
+}
+
+test("VOD solo changes the native mute state and makes a muted or zero-volume choice audible", async (t) => {
+    const { f, button, mix } = await prepareSoloReplays(t);
+    const [main, target, other] = f.players;
+    const selected = button(1);
+    const savedAudio = [];
+    main.video.addEventListener("volumechange", () => savedAudio.push([main.muted, main.volume]));
+    for (const { muted, volume } of [
+        { muted: true, volume: 0 },
+        { muted: false, volume: 0 },
+        { muted: true, volume: 0.5 },
+    ]) {
+        target.muted = muted;
+        target.volume = volume;
+        await flush();
+        const before = mix();
+        assert.equal(selected.getAttribute("aria-disabled"), "false");
+        selected.click();
+        assert.deepEqual(mix(), before, "a synthetic click cannot change native audio");
+
+        selected.focus();
+        f.trustedClick(selected);
+        await flush();
+        assert.equal(selected.getAttribute("aria-pressed"), "true");
+        assert.equal(f.document.activeElement, selected);
+        assert.equal(main.muted, true);
+        assert.equal(other.muted, true);
+        assert.equal(target.muted, false);
+        assert.equal(target.volume, volume || 0.05);
+        assert.equal(main.volume, before[0][1]);
+        assert.equal(other.volume, before[2][1]);
+        assert.deepEqual(
+            mix().map((row) => row[2]),
+            before.map((row) => row[2])
+        );
+
+        f.trustedClick(selected);
+        await flush();
+        assert.equal(selected.getAttribute("aria-pressed"), "false");
+        assert.deepEqual(mix(), before);
+    }
+
+    assert.deepEqual(savedAudio, [], "temporary main mute and restore do not reach the preference writer");
+    main.muted = true;
+    main.volume = 0;
+    const before = mix();
+    f.trustedClick(selected);
+    f.trustedClick(button(0));
+    await flush();
+    assert.equal(button(0).getAttribute("aria-pressed"), "true");
+    assert.equal(selected.getAttribute("aria-pressed"), "false");
+    assert.deepEqual([main.muted, main.volume], [false, 0.05]);
+    assert.equal(target.muted, true);
+    assert.equal(other.muted, true);
+    f.trustedClick(button(0));
+    assert.deepEqual(mix(), before, "switching targets restores the original mix");
+});
+
+test("VOD solo rolls back native setters and preserves manual mixer edits", async (t) => {
+    const { f, button, mix } = await prepareSoloReplays(t);
+    const [main, target, other] = f.players;
+    const selected = button(1);
+    target.volume = 0;
+    await flush();
+    const before = mix();
+    Object.defineProperty(target, "volume", {
+        configurable: true,
+        get: () => target.video.volume,
+        set: () => {
+            throw new Error("native volume setter failed");
+        },
+    });
+    f.trustedClick(selected);
+    assert.equal(selected.getAttribute("aria-pressed"), "false");
+    assert.deepEqual(mix(), before, "both peers are restored if enabling the target fails");
+    delete target.volume;
+
+    f.trustedClick(selected);
+    await flush();
+    assert.equal(selected.getAttribute("aria-pressed"), "true");
+    main.volume = 0.7;
+    main.emit("volumechange");
+    await flush();
+    assert.equal(selected.getAttribute("aria-pressed"), "false");
+    assert.deepEqual([main.muted, main.volume], [false, 0.7]);
+    assert.equal(target.volume, 0);
+    assert.equal(other.muted, false);
+
+    f.trustedClick(selected);
+    await flush();
+    target.muted = true;
+    target.emit("volumechange");
+    await flush();
+    assert.equal(selected.getAttribute("aria-pressed"), "false");
+    assert.equal(target.muted, true, "a user mute is preserved");
+    assert.equal(target.volume, 0);
+    assert.equal(main.muted, false);
+    assert.equal(other.muted, false);
+});
+
+test("VOD solo restores owned players when playback, visibility, or source identity changes", async (t) => {
+    for (const reason of [
+        "pause",
+        "remove",
+        "same node new src",
+        "same slot next replay",
+        "ad",
+        "mini player",
+        "hidden",
+        "options off",
+    ]) {
+        await t.test(reason, async (t) => {
+            const { f, button } = await prepareSoloReplays(t);
+            const [main, target, other] = f.players;
+            target.muted = true;
+            target.volume = 0;
+            f.trustedClick(button(1));
+            await flush();
+            assert.equal(button(1).getAttribute("aria-pressed"), "true");
+            assert.equal(main.muted, true);
+            assert.equal(other.muted, true);
+            if (reason === "pause") target.pause();
+            if (reason === "remove") f.trustedClick(f.document.querySelector(TOOLBAR + " .bcvm-remove"));
+            if (reason === "same node new src") other.video.setAttribute("src", "/next-frame.mp4");
+            if (reason === "same slot next replay") other.shadowRoot.dataset.bcvmVideoNo = "9";
+            if (reason === "ad") main.shadowRoot.classList.add("pzp-pc--adbreak");
+            if (reason === "mini player") main.shadowRoot.parentElement.classList.add("miniplayer");
+            if (reason === "hidden") {
+                Object.defineProperty(f.document, "hidden", { configurable: true, value: true });
+                f.document.dispatchEvent(new f.w.Event("visibilitychange"));
+            }
+            if (reason === "options off") f.apply(false);
+            await flush();
+            assert.notEqual(button(1)?.getAttribute("aria-pressed"), "true");
+            assert.deepEqual([main.muted, main.volume], [false, 0.25], reason);
+            if (reason === "same node new src" || reason === "same slot next replay")
+                assert.equal(other.muted, true, "the old mix is not applied to a replacement");
+            if (reason === "remove") {
+                f.openAdd();
+                assert.match(f.document.querySelector(".bcvm-restore-audio").textContent, /음소거 유지/);
+            } else if (reason !== "options off") assert.deepEqual([target.muted, target.volume], [true, 0]);
+        });
+    }
 });

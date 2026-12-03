@@ -27,6 +27,8 @@ function loadModules(globals = {}) {
         ...globals,
     });
     vm.runInContext(read("shared/data.js"), context);
+    // The page provides this utility through content.js before the repository is created.
+    context.CheeseSpanner.utils.sleep = (ms) => new Promise((resolve) => context.setTimeout(resolve, ms));
     for (const file of ["features/videoSearch/model.js", "features/videoSearch/repository.js"]) {
         vm.runInContext(read(file), context);
     }
@@ -88,6 +90,225 @@ const makeVideos = (count, offset = 0, title = "video") =>
         videoTitle: `${title} ${offset + index}`,
     }));
 
+test("a slow video leaves free slots within each batch and the search finds matches in later batches", async () => {
+    const fake = createFakeTimers();
+    const root = loadModules(fake.globals);
+    const concurrency = 6;
+    const batchSize = concurrency + 2;
+    const videos = makeVideos(batchSize + 2);
+    const oldestVideoNo = videos.at(-1).videoNo;
+    const requests = [];
+    const checked = [];
+    let active = 0;
+    let peak = 0;
+    let finish;
+    const finished = new Promise((resolve) => {
+        finish = resolve;
+    });
+    const repository = createRepo(root, {
+        fetchJson: async () => ({ content: { data: videos, last: true } }),
+        fetchChzzkCommentPage: ({ objectId }) =>
+            new Promise((resolve) => {
+                peak = Math.max(peak, ++active);
+                requests.push({
+                    objectId,
+                    release() {
+                        active--;
+                        const data =
+                            objectId === oldestVideoNo ? [{ comment: { content: "needle in the oldest video" } }] : [];
+                        resolve({ comments: { data } });
+                    },
+                });
+            }),
+        onCommentProgress: (progress) => {
+            if (progress.force) finish(progress.checked);
+            else checked.push(progress.checked);
+        },
+    });
+    repository.setContext(CHANNEL, "needle", { ...repoOptions, videoSearchCommentMaxVideos: batchSize });
+    const entry = await repository.buildIndex(CHANNEL);
+    repository.scheduleCommentSearch();
+    fake.fireLatest();
+    assert.equal(requests.length, concurrency);
+    requests[1].release();
+    await flush();
+    assert.equal(requests.length, concurrency + 1, "the next request starts while the first video is still blocked");
+    requests[2].release();
+    await flush();
+    assert.deepEqual(
+        requests.map((request) => request.objectId),
+        videos.slice(0, batchSize).map((video) => video.videoNo)
+    );
+    requests[0].release();
+    for (const request of requests.slice(3)) request.release();
+    await flush();
+    assert.deepEqual(
+        checked,
+        videos.slice(0, batchSize).map((_, index) => index + 1)
+    );
+    assert.equal(requests.length, batchSize);
+    assert.ok(fake.fireLatest(), "the same search schedules its next batch");
+    await flush();
+    assert.deepEqual(
+        requests.map((request) => request.objectId),
+        videos.map((video) => video.videoNo)
+    );
+    for (const request of requests.slice(batchSize)) request.release();
+    assert.equal(await finished, videos.length);
+    assert.equal(peak, concurrency);
+    assert.deepEqual(
+        Array.from(root.videoSearchModel.filterVideosByNormalizedQuery(entry.videos, "needle"), (v) => v.videoNo),
+        [oldestVideoNo]
+    );
+});
+
+test("cancelling between batches prevents the remaining video comments from being requested", async () => {
+    const fake = createFakeTimers();
+    const root = loadModules(fake.globals);
+    const requests = [];
+    const completions = [];
+    const repository = createRepo(root, {
+        fetchJson: async () => ({ content: { data: makeVideos(5), last: true } }),
+        fetchChzzkCommentPage: async ({ objectId }) => {
+            requests.push(objectId);
+            return { comments: { data: [] } };
+        },
+        onCommentProgress: (progress) => {
+            if (progress.force) completions.push(progress.checked);
+        },
+    });
+    repository.setContext(CHANNEL, "needle", repoOptions);
+    await repository.buildIndex(CHANNEL);
+    repository.scheduleCommentSearch();
+    assert.ok(fake.fireLatest());
+    await flush();
+    assert.deepEqual(requests, ["1000", "1001"]);
+    assert.equal(fake.pending(), 1, "continuation is waiting between batches");
+
+    repository.cancelCommentSearch();
+    fake.fireLatest();
+    await flush();
+    assert.deepEqual(requests, ["1000", "1001"]);
+    assert.deepEqual(completions, []);
+});
+
+test("a failed later comment page preserves visible hits and a successful retry replaces them", async () => {
+    const fake = createFakeTimers();
+    const root = loadModules(fake.globals);
+    const offsets = [];
+    let retry = false;
+    let finish;
+    const repository = createRepo(root, {
+        fetchJson: async () => ({ content: { data: makeVideos(1), last: true } }),
+        fetchChzzkCommentPage: async ({ offset }) => {
+            offsets.push(offset);
+            if (offset && !retry) throw new Error("second page failed");
+            const comment = { content: "needle first", deleted: retry };
+            const data = offset
+                ? [{ comment: { content: "needle second" } }]
+                : [{ comment, replyComments: [{ comment: { hideByCleanBot: true, content: "needle hidden" } }] }];
+            return { comments: { data, page: { next: offset ? null : 31 } } };
+        },
+        onCommentProgress: (progress) => progress?.force && finish(),
+    });
+    repository.setContext(CHANNEL, "needle", { ...repoOptions, videoSearchCommentMaxPagesPerVideo: 2 });
+    const [video] = (await repository.buildIndex(CHANNEL)).videos;
+    async function search() {
+        const finished = new Promise((resolve) => {
+            finish = resolve;
+        });
+        repository.scheduleCommentSearch();
+        fake.fireLatest();
+        await finished;
+        return Array.from(root.videoSearchModel.getCommentMatchTexts(video, "needle"));
+    }
+    assert.deepEqual(await search(), ["needle first"]);
+    assert.match(video.commentError, /second page failed/);
+    retry = true;
+    assert.deepEqual(await search(), ["needle second"]);
+    assert.equal(video.commentError, null);
+    assert.deepEqual(offsets, [0, 31, 0, 31]);
+});
+
+test("search indexes both reply locations and retracts restricted BEST comments and replies by ID across pages", async () => {
+    const fake = createFakeTimers();
+    const root = loadModules(fake.globals);
+    const finished = Promise.withResolvers();
+    const row = (id, content, extra = {}) => ({ comment: { commentId: id, content, ...extra } });
+    const parent = row(1, "parent", { replyComments: [row(2, "nested reply"), row(3, "later hidden")] });
+    parent.replyComments = [row(4, "sibling reply")];
+    const repository = createRepo(root, {
+        fetchJson: async () => ({ content: { data: makeVideos(1), last: true } }),
+        fetchChzzkCommentPage: async ({ offset }) =>
+            offset
+                ? {
+                      comments: {
+                          data: [
+                              row(9, "", { deleted: true }),
+                              row(1, "parent", {
+                                  replyComments: [row(3, "", { hideByCleanBot: true })],
+                              }),
+                          ],
+                          page: { next: null },
+                      },
+                  }
+                : { bestComments: [row(9, "old BEST text")], comments: { data: [parent], page: { next: 1 } } },
+        onCommentProgress: (update) => update.force && finished.resolve(),
+    });
+    repository.setContext(CHANNEL, "reply", { ...repoOptions, videoSearchCommentMaxPagesPerVideo: 2 });
+    const entry = await repository.buildIndex(CHANNEL);
+    repository.scheduleCommentSearch();
+    fake.fireLatest();
+    await finished.promise;
+    assert.deepEqual(Array.from(entry.videos[0].commentTexts), ["parent", "sibling reply", "nested reply"]);
+    assert.deepEqual(Array.from(root.videoSearchModel.getCommentMatchTexts(entry.videos[0], "hidden")), []);
+});
+
+test("index rebuilds reuse only recent successful comments of the same channel and active video", async () => {
+    const fake = createFakeTimers();
+    let now = 1_000_000;
+    const root = loadModules({ ...fake.globals, Date: { now: () => now } });
+    const requests = [];
+    let finish;
+    let open = true;
+    const repository = createRepo(root, {
+        fetchJson: async () => ({
+            content: { data: makeVideos(2).map((v, i) => ({ ...v, commentActive: i === 0 || open })), last: true },
+        }),
+        fetchChzzkCommentPage: async ({ objectId }) => {
+            requests.push(objectId);
+            return { comments: { data: [{ comment: { content: "needle" } }] } };
+        },
+        onCommentProgress: (progress) => progress?.force && finish(),
+    });
+    async function search(channel) {
+        repository.setContext(channel, "needle", repoOptions);
+        const entry = await repository.buildIndex(channel);
+        const finished = new Promise((resolve) => {
+            finish = resolve;
+        });
+        repository.scheduleCommentSearch();
+        fake.fireLatest();
+        await finished;
+        return entry;
+    }
+    repository.setContext("a", "needle", repoOptions);
+    await repository.buildIndex("a");
+    now += 4 * 60_000;
+    await search("a");
+    open = false;
+    now += 60_000;
+    const refreshed = await search("a");
+    assert.deepEqual(requests, ["1000", "1001"], "refreshing titles reuses recently fetched comments");
+    assert.equal(refreshed.videos[0].commentNorm, "needle");
+    assert.equal(refreshed.videos[1].commentNorm, "", "a newly disabled comment section is empty");
+    await search("b");
+    assert.deepEqual(requests, ["1000", "1001", "1000"], "the same video number in another channel is fetched");
+    now += 4 * 60_000;
+    await search("a");
+    assert.deepEqual(requests, ["1000", "1001", "1000", "1000"], "reuse does not renew the original timestamp");
+});
+
 test("R1-23: a bare numeric watchTimeline is treated as a seconds position, never a ratio or percentage", () => {
     // The seconds unit is the current assumption (detail API meaning); the list API's unit is not measured yet.
     const model = loadModules().videoSearchModel;
@@ -145,14 +366,16 @@ test("R2-121: a query spanning the end of one comment and the start of another i
     assert.equal(model.buildCommentNorm(["감사합니다", "음악 좋네요"]).includes("다음"), false);
 });
 
-test("R1-21: changing the query while comments load waits for the delay and stays within the per-query cap", async () => {
+test("R1-21: changing the query while comments load cancels the old run and waits for the new delay", async () => {
     const fake = createFakeTimers();
     const root = loadModules(fake.globals);
+    const videos = makeVideos(8);
+    const batchSize = repoOptions.videoSearchCommentMaxVideos;
     const requests = [];
     const repository = createRepo(root, {
-        fetchJson: async () => ({ content: { data: makeVideos(8), last: true } }),
+        fetchJson: async () => ({ content: { data: videos, last: true } }),
         fetchChzzkCommentPage: ({ objectId, signal }) => {
-            const request = { objectId, query: null, resolve: null };
+            const request = { objectId, signal, resolve: null };
             requests.push(request);
             return new Promise((resolve, reject) => {
                 request.resolve = () => resolve({ comments: { data: [] } });
@@ -167,24 +390,30 @@ test("R1-21: changing the query while comments load waits for the delay and stay
     repository.scheduleCommentSearch();
     assert.ok(fake.fireLatest());
     await flush();
-    assert.equal(requests.length, 2);
+    assert.equal(requests.length, batchSize);
 
     repository.setContext("a", "abc", repoOptions);
     repository.scheduleCommentSearch();
     await flush();
     await flush();
     // The aborted run must not start the new generation before its delay timer.
-    assert.equal(requests.length, 2);
+    assert.equal(requests.length, batchSize);
+    assert.ok(requests.every((request) => request.signal.aborted));
     assert.equal(fake.pending(), 1);
 
     assert.ok(fake.fireLatest());
-    for (let round = 0; round < 6; round++) {
+    for (let start = 0; start < videos.length; start += batchSize) {
+        const requestOffset = batchSize + start;
         await flush();
-        for (const request of requests.slice(2)) request.resolve();
-        while (fake.fireLatest());
+        assert.equal(requests.length, requestOffset + batchSize);
+        for (const request of requests.slice(requestOffset)) request.resolve();
+        await flush();
+        if (start + batchSize < videos.length) assert.ok(fake.fireLatest());
     }
-    // One generation fetches at most videoSearchCommentMaxVideos videos.
-    assert.equal(requests.length - 2, repoOptions.videoSearchCommentMaxVideos);
+    assert.deepEqual(
+        requests.slice(batchSize).map((request) => request.objectId),
+        videos.map((video) => video.videoNo)
+    );
 });
 
 // A repository whose index stays loading until released, so a comment run waits on its 250ms index poll.
@@ -200,11 +429,6 @@ function createIndexWaitHarness() {
             if (id) timers[id - 1] = null;
         },
     });
-    // content.js provides utils.sleep at runtime; same shape, on the fake timers.
-    root.utils.sleep = (ms) =>
-        new Promise((resolve) => {
-            timers.push({ callback: resolve, ms });
-        });
     let releaseIndex = null;
     const requests = [];
     const repository = createRepo(root, {
@@ -261,6 +485,7 @@ function createIndexWaitHarness() {
                 await harness.settle();
                 harness.fire(250);
                 harness.fire(1000);
+                harness.fire(0);
             }
             await harness.settle();
         },
@@ -286,11 +511,10 @@ test("R1-21: a start left pending by an older query does not run a newer query b
 
     assert.equal(harness.fire(1000), 1);
     await harness.drain();
-    assert.ok(
-        requests.length <= repoOptions.videoSearchCommentMaxVideos,
-        `C fetched ${requests.length} videos, cap ${repoOptions.videoSearchCommentMaxVideos}`
+    assert.deepEqual(
+        requests,
+        makeVideos(8).map((video) => video.videoNo)
     );
-    assert.equal(requests.length, repoOptions.videoSearchCommentMaxVideos);
 });
 
 test("R1-21: a query whose own delay ended while an older run was busy starts once that run exits", async () => {
@@ -307,7 +531,10 @@ test("R1-21: a query whose own delay ended while an older run was busy starts on
     assert.equal(requests.length, repoOptions.videoSearchCommentMaxVideos, "B starts without another delay");
 
     await harness.drain();
-    assert.equal(requests.length, repoOptions.videoSearchCommentMaxVideos, "B stays within the per-query cap");
+    assert.deepEqual(
+        requests,
+        makeVideos(8).map((video) => video.videoNo)
+    );
 });
 
 test("R2-153: an internal fetch timeout is recorded as an index failure, unlike a caller cancellation", async () => {
@@ -495,6 +722,282 @@ function pageOf(url) {
     return new URL(String(url)).searchParams.get("page");
 }
 
+test("a native page outside the index still displays the matching video and restores the original page", async () => {
+    const chrome = createFakeChrome({ sync: { videoSearchCommentEnabled: false, videoSearchMaxPages: 1 } });
+    const dom = createVideoSearchPage(chrome, {
+        extra: "<ol id='pages'><li><button>6</button></li></ol>",
+    });
+    const { document } = dom.window;
+    dom.window.fetch = async () =>
+        jsonResponse({ content: { data: [{ videoNo: 200, videoTitle: "찾던 방송 100%" }], last: false } });
+    await loadPage(dom);
+    typeQuery(dom, "찾던");
+    await waitForCondition(() => getStatus(dom).textContent.includes("1 / 1"));
+    const result = document.querySelector('#grid > [data-bcvs-injected] a[href="/video/200"]');
+    assert.equal(result?.querySelector("strong")?.textContent, "찾던 방송 100%");
+    assert.equal(document.getElementById("pages").getAttribute("data-bcvs-hide"), "1");
+    typeQuery(dom, "");
+    assert.equal(document.querySelector("[data-bcvs-injected], [data-bcvs-hide]"), null);
+    assert.equal(document.querySelector("#grid strong").textContent, "Existing 100");
+});
+
+test("search mounts on a single native video and leaves video links outside the videos panel alone", async () => {
+    const dom = createVideoSearchPage(createFakeChrome({ sync: { videoSearchCommentEnabled: false } }), {
+        cards: "<article><a href='/video/100'><strong>단독 방송</strong></a></article>",
+    });
+    const { document } = dom.window;
+    document.getElementById("wrap").id = "videos-PANEL";
+    document
+        .querySelector("main")
+        .insertAdjacentHTML("afterbegin", "<aside><a href='/video/900'>추천 영상</a></aside>");
+    dom.window.fetch = async () =>
+        jsonResponse({ content: { data: [{ videoNo: 100, videoTitle: "단독 방송" }], last: true } });
+    await loadPage(dom);
+    typeQuery(dom, "단독");
+    await waitForCondition(() => getStatus(dom).textContent === "1 / 1 (검색 완료)");
+    assert.equal(document.querySelector("[data-bcvs-grid]")?.id, "grid");
+    assert.equal(document.querySelector("#grid > [data-bcvs-injected] strong")?.textContent, "단독 방송");
+    assert.equal(document.querySelector("aside").closest("[data-bcvs-hide]"), null);
+});
+
+test("a card with its title beside the thumbnail link still shows the matched title", async () => {
+    const dom = createVideoSearchPage(createFakeChrome({ sync: { videoSearchCommentEnabled: false } }), {
+        cards: "<article><a href='/video/100'><img></a><strong>화면의 제목</strong></article>",
+    });
+    dom.window.fetch = async () =>
+        jsonResponse({
+            content: {
+                data: [
+                    { videoNo: 100, videoTitle: "화면의 제목" },
+                    { videoNo: 200, videoTitle: "찾던 제목" },
+                ],
+                last: true,
+            },
+        });
+    await loadPage(dom);
+    typeQuery(dom, "찾던");
+    await waitForCondition(() => getStatus(dom).textContent === "1 / 2 (검색 완료)");
+    const result = dom.window.document.querySelector("#grid > [data-bcvs-injected]");
+    assert.equal(result?.querySelector("strong")?.textContent, "찾던 제목");
+    assert.equal(result.querySelector("a").getAttribute("href"), "/video/200");
+});
+
+test("an unindexed single card supplies a sibling title layout without borrowing its views or needing tag links", async () => {
+    const dom = createVideoSearchPage(createFakeChrome({ sync: { videoSearchCommentEnabled: false } }), {
+        cards: "<article><a href='/video/999'><img></a><strong>원본</strong><span>777회</span></article>",
+    });
+    dom.window.fetch = async () =>
+        jsonResponse({
+            content: {
+                data: [
+                    { videoNo: 200, videoTitle: "검색 1", readCount: 12, tags: ["A&B", "두 번째"] },
+                    { videoNo: 201, videoTitle: "검색 2" },
+                ],
+                last: true,
+            },
+        });
+    await loadPage(dom);
+    typeQuery(dom, "검색");
+    const { document } = dom.window;
+    await waitForCondition(() => document.querySelectorAll("#grid > [data-bcvs-injected]").length === 2);
+    const [first, second] = document.querySelectorAll("#grid > [data-bcvs-injected]");
+    assert.equal(first.querySelector("strong").textContent, "검색 1");
+    assert.equal(first.querySelector("a").getAttribute("href"), "/video/200");
+    assert.equal(first.querySelector("span").textContent, "조회수 12회");
+    assert.deepEqual(
+        Array.from(first.querySelectorAll('a[href^="/videos?"]'), (link) => [
+            link.textContent,
+            new URL(link.href).searchParams.get("tags"),
+        ]),
+        [
+            ["A&B", "A&B"],
+            ["두 번째", "두 번째"],
+        ]
+    );
+    assert.equal(second.querySelector("span").textContent, "");
+    assert.equal(second.querySelector('a[href^="/videos?"]'), null);
+    typeQuery(dom, "");
+    assert.equal(document.querySelector("#grid article span").textContent, "777회");
+});
+
+for (const title of ["777회", "조회수 12회"]) {
+    test(`a title reading ${title} stays a title when the template has no separate view counter`, async () => {
+        const dom = createVideoSearchPage(createFakeChrome({ sync: { videoSearchCommentEnabled: false } }), {
+            cards: `<article><a href='/video/999'><strong>${title}</strong></a></article>`,
+        });
+        dom.window.fetch = async () =>
+            jsonResponse({ content: { data: [{ videoNo: 200, videoTitle: title, readCount: 56 }], last: true } });
+        await loadPage(dom);
+        typeQuery(dom, title);
+        await waitForCondition(() => dom.window.document.querySelector("[data-bcvs-injected] strong"));
+        assert.equal(dom.window.document.querySelector("[data-bcvs-injected] strong").textContent, title);
+    });
+}
+
+for (const templateHasDate of [true, false]) {
+    test(`a date-shaped title stays intact with ${templateHasDate ? "a" : "no"} native date`, async () => {
+        const dom = createVideoSearchPage(createFakeChrome({ sync: { videoSearchCommentEnabled: false } }), {
+            cards: `<article><a href='/video/999' class='_title_fixture'>12.03</a>${templateHasDate ? "<span class='date'>1일 전</span>" : ""}</article>`,
+        });
+        dom.window.fetch = async () =>
+            jsonResponse({
+                content: {
+                    data: [{ videoNo: 200, videoTitle: "11.02", publishDate: "2026-09-09 10:00:00" }],
+                    last: true,
+                },
+            });
+        await loadPage(dom);
+        typeQuery(dom, "11.02");
+        const { document } = dom.window;
+        await waitForCondition(() => document.querySelector("[data-bcvs-injected]"));
+        const result = document.querySelector("[data-bcvs-injected]");
+        assert.equal(result.querySelector("a").textContent, "11.02");
+        assert.equal(result.querySelector(".date")?.textContent, templateHasDate ? "26.09.09" : undefined);
+    });
+}
+
+for (const title of ["00:30", "1만회 시청된 라이브"]) {
+    test(`a template title reading ${title} cannot replace or remove the result link`, async () => {
+        const dom = createVideoSearchPage(createFakeChrome({ sync: { videoSearchCommentEnabled: false } }), {
+            cards: `<article><a class='_title_fixture' href='/video/999'>${title}</a></article>`,
+        });
+        dom.window.fetch = async () =>
+            jsonResponse({
+                content: { data: [{ videoNo: 200, videoTitle: "검색 대상 방송", duration: 125 }], last: true },
+            });
+        await loadPage(dom);
+        typeQuery(dom, "검색 대상");
+        const result = () => dom.window.document.querySelector("[data-bcvs-injected]");
+        await waitForCondition(result);
+        assert.equal(result().querySelector("a[href='/video/200']")?.textContent, "검색 대상 방송");
+    });
+}
+
+test("real duration and live-view labels update independently of the title and each other", async () => {
+    const dom = createVideoSearchPage(createFakeChrome({ sync: { videoSearchCommentEnabled: false } }), {
+        cards: [
+            "<article><span class='pv'>1만회 시청된 라이브</span><span class='pv'>1만회 시청된 라이브</span>",
+            "<a class='_title_fixture' href='/video/999'><span>00:30</span></a><span class='duration'>0:45</span></article>",
+        ].join(""),
+    });
+    dom.window.fetch = async () =>
+        jsonResponse({
+            content: {
+                data: [
+                    { videoNo: 200, videoTitle: "검색 A", duration: 125, livePv: 20000 },
+                    { videoNo: 201, videoTitle: "검색 B", duration: 90, livePv: 0 },
+                ],
+                last: true,
+            },
+        });
+    await loadPage(dom);
+    typeQuery(dom, "검색");
+    const { document } = dom.window;
+    await waitForCondition(() => document.querySelectorAll("[data-bcvs-injected]").length === 2);
+    const [first, second] = document.querySelectorAll("[data-bcvs-injected]");
+    assert.equal(first.querySelector("a[href='/video/200']")?.textContent, "검색 A");
+    assert.equal(second.querySelector("a[href='/video/201']")?.textContent, "검색 B");
+    assert.equal(first.querySelector(".duration").textContent, "2:05");
+    assert.equal(second.querySelector(".duration").textContent, "1:30");
+    assert.deepEqual(
+        Array.from(first.querySelectorAll(".pv"), (el) => el.textContent),
+        ["2만회 시청된 라이브", "2만회 시청된 라이브"]
+    );
+    assert.equal(second.querySelector(".pv"), null);
+});
+
+test("result cards use the matched video's tags and do not label an upload as a replay", async () => {
+    const dom = createVideoSearchPage(createFakeChrome({ sync: { videoSearchCommentEnabled: false } }), {
+        cards: [
+            "<article><a href='/video/100'><img><span class='_badge_fixture'><em>다시보기</em></span></a>",
+            "<a class='_title_fixture' href='/video/100'>원본<span class='blind'>동영상 엔드로 이동</span></a>",
+            "<div><a href='/videos?tags=원본'><span>원본</span></a></div></article>",
+            "<article><a href='/video/101'><strong>다른 원본</strong></a></article>",
+        ].join(""),
+    });
+    const { document } = dom.window;
+    dom.window.fetch = async () =>
+        jsonResponse({
+            content: {
+                data: [
+                    { videoNo: 100, videoTitle: "원본", videoType: "REPLAY", tags: ["원본"] },
+                    { videoNo: 200, videoTitle: "검색 결과", videoType: "UPLOAD", tags: ["새 태그", "A&B"] },
+                    { videoNo: 300, videoTitle: "검색 결과 둘", videoType: "REPLAY", tags: [] },
+                ],
+                last: true,
+            },
+        });
+    await loadPage(dom);
+    typeQuery(dom, "검색");
+    await waitForCondition(() => document.querySelectorAll("[data-bcvs-injected]").length === 2);
+    const [upload, replay] = document.querySelectorAll("[data-bcvs-injected]");
+    const tags = (card) =>
+        Array.from(card.querySelectorAll('a[href^="/videos?"]'), (link) => [
+            link.textContent,
+            new URL(link.href).searchParams.get("tags"),
+        ]);
+    assert.deepEqual(tags(upload), [
+        ["새 태그", "새 태그"],
+        ["A&B", "A&B"],
+    ]);
+    assert.deepEqual(tags(replay), []);
+    assert.equal(upload.querySelector("em"), null);
+    assert.equal(replay.querySelector("em")?.textContent, "다시보기");
+    assert.equal(upload.querySelector("a._title_fixture")?.textContent, "검색 결과");
+});
+
+test("numbered channel pages still find later titles after short or unsearchable pages", async () => {
+    const root = loadModules();
+    const pages = [];
+    const rows = [
+        [{ videoNo: 100 }],
+        [{ videoNo: 200, videoTitle: "중간" }],
+        [{ videoNo: 300, videoTitle: "찾던 방송" }],
+    ];
+    const repository = createRepo(root, {
+        fetchJson: async (url) => {
+            const page = Number(pageOf(url));
+            pages.push(page);
+            return { code: 200, content: { page, totalPages: rows.length, data: rows[page] } };
+        },
+    });
+    repository.setContext(CHANNEL, "찾던", { ...repoOptions, videoSearchMaxPages: 5 });
+    const entry = await repository.buildIndex(CHANNEL);
+    assert.deepEqual(pages, [0, 1, 2]);
+    assert.deepEqual(
+        Array.from(root.videoSearchModel.filterVideosByNormalizedQuery(entry.videos, "찾던"), (v) => v.videoNo),
+        ["300"]
+    );
+    assert.equal(entry.complete, true);
+    assert.equal(entry.limitReached, false);
+});
+
+test("without page metadata a full raw page keeps the next page searchable and a malformed reply can be retried", async () => {
+    const root = loadModules();
+    const pages = [];
+    let retry = false;
+    const repository = createRepo(root, {
+        fetchJson: async (url) => {
+            const page = Number(pageOf(url));
+            pages.push(page);
+            if (page === 0) return { content: { data: [...makeVideos(29), null] } };
+            return retry
+                ? { content: { data: [{ videoNo: 300, videoTitle: "찾던 방송" }] } }
+                : { code: 200, content: null };
+        },
+    });
+    repository.setContext(CHANNEL, "찾던", repoOptions);
+    const partial = await repository.buildIndex(CHANNEL);
+    assert.equal(partial.videos.length, 29);
+    assert.equal(partial.complete, false);
+    assert.ok(partial.error);
+    retry = true;
+    const complete = await repository.buildIndex(CHANNEL);
+    assert.deepEqual(pages, [0, 1, 0, 1]);
+    assert.equal(complete.complete, true);
+    assert.equal(complete.videos.at(-1).title, "찾던 방송");
+});
+
 test("R1-24: a later index page failure is shown as a partial lookup, not a complete result", async () => {
     const chrome = createFakeChrome({ sync: { videoSearchCommentEnabled: false, videoSearchMaxPages: 3 } });
     const dom = createVideoSearchPage(chrome);
@@ -535,8 +1038,77 @@ test("R1-24: failed comment lookups are counted in the status", async () => {
     await loadPage(dom);
     typeQuery(dom, "needle");
     await waitForCondition(() => commentCalls === 2);
-    await waitForCondition(() => getStatus(dom).textContent.includes("댓글"));
+    await waitForCondition(() => getStatus(dom).textContent === "0 / 2 (댓글 2개 조회 실패)");
     assert.equal(getStatus(dom).textContent, "0 / 2 (댓글 2개 조회 실패)");
+});
+
+test("search completion waits for the current query's comment delay and clears with the query", async () => {
+    const commentDelay = 3333;
+    const chrome = createFakeChrome({ sync: { videoSearchCommentDelayMs: commentDelay } });
+    const dom = createVideoSearchPage(chrome);
+    const setTimeout = dom.window.setTimeout.bind(dom.window);
+    const clearTimeout = dom.window.clearTimeout.bind(dom.window);
+    let startComments;
+    dom.window.setTimeout = (callback, delay, ...args) => {
+        if (delay !== commentDelay) return setTimeout(callback, delay, ...args);
+        startComments = callback;
+        return -1;
+    };
+    dom.window.clearTimeout = (id) => {
+        if (id === -1) startComments = null;
+        else clearTimeout(id);
+    };
+    let commentCalls = 0;
+    dom.window.fetch = async (url) => {
+        if (String(url).includes("/videos?")) {
+            return jsonResponse({ content: { data: makeVideos(1), last: true } });
+        }
+        commentCalls++;
+        return jsonResponse({ content: { comments: { data: [{ comment: { content: "needle comment" } }] } } });
+    };
+    await loadPage(dom);
+    typeQuery(dom, "needle");
+    await waitForCondition(() => getStatus(dom).textContent.startsWith("0 / 1"));
+    assert.doesNotMatch(getStatus(dom).textContent, /검색 완료/);
+    assert.equal(commentCalls, 0);
+
+    startComments();
+    await waitForCondition(() => getStatus(dom).textContent === "1 / 1 (검색 완료)");
+    assert.equal(commentCalls, 1);
+
+    typeQuery(dom, "another query");
+    assert.doesNotMatch(getStatus(dom).textContent, /검색 완료/);
+    typeQuery(dom, "");
+    assert.equal(startComments, null);
+    assert.equal(getStatus(dom).textContent, "1개");
+});
+
+test("expanding the video page limit checks the added comments before showing completion", async () => {
+    const chrome = createFakeChrome({ sync: { videoSearchCommentDelayMs: 0, videoSearchMaxPages: 1 } });
+    const dom = createVideoSearchPage(chrome);
+    let releaseComment;
+    dom.window.fetch = async (url) => {
+        if (String(url).includes("/videos?")) {
+            const page = Number(pageOf(url));
+            const data = [{ videoNo: String(100 + page), videoTitle: page === 0 ? "needle" : "Another video" }];
+            return jsonResponse({ content: { page, totalPages: 2, data } });
+        }
+        return new Promise((resolve) => {
+            releaseComment = () =>
+                resolve(
+                    jsonResponse({ content: { comments: { data: [{ comment: { content: "needle comment" } }] } } })
+                );
+        });
+    };
+    await loadPage(dom);
+    typeQuery(dom, "needle");
+    await waitForCondition(() => getStatus(dom).textContent === "1 / 1 (조회 상한까지)");
+
+    changeOptions(chrome, { videoSearchMaxPages: 2 });
+    await waitForCondition(() => releaseComment);
+    assert.match(getStatus(dom).textContent, /1 \/ 2 \(댓글 검색 중/);
+    releaseComment();
+    await waitForCondition(() => getStatus(dom).textContent === "2 / 2 (검색 완료)");
 });
 
 test("R1-C5: turning comment search off stops cached comments from matching", async () => {
@@ -559,16 +1131,16 @@ test("R1-C5: turning comment search off stops cached comments from matching", as
     };
     await loadPage(dom);
     typeQuery(dom, "needle");
-    await waitForCondition(() => getStatus(dom).textContent === "2 / 2");
+    await waitForCondition(() => getStatus(dom).textContent === "2 / 2 (검색 완료)");
     await waitForCondition(() => document.querySelectorAll('[data-bcvs-injected="1"]').length === 2);
 
     changeOptions(chrome, { videoSearchCommentEnabled: false });
-    await waitForCondition(() => getStatus(dom).textContent === "0 / 2");
+    await waitForCondition(() => getStatus(dom).textContent === "0 / 2 (검색 완료)");
     await waitForCondition(() => document.querySelectorAll('[data-bcvs-injected="1"]').length === 0);
 
     // Re-enabling uses the still valid cache again.
     changeOptions(chrome, { videoSearchCommentEnabled: true });
-    await waitForCondition(() => getStatus(dom).textContent === "2 / 2");
+    await waitForCondition(() => getStatus(dom).textContent === "2 / 2 (검색 완료)");
 });
 
 test("R2-122: a whitespace-only query keeps the original list and page buttons", async () => {
@@ -816,8 +1388,10 @@ test("comment matches open all cached bodies with ordinary links to in-range tim
     assert.equal(tip.hasAttribute("data-show"), false);
 });
 
-test("late comment results preserve keyboard focus on the same timestamp occurrence", async () => {
-    const chrome = createFakeChrome({ sync: { videoSearchCommentDelayMs: 0, videoSearchMaxPages: 1 } });
+test("later comment batches show progress and preserve keyboard focus on the same timestamp occurrence", async () => {
+    const chrome = createFakeChrome({
+        sync: { videoSearchCommentDelayMs: 0, videoSearchCommentMaxVideos: 3, videoSearchMaxPages: 1 },
+    });
     const dom = createVideoSearchPage(chrome);
     const { document, KeyboardEvent } = dom.window;
     let release;
@@ -841,6 +1415,7 @@ test("late comment results preserve keyboard focus on the same timestamp occurre
     typeQuery(dom, "장면");
     const icons = () => document.querySelectorAll("[data-bcvs-comment-icon]");
     await waitForCondition(() => icons().length === 3);
+    assert.match(getStatus(dom).textContent, /3 \/ 4 \(댓글 검색 중 · 영상 3개 조회\)/);
     icons()[0].dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
     const tip = document.querySelector("[data-bcvs-comment-tooltip]");
     const secondLink = () => tip.querySelectorAll("a")[1];
@@ -848,7 +1423,7 @@ test("late comment results preserve keyboard focus on the same timestamp occurre
     tip.scrollTop = 17;
 
     release();
-    await waitForCondition(() => icons().length === 4);
+    await waitForCondition(() => icons().length === 4 && getStatus(dom).textContent === "4 / 4 (검색 완료)");
     assert.equal(document.activeElement, secondLink());
     assert.equal(document.activeElement.getAttribute("href"), "/video/100?currentTime=84");
     assert.equal(tip.scrollTop, 17);

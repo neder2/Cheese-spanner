@@ -3,7 +3,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { JSDOM } = require("jsdom");
-const { waitForCondition } = require("./helpers/extension-page-fixture.js");
+const { dispatchTrusted, waitForCondition } = require("./helpers/extension-page-fixture.js");
 const source = fs.readFileSync(path.join(__dirname, "../features/streamInfo.js"), "utf8");
 // Native home-menu structure observed on live and VOD pages on 2026-09-15.
 const nativeSettings = `<div role="menu" class="pzp-settings pzp-pc-settings pzp-pc__settings">
@@ -707,8 +707,11 @@ test("live diagnostics use the actual MAIN snapshot and model with one sample pe
     assert.match(f.text(), /프레임 누락3개 · 5\.0%/);
     assert.match(f.text(), /1\.0초 관측/);
     assert.equal(f.samples.length, 2);
-    assert.equal(f.doc.querySelectorAll("#cheese-spanner-stream-info svg path[data-series]").length, 2);
-    assert.ok(f.doc.querySelector('#cheese-spanner-stream-info svg[role="img"][aria-describedby]'));
+    const panel = f.doc.getElementById("cheese-spanner-stream-info");
+    const graph = panel.querySelector('figure > svg[role="img"][aria-describedby]');
+    assert.ok(graph);
+    assert.match(graph.querySelector('path[data-series="delay"]')?.getAttribute("d") ?? "", /^M/);
+    assert.match(graph.querySelector('path[data-series="buffer"]')?.getAttribute("d") ?? "", /^M/);
     assert.equal(f.doc.querySelector("#cheese-spanner-stream-info [aria-live]"), null);
     assert.equal(f.video.hasAttribute("data-bcsi-request"), false);
     assert.equal(f.video.hasAttribute("data-bcsi-result"), false);
@@ -716,10 +719,67 @@ test("live diagnostics use the actual MAIN snapshot and model with one sample pe
     f.native.selected.id = "low-latency-1080";
     f.tick();
     assert.match(f.text(), /현재 재생 방식저지연/);
-    assert.ok(f.doc.querySelector("#cheese-spanner-stream-info [data-mode-change]"));
+    assert.ok(graph.querySelector("[data-mode-change]"));
+    assert.equal(panel.querySelector(".bcsi-close svg path")?.getAttribute("d"), "m4 4 8 8m0-8-8 8");
     assert.equal(f.requests.length, 1);
     assert.equal(f.timers.size, 1);
     assert.deepEqual(f.controlCalls, []);
+});
+
+test("live diagnostic copy lists video heights when the API also includes tracks without video dimensions", async (t) => {
+    const f = fixture(t, async () =>
+        response([...tracks, { videoHeight: 720 }, { audioBitRate: 128000 }, { videoHeight: 480 }, ...tracks])
+    );
+    let copied;
+    Object.defineProperty(f.w.navigator, "clipboard", {
+        value: {
+            async writeText(text) {
+                copied = text;
+            },
+        },
+    });
+    f.open();
+    await new Promise(setImmediate);
+    const copy = f.doc.querySelector("[data-bcsi-copy]");
+    dispatchTrusted(copy, new f.w.MouseEvent("click", { bubbles: true }));
+    assert.match(copied, /^화질 후보: 1080p, 720p, 480p$/m);
+    assert.match(copied, /^재생 해상도: 1920 × 1080$/m);
+    assert.match(copied, /^재생 버퍼: 4\.0초$/m);
+});
+
+test("denied diagnostic copying explains how to copy the selection and a retry clears the notice", async (t) => {
+    const f = fixture(t);
+    let denied = false;
+    Object.defineProperty(f.w.navigator, "clipboard", {
+        value: {
+            async writeText() {
+                if (denied) throw new f.w.DOMException("Denied", "NotAllowedError");
+            },
+        },
+    });
+    f.open();
+    const copy = f.doc.querySelector("[data-bcsi-copy]");
+    const pressCopy = () => dispatchTrusted(copy, new f.w.MouseEvent("click", { bubbles: true }));
+    pressCopy();
+    await waitForCondition(() => copy.textContent === "복사됨");
+
+    denied = true;
+    pressCopy();
+    await waitForCondition(() => f.doc.querySelector("textarea"));
+    const field = f.doc.querySelector("textarea");
+    assert.equal(copy.textContent, "진단 복사");
+    const help = f.doc.getElementById(field.getAttribute("aria-describedby"));
+    assert.match(help?.textContent ?? "", /자동 복사를 허용하지 않았어요.*Ctrl\+C/);
+    assert.equal(f.doc.activeElement, field);
+    assert.equal(field.selectionStart, 0);
+    assert.equal(field.selectionEnd, field.value.length);
+    assert.equal(field.value.split("\n").length, 7);
+
+    denied = false;
+    pressCopy();
+    await waitForCondition(() => copy.textContent === "복사됨");
+    assert.equal(f.doc.querySelector("textarea"), null);
+    assert.equal(help.isConnected, false);
 });
 
 test("live source emptying keeps the panel and hides sampling gaps while VOD still closes", async (t) => {

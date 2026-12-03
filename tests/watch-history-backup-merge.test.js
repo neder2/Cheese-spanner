@@ -29,6 +29,37 @@ test("restore round trips raw watch and chat, and importing the same file twice 
     assert.equal(again.summary.unchanged, 1);
 });
 
+test("a clock rollback round trips monotonic session totals without extending observed ranges", () => {
+    const { store, backup, merger } = load();
+    const history = store.applyMutation({}, snapshot({ seconds: 60 }), NOW).history;
+    const observed = snapshot({ seconds: 120 });
+    observed.session.leftAt = ENTERED + 70_000;
+    observed.session.watchedRanges = [{ startAt: ENTERED, endAt: observed.session.leftAt }];
+    observed.entry.lastWatchedAt = observed.session.leftAt;
+    const source = store.applyMutation(history, observed, NOW).history;
+    const file = createFile(backup, source);
+    const row = file.records[0].watch.sessionDetails[0];
+    assert.equal(row.watchedSeconds, 120);
+    assert.equal(row.dailySeconds[DAY], 120);
+    assert.equal(row.leftAt, ENTERED + 70_000);
+    assert.deepEqual(plain(row.watchedRanges), observed.session.watchedRanges);
+    const restored = merger.mergeBackup({}, backup.parseBackup(JSON.stringify(file), { now: NOW }), { now: NOW });
+    assert.deepEqual(plain(createFile(backup, restored.history)), plain(file));
+    assert.equal(merger.mergeBackup(restored.history, file, { now: NOW }).changed, false);
+
+    for (const [seconds, daily] of [
+        [120, 0],
+        [120, 70],
+        [86_401, 86_401],
+    ]) {
+        const invalid = plain(file);
+        const watch = invalid.records[0].watch;
+        watch.watchedSeconds = watch.sessionDetails[0].watchedSeconds = seconds;
+        watch.dailySeconds[DAY] = watch.sessionDetails[0].dailySeconds[DAY] = daily;
+        assert.throws(() => backup.validateBackup(invalid, { now: NOW }), { code: "INVALID_FILE" });
+    }
+});
+
 test("newer absolute snapshots add only their delta and overlapping tabs remain one viewed interval", () => {
     const { store, backup, merger, context } = load();
     const current = store.applyMutation({}, snapshot({ seconds: 60 }), NOW).history;

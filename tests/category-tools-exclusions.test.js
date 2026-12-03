@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { createCategoryUI, category, state, settle, CATEGORY_KEY } = require("./helpers/category-exclusions-ui.js");
+const { dispatchTrusted } = require("./helpers/extension-page-fixture.js");
 const {
     createCategoryExclusionsStorage,
     createCategoryExclusionsWorker,
@@ -138,6 +139,102 @@ test("category search requires trusted explicit selection and commits only after
     assert.match(button.textContent, /제외 중/);
 });
 
+test("a trusted switch pauses both tabs while saved exclusions stay editable and restore on a new page", async (t) => {
+    const worker = withState(3, [category()]);
+    const first = await createCategoryUI(t, { worker });
+    const second = await createCategoryUI(t, { worker });
+    const switchOf = (ui) => ui.window.document.querySelector('#cheese-spanner-category-exclusions [role="switch"]');
+    const toggle = switchOf(first);
+    const plus = first.window.document.querySelector("[data-category-add-open]");
+    assert.ok(plus.querySelector('svg[aria-hidden="true"]'));
+    assert.equal(plus.getAttribute("title"), "제외 항목 추가");
+    assert.equal(toggle.textContent.trim(), "");
+    assert.ok(toggle.getAttribute("aria-label"));
+    assert.equal(toggle.getAttribute("aria-checked"), "true");
+    toggle.click();
+    await settle();
+    assert.equal(worker.storage.categoryWrites.length, 0);
+
+    const gate = worker.storage.pauseNext("set");
+    toggle.setAttribute("aria-checked", "false");
+    first.trustedClick(toggle);
+    await gate.started;
+    try {
+        assert.equal(toggle.getAttribute("aria-checked"), "true", "the committed isolated state drives the switch");
+        assert.equal(toggle.getAttribute("aria-disabled"), "true");
+        first.trustedClick(toggle);
+        assert.equal(first.messages.filter((message) => message.operation.kind === "setApplied").length, 1);
+    } finally {
+        gate.release();
+    }
+    await settle();
+    for (const ui of [first, second]) {
+        await ui.hooks.apply();
+        assert.equal(switchOf(ui).getAttribute("aria-checked"), "false");
+        assert.equal(hidden(ui, "a"), false);
+    }
+    first.hooks.listSearch("Beta");
+    await first.hooks.apply();
+    assert.equal(hidden(first, "a"), true, "pausing exclusions still respects the independent list search");
+    assert.equal(hidden(first, "b"), false);
+    first.hooks.listSearch("");
+    const other = category("SPORTS", "A", "다른 게임");
+    await addSelectedCategory(second, other);
+    const fresh = await createCategoryUI(t, { worker });
+    await fresh.hooks.apply();
+    assert.equal(switchOf(fresh).getAttribute("aria-checked"), "false");
+    assert.equal(hidden(fresh, "b"), false);
+    assert.deepEqual(worker.storage.local[CATEGORY_KEY].categories, [category(), other]);
+
+    worker.storage.failNext("set");
+    fresh.trustedClick(switchOf(fresh));
+    await settle();
+    assert.equal(switchOf(fresh).getAttribute("aria-checked"), "false");
+    assert.match(fresh.window.document.querySelector("[data-category-store-status]").textContent, /저장 실패/);
+    fresh.trustedClick(switchOf(fresh));
+    await settle();
+    for (const ui of [first, second, fresh]) {
+        await ui.hooks.apply();
+        assert.equal(switchOf(ui).getAttribute("aria-checked"), "true");
+        assert.equal(hidden(ui, "a"), true);
+        assert.equal(hidden(ui, "b"), true);
+        assert.equal(hidden(ui, "c"), false);
+    }
+});
+
+for (const pending of [true, false]) {
+    test(`Escape closes the category picker ${pending ? "while saving" : "after saving"} a focused result`, async (t) => {
+        const ui = await createCategoryUI(t);
+        const menu = ui.open();
+        await search(ui, "게임", [category()]);
+        const opener = ui.window.document.querySelector("[data-category-add-open]");
+        const resultButton = menu.querySelector("[data-category-add]");
+        resultButton.focus();
+        const gate = ui.worker.storage.pauseNext("set");
+        ui.trustedClick(resultButton);
+        await gate.started;
+        let released = false;
+        const release = () => {
+            if (released) return;
+            released = true;
+            gate.release();
+        };
+        t.after(release);
+        if (!pending) {
+            release();
+            await settle();
+        }
+        const active = ui.window.document.activeElement;
+        assert.equal(active, menu.querySelector("[data-category-search]"));
+        dispatchTrusted(active, new ui.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        assert.equal(opener.getAttribute("aria-expanded"), "false");
+        assert.equal(ui.window.document.activeElement, opener);
+        release();
+        await settle();
+        assert.equal(ui.worker.storage.local[CATEGORY_KEY].categories.length, 1);
+    });
+}
+
 test("two open menus share sequential additions and individual removal through the packaged worker", async (t) => {
     const worker = withState(0, []);
     const first = await createCategoryUI(t, { worker });
@@ -182,14 +279,23 @@ test("search composition, empty input and close cancel only search work without 
     input.value = "페이지가 입력한 검색어";
     input.dispatchEvent(new ui.window.Event("input", { bubbles: true }));
     assert.equal(ui.timers.size, 0);
-    ui.input("가", "compositionstart");
-    ui.input("게임");
+    ui.input("", "compositionstart");
     assert.equal(ui.timers.size, 0);
+    ui.input("게");
+    const firstTimer = [...ui.timers.keys()][0];
+    assert.ok(ui.timers.has(firstTimer));
+    ui.input("게임");
+    assert.equal(ui.timers.has(firstTimer), false);
+    assert.equal(ui.timers.size, 1, "only the latest edit waits for the search debounce");
     assert.equal(ui.searches.length, 0);
     assert.equal(ui.window.document.querySelector("[data-category-summary-remove]").disabled, false);
-    ui.input("게임", "compositionend");
     ui.runDelay();
     const pending = ui.searches[0];
+    assert.equal(new URL(pending.url).searchParams.get("keyword"), "게임");
+    ui.input("게임", "compositionend");
+    ui.input("게임");
+    assert.equal(ui.timers.size, 0, "confirming the same text does not restart its lookup");
+    assert.equal(pending.signal.aborted, false);
     assert.match(menu.querySelector("[data-category-search-status]").textContent, /카테고리 검색 중/);
     ui.input("");
     assert.equal(pending.signal.aborted, true);
@@ -206,6 +312,39 @@ test("search composition, empty input and close cancel only search work without 
     ui.open();
     assert.equal(menu.querySelector("[data-category-search]").value, "");
     assert.equal(ui.searches.length, 1);
+});
+
+test("a composing Hangul query offers selectable categories and the next separate Enter saves the typed tag", async (t) => {
+    const ui = await createCategoryUI(t);
+    const menu = ui.open();
+    const input = ui.input("", "compositionstart");
+    const game = category("GAME", "MapleStory", "메이플스토리");
+    input.value = "메이플";
+    dispatchTrusted(input, new ui.window.InputEvent("input", { bubbles: true, isComposing: true }));
+    ui.runDelay();
+    ui.searches[0].resolve(result([game]));
+    await settle();
+    const button = menu.querySelector('button[aria-label="메이플스토리 제외"]');
+    ui.trustedClick(button);
+    await settle();
+    assert.deepEqual(ui.worker.storage.local[CATEGORY_KEY].categories, [game]);
+
+    ui.input("검증용태그");
+    ui.trustedKey(input, "Enter", { isComposing: true, keyCode: 229 });
+    // Chromium can deliver the final composition event without the trusted flag.
+    input.value = "다른 값";
+    input.dispatchEvent(new ui.window.CompositionEvent("compositionend", { bubbles: true }));
+    ui.trustedKey(input, "Enter");
+    await settle();
+    assert.equal(ui.worker.storage.local[CATEGORY_KEY].categories.length, 1);
+    dispatchTrusted(input, new ui.window.KeyboardEvent("keyup", { key: "Enter", bubbles: true }));
+    ui.trustedKey(input, "Enter");
+    await settle();
+    assert.deepEqual(ui.worker.storage.local[CATEGORY_KEY].categories, [
+        game,
+        category("CHEESE_SPANNER_TAG", "검증용태그", "검증용태그"),
+    ]);
+    assert.equal(input.value, "");
 });
 
 test("category search distinguishes empty results, malformed response and timeout; the same input can retry", async (t) => {

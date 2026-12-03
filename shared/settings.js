@@ -82,6 +82,8 @@
         hideLiveBadgeEnabled: { kind: "bool", default: false, feature: true },
         playerClipHidden: { kind: "bool", default: false, feature: true },
         playerPipHidden: { kind: "bool", default: false, feature: true },
+        videoScreenshotEnabled: { kind: "bool", default: false, feature: true },
+        videoScreenshotAction: { kind: "choice", default: "file", values: ["file", "clipboard", "both"] },
         // 플레이어 오른쪽 아래 녹화 버튼(features/videoRecorder.js). 녹화는 버튼을 누를 때만 시작해요.
         videoRecorderEnabled: { kind: "bool", default: false, feature: true },
         // Chrome 다운로드 폴더 아래 하위 폴더. 빈 값은 다운로드 폴더 자체예요. 하위 폴더 저장에는 선택 권한 downloads가 필요해요.
@@ -166,7 +168,7 @@
         videoSearchMaxPages: { kind: "int", default: 80, min: 1, max: 200 },
         videoSearchRenderBatchSize: { kind: "int", default: 80, min: 10, max: 300 },
         videoSearchCommentDelayMs: { kind: "int", default: 1000, min: 0, max: 5000 },
-        videoSearchCommentMaxVideos: { kind: "int", default: 60, min: 1, max: 200 },
+        videoSearchCommentMaxVideos: { kind: "int", default: 60, min: 1 },
         videoSearchCommentMaxPagesPerVideo: { kind: "int", default: 1, min: 1, max: 3 },
         categoryToolsEnabled: { kind: "bool", default: true, feature: true },
         globalLiveCountEnabled: { kind: "bool", default: false, feature: true },
@@ -314,7 +316,7 @@
     let optionsChangeListenerInstalled = false;
     const optionListeners = new Set();
 
-    function normalizeInteger(value, fallback, min, max) {
+    function normalizeInteger(value, fallback, min, max = Infinity) {
         const parsed = Number(value);
         if (!Number.isFinite(parsed)) return fallback;
         return Math.min(Math.max(Math.round(parsed), min), max);
