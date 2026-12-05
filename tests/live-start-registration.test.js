@@ -25,7 +25,7 @@ const channel = (id = CHANNEL) => ({
 const searchResponse = (...items) => ({ code: 200, content: { data: items.map((channel) => ({ channel })) } });
 const header = () =>
     '<header id="header"><div class="_menu_logo_qz74s_1"></div><div class="_container_mzph5_1"><div class="_section_mzph5_8"><div class="_box_mzph5_15"><button>네이티브 버튼</button></div></div></div></header>';
-function fixture(t, { channels = [], enabled = true, visible = true, withHeader = true } = {}) {
+function fixture(t, { channels = [], enabled = true, visible = true, withHeader = true, chromeMajor = 153 } = {}) {
     const chrome = createFakeChrome({
         sync: { liveStartNotificationsEnabled: enabled, liveStartButtonEnabled: visible },
         local: { [KEY]: channels },
@@ -40,6 +40,7 @@ function fixture(t, { channels = [], enabled = true, visible = true, withHeader 
         }
     );
     const w = dom.window;
+    Object.defineProperty(w.navigator, "userAgent", { value: `Mozilla/5.0 Chrome/${chromeMajor}.0.0.0` });
     const clickListeners = new WeakMap();
     const addListener = w.EventTarget.prototype.addEventListener;
     w.EventTarget.prototype.addEventListener = function (type, callback, ...rest) {
@@ -207,6 +208,20 @@ test("fast wait uses a trusted click on an enabled registered channel and follow
         f.sent.map((msg) => msg.kind),
         ["start-wait", "stop-wait"]
     );
+});
+
+test("Chrome 152 keeps channel actions available without offering a five-second wait", async (t) => {
+    const f = fixture(t, { chromeMajor: 152, channels: [{ ...channel(), notify: true, autoOpen: false }] });
+    await f.open();
+    const wait = f.action(CHANNEL, "fastWait");
+    assert.equal(wait.hidden, true);
+    f.trustedClick(wait);
+    assert.equal(f.sent.length, 0);
+    assert.equal(f.action().getAttribute("aria-pressed"), "true");
+    f.change({ "betterchzzk:live-start-fast-wait": { channelId: CHANNEL, expiresAt: Date.now() + 60000 } });
+    assert.doesNotMatch(f.panel().querySelector(".bcls-hint").textContent, /빠른 대기 중/);
+    f.trustedClick(f.action());
+    await waitForCondition(() => f.action().getAttribute("aria-pressed") === "false");
 });
 
 test("the fast-wait icon follows each channel's effective actions even before a stopped wait clears", async (t) => {

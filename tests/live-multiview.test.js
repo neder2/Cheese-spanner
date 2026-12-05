@@ -1379,10 +1379,10 @@ test("settings popup overlays chat with layout actions and independent secondary
     assert.equal(panel.hidden, true);
 });
 
-test("popup sync buttons adjust each secondary by 0.1s without starting a row drag or replacing focused controls", async (t) => {
+test("popup delay buttons use 1s steps and cell buttons use 0.1s steps without losing row focus or dragging", async (t) => {
     const local = {
         [key(B)]: { version: 2, basis: "live-edge-clock", delaySeconds: 5 },
-        [key(C)]: { version: 2, basis: "live-edge-clock", delaySeconds: 7 },
+        [key(C)]: { version: 2, basis: "live-edge-clock", delaySeconds: 9 },
     };
     const h = setup(t, { local });
     await h.start();
@@ -1394,11 +1394,12 @@ test("popup sync buttons adjust each secondary by 0.1s without starting a row dr
     const controls = g.row(B).querySelectorAll('[data-action="delay"]');
     assert.deepEqual(
         [...controls].map((button) => button.textContent),
-        ["−0.1s", "+0.1s"]
+        ["−1s", "+1s"]
     );
     const [minus, plus] = controls;
     assert.equal(plus.type, "button");
-    assert.equal(plus.getAttribute("aria-label"), "싱크 늦추기 0.1s");
+    assert.equal(minus.getAttribute("aria-label"), "싱크 앞으로 1s");
+    assert.equal(plus.getAttribute("aria-label"), "싱크 늦추기 1s");
     const videos = [...d.querySelectorAll("video")],
         mainTime = videos[0].currentTime;
     const requests = h.requests.length,
@@ -1412,27 +1413,31 @@ test("popup sync buttons adjust each secondary by 0.1s without starting a row dr
     h.trustedClick(plus);
     h.trustedClick(plus);
     await tick();
-    assert.equal(h.storage[key(B)].delaySeconds, 5.2);
-    assert.equal(d.querySelector(`[data-bcmv-channel="${B}"] video`).currentTime, 114.8);
-    assert.match(g.row(B).querySelector("[data-bcmv-delay]").textContent, /5.2s/);
+    assert.equal(h.storage[key(B)].delaySeconds, 7);
+    assert.equal(d.querySelector(`[data-bcmv-channel="${B}"] video`).currentTime, 113);
+    assert.match(g.row(B).querySelector("[data-bcmv-delay]").textContent, /7\.0s/);
     assert.equal(d.activeElement, plus);
     assert.equal(g.panel.hidden, false);
-    assert.equal(h.storage[key(C)].delaySeconds, 7);
+    assert.equal(h.storage[key(C)].delaySeconds, 9);
     assert.equal(videos[0].currentTime, mainTime);
     assert.equal(h.w.sessionStorage.getItem("betterChzzkMultiviewSession"), before);
     h.trustedClick(minus);
     await tick();
-    assert.equal(h.storage[key(B)].delaySeconds, 5.1);
+    assert.equal(h.storage[key(B)].delaySeconds, 6);
     h.trustedClick(d.querySelector(`[data-bcmv-channel="${B}"] [data-delta="-0.1"]`));
     await tick();
-    assert.equal(h.storage[key(B)].delaySeconds, 5);
-    assert.match(g.row(B).querySelector("[data-bcmv-delay]").textContent, /5.0s/);
+    assert.equal(h.storage[key(B)].delaySeconds, 5.9);
+    assert.match(g.row(B).querySelector("[data-bcmv-delay]").textContent, /5\.9s/);
+    h.trustedClick(d.querySelector(`[data-bcmv-channel="${B}"] [data-delta="0.1"]`));
+    await tick();
+    assert.equal(h.storage[key(B)].delaySeconds, 6);
+    assert.equal(h.storage[key(C)].delaySeconds, 9);
     assert.deepEqual([...d.querySelectorAll("video")], videos);
     assert.equal(h.requests.length, requests);
     g.row(B).querySelector('[data-action="remove"]').click();
     h.trustedClick(plus);
     await tick();
-    assert.equal(h.storage[key(B)].delaySeconds, 5, "a removed row cannot adjust a stale player");
+    assert.equal(h.storage[key(B)].delaySeconds, 6, "a removed row cannot adjust a stale player");
 });
 
 test("secondary list follows screen rows rather than insertion or split traversal order", async (t) => {

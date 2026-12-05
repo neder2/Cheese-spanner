@@ -5,6 +5,10 @@
     const STATUS_KEY = "betterchzzk:live-start-status";
     const FAST_WAIT_KEY = "betterchzzk:live-start-fast-wait";
     const MAX_CHANNELS = 32;
+    // Earlier Chrome versions can report a five-second alarm while throttling its delivery.
+    const FAST_MIN_CHROME_MAJOR = 153;
+    const chromeMajor = Number(globalThis.navigator?.userAgent?.match(/\b(?:Headless)?Chrome\/(\d+)\./)?.[1]);
+    const supportsFastWait = chromeMajor >= FAST_MIN_CHROME_MAJOR;
     const CHANNEL_ID = /^[a-f0-9]{32}$/i;
     // Declared in host_permissions, but the browser's site access setting can withhold it. Without it the
     // worker's and options page's lookups become CORS requests that the API rejects.
@@ -69,6 +73,8 @@
         STATE_KEY,
         STATUS_KEY,
         FAST_WAIT_KEY,
+        FAST_MIN_CHROME_MAJOR,
+        supportsFastWait,
         MAX_CHANNELS,
         API_HOST_PERMISSION,
         parseChannelId,
