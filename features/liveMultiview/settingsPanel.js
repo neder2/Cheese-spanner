@@ -1148,7 +1148,7 @@
                 const sync = el("div", "bcmv-stream-sync"),
                     detail = el("div", "bcmv-stream-detail");
                 sync.setAttribute("role", "group");
-                sync.append(delayButton(-0.1, entry.id), delayButton(0.1, entry.id));
+                sync.append(delayButton(-1, entry.id), delayButton(1, entry.id));
                 detail.append(sync, status);
                 row.append(timing, remove, detail);
             }

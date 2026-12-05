@@ -4798,8 +4798,9 @@
             if (!isExplicitSearch()) applyInputValue();
         });
         input.addEventListener("keydown", (e) => {
+            const composing = isComposing || e.isComposing || e.keyCode === 229;
             if (isExplicitSearch() && e.key === "Enter") {
-                if (isComposing || e.isComposing || e.keyCode === 229) {
+                if (composing) {
                     compositionEnter = true;
                     return;
                 }
@@ -4807,10 +4808,16 @@
                 e.stopPropagation();
                 if (!e.repeat && !compositionEnter) applyInputValue();
             }
-            if (e.key === "Escape" && !isComposing) {
-                input.value = isExplicitSearch() ? currentQuery : "";
-                if (isExplicitSearch()) syncDraft();
-                else applyInputValue();
+            if (e.key === "Escape" && !composing) {
+                if (isExplicitSearch()) {
+                    // Chrome clears a search input after keydown unless its default action is canceled.
+                    e.preventDefault();
+                    input.value = currentQuery;
+                    syncDraft();
+                } else {
+                    input.value = "";
+                    applyInputValue();
+                }
             }
         });
         input.addEventListener("keyup", (e) => {

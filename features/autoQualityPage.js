@@ -154,6 +154,9 @@
     let stableVodApplyVideo = null;
     let stableVodApplyPlayer = null;
     let stableVodApplyVerifyWindow = 0;
+    let stableVodHeight = 0;
+    let stableVodSelectionAt = -Infinity;
+    let vodEntryOpenedAt = performance.now();
     let stableLiveApplyKey = "";
     let stableLiveApplyPlayer = null;
     let stableLiveApplyVideo = null;
@@ -2400,8 +2403,14 @@
         // verifies it; the same request re-sent from outside must not overwrite a quality the user picked since.
         if ((result.status === "already" || result.status === "selected") && video instanceof HTMLVideoElement) {
             const verifyWindow = result.status === "selected" ? pageWindowSeq : 0;
-            if (isVodRoute()) rememberStableVodPlayerApply(player, video, verifyWindow);
-            else rememberStableLiveApply(player, video, "entry-applied", verifyWindow);
+            if (isVodRoute()) {
+                const firstChoice = !hasStableVodApply(video, player);
+                rememberStableVodPlayerApply(player, video, verifyWindow);
+                stableVodHeight = result.selected?.height || 0;
+                if (result.status === "selected" || firstChoice)
+                    stableVodSelectionAt =
+                        stableVodHeight && video.videoHeight !== stableVodHeight ? performance.now() : -Infinity;
+            } else rememberStableLiveApply(player, video, "entry-applied", verifyWindow);
         }
         return result;
     }
@@ -2478,7 +2487,43 @@
         stableVodApplyVideo = null;
         stableVodApplyPlayer = null;
         stableVodApplyVerifyWindow = 0;
+        stableVodHeight = 0;
+        stableVodSelectionAt = -Infinity;
+        vodEntryOpenedAt = performance.now();
     }
+
+    // Read-only hint for a viewer's pending record-button press. This never requests a quality selection.
+    document.addEventListener(
+        "cheese-spanner:vod-entry-quality:read",
+        (event) => {
+            const video = event.target;
+            if (
+                !autoQualityEnabled ||
+                !isVodRoute() ||
+                !(video instanceof HTMLVideoElement) ||
+                video !== getMainVideo()
+            )
+                return;
+            const now = performance.now();
+            let state = now < pageApplyDeadline && now - vodEntryOpenedAt < PAGE_APPLY_WINDOW_MS ? "pending" : "idle";
+            if (hasStableVodApply(video)) {
+                if (stableVodHeight > 0 && video.videoHeight === stableVodHeight) state = String(stableVodHeight);
+                else state = now - stableVodSelectionAt < PAGE_APPLY_WINDOW_MS ? "switching" : "idle";
+            }
+            video.setAttribute("data-cheese-spanner-vod-entry-quality", state);
+        },
+        true
+    );
+
+    // Once the selected frame arrived, later manual changes on this player are outside entry preparation.
+    document.addEventListener(
+        "resize",
+        (event) => {
+            if (event.isTrusted && event.target === stableVodApplyVideo && event.target.videoHeight === stableVodHeight)
+                stableVodSelectionAt = -Infinity;
+        },
+        true
+    );
 
     // VOD 입장 적용도 같은 경로·선호 화질·플레이어·영상에서 한 번 끝난다. 경로·설정·플레이어·영상 교체만 다시 적용한다.
     function rememberStableVodPlayerApply(player, video, verifyWindow = 0) {

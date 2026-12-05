@@ -324,6 +324,40 @@ function viewersAtLeast(fixture, value) {
     panel.querySelector(`.bcgt-quick[data-filter-kind="views"][data-filter-value="${value}"]`).click();
 }
 
+test("Escape restores the applied global search before Chrome can clear the search input", async (t) => {
+    const fixture = createFixture(t, { options: QUIET });
+    await fixture.apply();
+    search(fixture, "talk");
+    await fixture.apply();
+    const input = searchInput(fixture);
+    const bar = input.closest("[data-search-draft]");
+    const cards = fixture.visibleCardIds();
+    const saved = fixture.storedSession();
+    input.value = "draft";
+    input.dispatchEvent(new fixture.window.Event("input", { bubbles: true }));
+    assert.equal(bar.dataset.searchDraft, "1");
+
+    const escape = new fixture.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    input.dispatchEvent(escape);
+    assert.equal(escape.defaultPrevented, true, "Chrome would otherwise clear a nonempty search input after keydown");
+    assert.equal(input.value, "talk");
+    assert.equal(bar.dataset.searchDraft, "0");
+    assert.deepEqual(chips(fixture), ["“talk” 포함"]);
+    assert.deepEqual(fixture.visibleCardIds(), cards);
+    assert.deepEqual(fixture.storedSession(), saved);
+
+    input.value = "조합";
+    const composingEscape = new fixture.window.KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+        isComposing: true,
+    });
+    input.dispatchEvent(composingEscape);
+    assert.equal(composingEscape.defaultPrevented, false);
+    assert.equal(input.value, "조합", "Escape during IME composition belongs to the input method");
+});
+
 test("search words and the applied-condition row filter together and return after leaving the list", async (t) => {
     const fixture = createFixture(t, { options: QUIET });
     await fixture.apply();

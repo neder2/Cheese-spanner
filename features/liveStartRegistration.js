@@ -3,7 +3,7 @@
     const ID = "cheese-spanner-live-start-registration";
     const PANEL_ID = ID + "-panel";
     const STYLE_ID = ID + "-style";
-    const { CHANNELS_KEY, FAST_WAIT_KEY, MAX_CHANNELS, normalizeChannels, parseChannelId } =
+    const { CHANNELS_KEY, FAST_WAIT_KEY, MAX_CHANNELS, supportsFastWait, normalizeChannels, parseChannelId } =
         globalThis.CheeseSpannerLiveStart;
     const {
         bindFeatureOptions,
@@ -165,14 +165,14 @@
             row.avatar.append(image);
         }
     }
-    function hasEnabledAction(channel) {
-        return ACTIONS.some(({ key, option }) => channel?.[key] && options[option]);
+    function canUseFastWait(channel) {
+        return supportsFastWait && ACTIONS.some(({ key, option }) => channel?.[key] && options[option]);
     }
     async function toggleFastWait(target, id) {
         if (!active || panel !== target || target.path !== location.pathname || !ready || pending.has(id)) return;
         const stop = fastWait?.channelId === id;
         const saved = channels.find((item) => item.channelId === id);
-        if (!hasEnabledAction(saved) || (!stop && fastWait)) return;
+        if (!canUseFastWait(saved) || (!stop && fastWait)) return;
         const cycle = lifecycle;
         pending.add(id);
         render();
@@ -306,7 +306,7 @@
         syncAvatar(row, normalizeChzzkImageUrl(channel.channelImageUrl) || profileCache.get(channel.channelId) || "");
         const saved = channels.find((item) => item.channelId === channel.channelId);
         const waiting = fastWait?.channelId === channel.channelId;
-        const eligible = hasEnabledAction(saved);
+        const eligible = canUseFastWait(saved);
         if ((!eligible && document.activeElement === row.wait) || (!saved && document.activeElement === row.remove))
             row.restoreFocus = true;
         row.wait.hidden = !eligible;
@@ -760,7 +760,7 @@
         if (area !== "local") return;
         if (Object.hasOwn(changes, FAST_WAIT_KEY)) {
             waitVersion++;
-            fastWait = changes[FAST_WAIT_KEY].newValue || null;
+            fastWait = (supportsFastWait && changes[FAST_WAIT_KEY].newValue) || null;
             render();
         }
         if (!Object.hasOwn(changes, CHANNELS_KEY)) return;
@@ -775,7 +775,8 @@
         const initialWaitVersion = waitVersion;
         try {
             const data = await storageGet(chrome.storage.local, [CHANNELS_KEY, FAST_WAIT_KEY]);
-            if (active && initialWaitVersion === waitVersion) fastWait = data[FAST_WAIT_KEY] || null;
+            if (active && initialWaitVersion === waitVersion)
+                fastWait = (supportsFastWait && data[FAST_WAIT_KEY]) || null;
             if (!active || version !== loadVersion) return;
             channels = normalizeChannels(data[CHANNELS_KEY]);
             ready = true;

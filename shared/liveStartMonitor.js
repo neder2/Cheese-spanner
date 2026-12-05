@@ -6,6 +6,8 @@
         STATE_KEY,
         STATUS_KEY,
         FAST_WAIT_KEY,
+        FAST_MIN_CHROME_MAJOR,
+        supportsFastWait,
         API_HOST_PERMISSION,
         normalizeChannels,
         parseSnapshot,
@@ -19,11 +21,6 @@
     const FAST_ALARM = "betterchzzk:live-start-fast";
     const FAST_PERIOD = 5 / 60;
     const FAST_MAX_MS = 60 * 60 * 1000;
-    // Chrome 153 lowered the minimum repeat interval for packaged MV3 extensions.
-    // Earlier versions can report the requested scheduledTime even when they throttle delivery.
-    const FAST_MIN_CHROME_MAJOR = 153;
-    const chromeMajor = Number(globalThis.navigator?.userAgent?.match(/\b(?:Headless)?Chrome\/(\d+)\./)?.[1]);
-    const supportsFastWait = chromeMajor >= FAST_MIN_CHROME_MAJOR;
     const FAST_UNSUPPORTED =
         `5초 빠른 대기는 Chrome ${FAST_MIN_CHROME_MAJOR} 이상에서 사용할 수 있어요. 브라우저를 업데이트해 주세요. ` +
         "기본 방송 확인은 약 1분마다 계속돼요.";

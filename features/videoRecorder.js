@@ -62,11 +62,12 @@
     const HAVE_CURRENT_DATA = 2;
     const TIMESLICE_MS = 1000;
     const PREPARE_TIMEOUT_MS = 12_000;
+    const VOD_ENTRY_WAIT_MS = 8000;
     const CHUNK_BYTES = 64 * 1024;
     const MAX_QUEUED_BYTES = 16 * 1024 * 1024;
     const STATUS_MS = 5000;
     const SOURCE_EVENTS = ["emptied", "loadstart"];
-    const FRAME_EVENTS = ["emptied", "loadstart", "loadeddata"];
+    const FRAME_EVENTS = ["emptied", "loadstart", "loadeddata", "playing"];
     const NATIVE_BLOB_URL =
         /^blob:https:\/\/chzzk\.naver\.com\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
     const MAX_SOURCE_URLS = 64;
@@ -94,6 +95,7 @@
         selectedDirectory = null,
         permissionRevision = 0;
     let recording = null;
+    let lastVodPlayback = null;
     let sourceOwnershipCheck = null;
     const finishing = new Set();
     const auxiliaryButtons = new Map();
@@ -147,7 +149,7 @@
         return accepted;
     }
 
-    async function verifyReusedMainFrame(target, targetPlayer) {
+    async function verifyReusedMainFrame(target, targetPlayer, verifyEntryChange = false) {
         const load = mediaLoads.get(target);
         const key = mediaRoute();
         const path = location.pathname;
@@ -159,7 +161,7 @@
         if (
             typeof source !== "string" ||
             !NATIVE_BLOB_URL.test(source) ||
-            (!load.requiresProof && !recoveredSourceUrls.has(source)) ||
+            (!verifyEntryChange && !load.requiresProof && !recoveredSourceUrls.has(source)) ||
             hasConflictingOwner()
         )
             return false;
@@ -220,6 +222,22 @@
     function onMediaLoad(event) {
         const target = event.target;
         if (!event.isTrusted || !(target instanceof HTMLVideoElement)) return;
+        if (event.type === "playing") {
+            if (!active || !options.autoQualityEnabled || !getVodVideoNoFromPath() || target !== getMainVideoElement())
+                return;
+            const host = getPlayerRoot(target);
+            const source = mediaSource(target);
+            if (
+                target.videoHeight > 0 &&
+                host?.contains(target) &&
+                !host.matches(".pzp-pc--adbreak") &&
+                typeof source === "string" &&
+                NATIVE_BLOB_URL.test(source) &&
+                ownsMainFrame(target)
+            )
+                lastVodPlayback = { video: target, player: host, path: pathKey(), source, at: performance.now() };
+            return;
+        }
         if (event.type === "emptied") {
             if (target === video) sourceOwnershipCheck?.abort();
             mediaLoads.delete(target);
@@ -322,6 +340,151 @@
         return `${getKstDateKey(session.startedAt)} ${label}.${session.format.extension}`;
     }
 
+    function readVodEntryQuality(target) {
+        const attr = "data-cheese-spanner-vod-entry-quality";
+        target.removeAttribute(attr);
+        target.dispatchEvent(new Event("cheese-spanner:vod-entry-quality:read", { bubbles: true }));
+        const state = target.getAttribute(attr);
+        target.removeAttribute(attr);
+        return state;
+    }
+
+    function waitForVodEntry(request) {
+        const { video, player, entryWait } = request;
+        const deadline = performance.now() + VOD_ENTRY_WAIT_MS;
+        return new Promise((resolve) => {
+            function finish(ready) {
+                clearInterval(timer);
+                entryWait.signal.removeEventListener("abort", onAbort);
+                resolve(ready);
+            }
+            function onAbort() {
+                finish(false);
+            }
+            const timer = window.setInterval(() => {
+                if (
+                    !active ||
+                    !enabled() ||
+                    !options.autoQualityEnabled ||
+                    request.path !== pathKey() ||
+                    !video.isConnected ||
+                    !player.contains(video) ||
+                    video !== getMainVideoElement()
+                ) {
+                    stopRecording(request);
+                    return;
+                }
+                if (performance.now() >= deadline) {
+                    showRecordingResult(
+                        request,
+                        "입장 화질을 확인하지 못했어요. 영상이 재생되면 녹화를 다시 눌러 주세요."
+                    );
+                    stopRecording(request);
+                    return;
+                }
+                const state = readVodEntryQuality(video);
+                const height = Number(state);
+                const load = mediaLoads.get(video);
+                const settled =
+                    (height > 0 && video.videoHeight === height) ||
+                    (state === "idle" && mediaSource(video) === request.originalSource);
+                if (
+                    settled &&
+                    video.readyState >= HAVE_CURRENT_DATA &&
+                    load?.ready &&
+                    load.source === mediaSource(video)
+                )
+                    finish(true);
+            }, 100);
+            entryWait.signal.addEventListener("abort", onAbort, { once: true });
+        });
+    }
+
+    // Native VOD adaptation may resize one source without a load event. AVC1 players need the
+    // original coded size throughout the file. Only transform the recording's video, never its audio or the player.
+    function fixedSizeVodCapture(input, width, height) {
+        if (
+            !width ||
+            !height ||
+            typeof MediaStreamTrackProcessor !== "function" ||
+            typeof MediaStreamTrackGenerator !== "function" ||
+            typeof VideoFrame !== "function" ||
+            typeof OffscreenCanvas !== "function"
+        )
+            return null;
+        let reader, writer, track, stream, canvas, context;
+        let stopped = false;
+        function stop() {
+            if (stopped) return;
+            stopped = true;
+            void reader?.cancel().catch(() => {});
+            void writer?.abort().catch(() => {});
+            track?.stop();
+        }
+        try {
+            track = new MediaStreamTrackGenerator({ kind: "video" });
+            stream = new MediaStream([track, ...input.getAudioTracks()]);
+            reader = new MediaStreamTrackProcessor({
+                track: input.getVideoTracks()[0],
+                maxBufferSize: 1,
+            }).readable.getReader();
+            writer = track.writable.getWriter();
+        } catch (_) {
+            stop();
+            reader?.releaseLock();
+            writer?.releaseLock();
+            return null;
+        }
+        function fit(frame) {
+            if (
+                frame.codedWidth === width &&
+                frame.codedHeight === height &&
+                frame.displayWidth === width &&
+                frame.displayHeight === height
+            )
+                return frame;
+            if (!canvas) {
+                canvas = new OffscreenCanvas(width, height);
+                context = canvas.getContext("2d", { alpha: false });
+            }
+            const scale = Math.min(width / frame.displayWidth, height / frame.displayHeight);
+            const w = Math.round(frame.displayWidth * scale),
+                h = Math.round(frame.displayHeight * scale);
+            if (w !== width || h !== height) context.fillRect(0, 0, width, height);
+            context.drawImage(frame, (width - w) / 2, (height - h) / 2, w, h);
+            const timing = { timestamp: frame.timestamp };
+            if (frame.duration != null) timing.duration = frame.duration;
+            return new VideoFrame(canvas, timing);
+        }
+        async function forward() {
+            let interrupted;
+            try {
+                while (!stopped) {
+                    const { done, value: frame } = await reader.read();
+                    if (done) break;
+                    let output;
+                    try {
+                        if (stopped) break;
+                        output = fit(frame);
+                        await writer.write(output);
+                    } finally {
+                        if (output !== frame) output?.close();
+                        frame.close();
+                    }
+                }
+            } catch (_) {
+                // A lost input or encoder cannot produce further video. The caller drains the existing file.
+            } finally {
+                interrupted = !stopped;
+                stop();
+                reader.releaseLock();
+                writer.releaseLock();
+            }
+            return interrupted;
+        }
+        return { stream, stop, ended: forward() };
+    }
+
     async function startRecording(auxiliary) {
         const targetVideo = auxiliary?.video || video;
         const targetPlayer = auxiliary?.player || player;
@@ -334,36 +497,85 @@
             !targetPlayer?.contains(targetVideo)
         )
             return;
+        const adaptiveVod = !auxiliary && !options.autoQualityEnabled && getVodVideoNoFromPath();
         const format = pickMimeType();
         if (!format || typeof targetVideo.captureStream !== "function") {
             showStatus("이 브라우저에서 녹화 불가", targetPlayer);
             return;
         }
-        if (targetVideo.readyState < HAVE_CURRENT_DATA) {
+        const entryState =
+            !auxiliary && options.autoQualityEnabled && getVodVideoNoFromPath()
+                ? readVodEntryQuality(targetVideo)
+                : null;
+        // The old verified frame may be gone a few milliseconds before the selected track decodes.
+        // Never arm a first load, an ad or an unknown video solely because MAIN reports a switch.
+        const betweenFrames =
+            targetVideo.readyState < HAVE_CURRENT_DATA &&
+            entryState === "switching" &&
+            lastVodPlayback?.video === targetVideo &&
+            lastVodPlayback.player === targetPlayer &&
+            lastVodPlayback.path === pathKey() &&
+            performance.now() - lastVodPlayback.at < VOD_ENTRY_WAIT_MS &&
+            targetVideo === getMainVideoElement() &&
+            !targetPlayer.matches(".pzp-pc--adbreak");
+        if (targetVideo.readyState < HAVE_CURRENT_DATA && !betweenFrames) {
             showStatus("영상 재생 후 녹화 버튼 다시 누르기", targetPlayer);
             return;
+        }
+        let entryRequest = null;
+        let verifyEntryChange = false;
+        if (entryState === "pending" || entryState === "switching") {
+            const originalSource = betweenFrames ? lastVodPlayback.source : mediaSource(targetVideo);
+            entryRequest = {
+                video: targetVideo,
+                player: targetPlayer,
+                path: pathKey(),
+                originalSource,
+                preparing: true,
+                startedAt: Date.now(),
+                entryWait: new AbortController(),
+            };
+            recording = entryRequest;
+            renderRecording();
+            if (!betweenFrames && (recoveredSourceUrls.has(originalSource) || !ownsMainFrame(targetVideo))) {
+                const owner = await verifyReusedMainFrame(targetVideo, targetPlayer);
+                if (!owner || recording !== entryRequest) {
+                    if (recording === entryRequest) {
+                        showRecordingResult(entryRequest, "현재 다시보기가 로드된 뒤 녹화를 다시 눌러 주세요.");
+                        stopRecording(entryRequest);
+                    }
+                    return;
+                }
+            }
+            const ready = await waitForVodEntry(entryRequest);
+            if (!ready || recording !== entryRequest) return;
+            verifyEntryChange = betweenFrames || mediaSource(targetVideo) !== originalSource;
         }
         const load = mediaLoads.get(targetVideo);
         const needsRenewedProof = recoveredSourceUrls.has(mediaSource(targetVideo));
         let recoveredSource = null;
-        if (!auxiliary && (needsRenewedProof || !ownsMainFrame(targetVideo))) {
+        if (!auxiliary && (verifyEntryChange || needsRenewedProof || !ownsMainFrame(targetVideo))) {
             const requestedPath = pathKey();
             const requestedPathname = location.pathname;
             const verified =
-                (needsRenewedProof || load?.requiresProof) &&
+                (verifyEntryChange || needsRenewedProof || load?.requiresProof) &&
                 typeof load?.source === "string" &&
                 NATIVE_BLOB_URL.test(load.source)
-                    ? await verifyReusedMainFrame(targetVideo, targetPlayer)
+                    ? await verifyReusedMainFrame(targetVideo, targetPlayer, verifyEntryChange)
                     : false;
             if (
                 verified === null ||
                 !active ||
                 requestedPath !== pathKey() ||
                 targetVideo !== video ||
-                load !== mediaLoads.get(targetVideo)
-            )
+                load !== mediaLoads.get(targetVideo) ||
+                (entryRequest && recording !== entryRequest)
+            ) {
+                if (entryRequest) stopRecording(entryRequest);
                 return;
+            }
             if (!verified) {
+                if (entryRequest) stopRecording(entryRequest);
                 showStatus(
                     "현재 방송 영상이 로드된 뒤 다시 눌러 주세요. 계속 표시되면 새로고침해 주세요.",
                     targetPlayer
@@ -372,9 +584,16 @@
             }
             recoveredSource = { path: requestedPathname, source: load.source, id: verified };
         }
+        if (entryRequest) stopRecording(entryRequest);
         if (!auxiliary && targetVideo !== getMainVideoElement()) return;
         let stream = null;
+        let input = null;
+        let fixedSize = null;
         let recorder = null;
+        function releaseCapture() {
+            fixedSize?.stop();
+            for (const track of input?.getTracks() || []) track.stop();
+        }
         function createEncoder(mimeType) {
             return new MediaRecorder(stream, {
                 mimeType,
@@ -383,11 +602,14 @@
             });
         }
         try {
-            stream = targetVideo.captureStream();
-            if (!stream.getVideoTracks().length) throw new Error("no video track");
+            input = targetVideo.captureStream();
+            if (!input.getVideoTracks().length) throw new Error("no video track");
+            if (adaptiveVod && format.extension === "mp4")
+                fixedSize = fixedSizeVodCapture(input, targetVideo.videoWidth, targetVideo.videoHeight);
+            stream = fixedSize?.stream || input;
             recorder = createEncoder(format.mimeType);
         } catch (_) {
-            for (const track of stream?.getTracks?.() || []) track.stop();
+            releaseCapture();
             showStatus("녹화할 수 없는 영상", targetPlayer);
             return;
         }
@@ -398,6 +620,7 @@
                 ? { media: auxiliary.media, title: auxiliary.title, channelName: auxiliary.channelName }
                 : null,
             stream,
+            releaseCapture,
             recorder,
             format,
             pending: Promise.resolve(),
@@ -492,7 +715,11 @@
             );
         }
         watchEncoder(recorder);
-        for (const track of stream.getTracks()) track.addEventListener("ended", () => stopRecording(session));
+        void fixedSize?.ended.then((interrupted) => {
+            if (interrupted) stopRecording(session, "녹화용 영상 트랙이 종료됐어요.");
+        });
+        for (const track of input.getTracks())
+            track.addEventListener("ended", () => stopRecording(session, "녹화 트랙이 종료됐어요."));
         for (const name of SOURCE_EVENTS) targetVideo.addEventListener(name, onSourceChange);
         recording = session;
         renderRecording();
@@ -509,7 +736,7 @@
         try {
             const fileName = await recordingFileName(session);
             if (!currentStart()) {
-                stopRecording(session);
+                stopRecording(session, source !== mediaSource(targetVideo) ? "영상 소스가 바뀌었어요." : "");
                 return;
             }
             session.route = await sendRecorderMessage({ op: "start", fileName }, true);
@@ -529,7 +756,7 @@
                 (currentStart() &&
                     (await readNativeSource(recoveredSource.path, recoveredSource.source))?.id === recoveredSource.id);
             if (!stillOwned || !currentStart()) {
-                stopRecording(session);
+                stopRecording(session, source !== mediaSource(targetVideo) ? "영상 소스가 바뀌었어요." : "");
                 await sendRecorderMessage({ op: "abort", id: session.route.id });
                 return;
             }
@@ -557,7 +784,12 @@
                     }
                 });
             }, 1000);
-            hideStatus();
+            if (adaptiveVod && format.extension === "mp4" && !fixedSize)
+                showStatus(
+                    "이 브라우저에서는 플레이어 화질을 고정해야 녹화 영상을 끝까지 재생할 수 있어요.",
+                    targetPlayer
+                );
+            else hideStatus();
             renderRecording();
         } catch (error) {
             const reportFailure = currentStart();
@@ -574,9 +806,19 @@
         }
     }
 
-    function stopRecording(session = recording) {
+    function stopRecording(session = recording, interruption = "") {
         if (!session || session.stopping) return;
         session.stopping = true;
+        if (session.entryWait) {
+            if (recording === session) {
+                recording = null;
+                sourceOwnershipCheck?.abort();
+            }
+            session.entryWait.abort();
+            renderRecording();
+            return;
+        }
+        session.interruption = interruption;
         session.metadataAbort.abort();
         window.clearInterval(session.timer);
         for (const name of SOURCE_EVENTS) session.video.removeEventListener(name, onSourceChange);
@@ -586,7 +828,8 @@
             if (session.preparing && !finishing.size) window.removeEventListener("beforeunload", onBeforeUnload);
         }
         if (session.preparing) {
-            for (const track of session.stream.getTracks()) track.stop();
+            session.releaseCapture();
+            if (interruption) showRecordingResult(session, "시작 전에 중단되어 녹화 파일이 없어요.");
             renderRecording();
             return;
         }
@@ -617,7 +860,10 @@
             )
                 return;
         } else if (session.auxiliary || !isVideoInPictureInPicture(session.video)) return;
-        showStatus(text, session.player);
+        showStatus(
+            session.interruption ? `${session.interruption} ${text} 재생 후 녹화를 다시 눌러 주세요.` : text,
+            session.player
+        );
     }
 
     async function finishRecording(session) {
@@ -628,7 +874,7 @@
         if (recording === session) recording = null;
         window.clearInterval(session.timer);
         for (const name of SOURCE_EVENTS) session.video.removeEventListener(name, onSourceChange);
-        for (const track of session.stream.getTracks()) track.stop();
+        session.releaseCapture();
         renderRecording();
         try {
             await session.pending;
@@ -655,11 +901,12 @@
                     : session.route.routed
                       ? `다운로드 폴더의 ${session.route.folder}`
                       : "다운로드 폴더";
+            const partial = session.failed || session.interruption;
             showRecordingResult(
                 session,
                 session.route.destination === "directory"
-                    ? `${session.failed ? "중단 시점까지의 녹화 파일" : "녹화 파일"} ${where}에 저장 완료`
-                    : session.failed
+                    ? `${partial ? "중단 시점까지의 녹화 파일" : "녹화 파일"} ${where}에 저장 완료`
+                    : partial
                       ? `중단 시점까지의 녹화 파일 다운로드 마무리 중 (${where})`
                       : `녹화 파일 다운로드 마무리 중 (${where})`
             );
@@ -693,7 +940,7 @@
 
     function onSourceChange(event) {
         // A new source on the element ends what this recording was capturing.
-        if (recording && event.currentTarget === recording.video) stopRecording();
+        if (recording && event.currentTarget === recording.video) stopRecording(recording, "영상 소스가 바뀌었어요.");
     }
 
     function onBeforeUnload(event) {
@@ -795,7 +1042,11 @@
             badge.setAttribute("aria-hidden", "true");
             host.append(badge);
         }
-        const text = recording.preparing ? "녹화 준비 중" : `녹화 ${elapsed}`;
+        const text = recording.entryWait
+            ? "입장 화질 적용 후 녹화 시작"
+            : recording.preparing
+              ? "녹화 준비 중"
+              : `녹화 ${elapsed}`;
         if (badge.textContent !== text) badge.textContent = text;
     }
 
@@ -996,7 +1247,15 @@
     }
 
     function onSettingsClick(event) {
-        if (!(event.target instanceof Element) || !event.target.closest(".pzp-setting-button")) return;
+        if (!(event.target instanceof Element)) return;
+        if (
+            recording?.entryWait &&
+            event.isTrusted &&
+            recording.player.contains(event.target) &&
+            event.target.closest(".pzp-ui-setting-quality-item")
+        )
+            stopRecording();
+        if (!event.target.closest(".pzp-setting-button")) return;
         const owner = event.target.closest(".pzp-pc");
         if (owner === player) menuPlayer = null;
         else {
@@ -1056,6 +1315,7 @@
         const key = pathKey();
         if (key === routeKey) return;
         routeKey = key;
+        lastVodPlayback = null;
         sourceOwnershipCheck?.abort();
         // The route event precedes the site's pip_mode class change. Check the original video on DOM sync.
         if (recording && (recording.preparing || recording.auxiliary || (isPlaybackRoute() && key !== recording.path)))
@@ -1098,6 +1358,7 @@
 
     function stopUI() {
         if (!active) return;
+        lastVodPlayback = null;
         sourceOwnershipCheck?.abort();
         if (recording) stopRecording();
         active = false;
@@ -1141,6 +1402,11 @@
     });
     bindFeatureOptions((next) => {
         if (disposed) return;
+        if (
+            recording?.entryWait &&
+            (!next.autoQualityEnabled || next.autoQualityPreferred !== options.autoQualityPreferred)
+        )
+            stopRecording();
         options = next;
         if (!enabled()) stopUI();
         else if (active) renderMenu();
