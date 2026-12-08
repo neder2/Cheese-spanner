@@ -135,4 +135,4 @@ DOM 속성과 이벤트는 페이지가 읽고 변경할 수 있어요. 출처�
 
 ## 채팅 메뉴의 문구 설정
 
-채팅창의 문구 관리 화면은 신뢰된 사용자 조작에서 `chatKeywordFilterEnabled`·`chatKeywordFilterWords` 두 키만 기존 background 설정 저장 큐로 요청해요. 메뉴를 열 때 읽은 원시 저장값(없음 포함)을 기대값으로 보내 다른 창의 변경을 덮지 않아요. 문구 길이·개수·정규화는 옵션 스키마와 워커 검증을 공유하며 DOM 이벤트나 MAIN 브리지로 저장 명령을 열지 않아요. 원문·채팅 기록을 저장하는 경로와 분리돼요.
+채팅창의 문구 관리 화면은 신뢰된 사용자 조작에서 문구·조건 네 키(`chatKeywordFilterWords`, `chatKeywordFilterApplyMode`, `chatKeywordFilterMatchMode`, `chatKeywordFilterExactWords`)만 기존 background 설정 저장 큐로 요청해요. 메뉴를 열 때 읽은 원시 저장값(없음 포함)을 기대값으로 보내 다른 창의 변경을 덮지 않아요. 문구 길이·개수·정규화는 옵션 스키마와 워커 검증을 공유하며 DOM 이벤트나 MAIN 브리지로 저장 명령을 열지 않아요. 원문·채팅 기록을 저장하는 경로와 분리돼요.

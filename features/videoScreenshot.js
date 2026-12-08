@@ -391,7 +391,8 @@
             u.injectStyleOnce(
                 ID + "-style",
                 `
-#${ID} { position:relative; display:inline-flex; align-items:center; justify-content:center; width:36px; height:36px; padding:6px; border:0; background:transparent; color:inherit; cursor:pointer; flex-shrink:0; }
+#${ID} { position:relative; display:inline-flex; align-items:center; justify-content:center; width:36px; height:36px; padding:6px; border:0; border-radius:50%; background:transparent; color:inherit; cursor:pointer; flex-shrink:0; }
+#${ID}:hover { background:color-mix(in srgb,var(--bct-viewer-fg) 20%,transparent); }
 #${ID}:focus-visible { outline:2px solid var(--bct-focus-ring); outline-offset:2px; }
 .pzp-pc:not(.pzp-pc--controls) #${ID}:not(:focus-visible) { opacity:0; pointer-events:none; }
 .pzp-pc:has(> #${ID}-status) #${ID} > .cheese-spanner-player-tooltip { visibility:hidden; }

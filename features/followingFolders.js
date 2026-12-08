@@ -83,11 +83,14 @@
     const PIN_GROUP_ATTR = "data-bcsf-order-group";
     // 고정 기능이 접힌 목록에 덧붙인 확장 행이에요. 원본 행 수를 셀 때만 빼요.
     const PIN_SOURCE_ROW_ATTR = "data-bcsf-source-row";
+    const SOURCE_HIDDEN_ATTR = "data-bcsf-source-hidden";
     const PIN_MODE_BUTTON_ATTR = "data-bcsf-pin-mode-button";
     // 폴더 순서 끌기에만 쓰는 확장 전용 형식이에요. 링크가 없어 사이드바 밖 대상은 받지 않아요.
     const FOLDER_DRAG_TYPE = "application/x-cheese-spanner-following-folder";
     // 폴더 구역마다 머리 행 1칸과 고정 순위 4칸을 둔다. 폴더 밖 채널은 항상 마지막 구역이다.
     const SECTION_SLOTS = 5;
+    // 종료순을 쓸 때도 최대 505개 채널의 세부 순위가 다음 폴더·고정 그룹을 넘지 않는다.
+    const SORT_GROUP_STRIDE = 1024;
     const REST_SECTION = MAX_FOLDERS;
     const MAX_ORDER = (REST_SECTION + 1) * SECTION_SLOTS - 1;
     const PIN_RANKS = new Map([
@@ -227,7 +230,8 @@
     const TAB_COLLAPSE_MESSAGE = "이 탭에서만 적용했어요. 연결이 계속 끊겨 있으면 치지직을 새로고침해 주세요.";
     const ORDER_RULES = Array.from(
         { length: MAX_ORDER + 1 },
-        (_, order) => `#sidebar [${LIST_ATTR}="1"]>[${ORDER_ATTR}="${order}"]{order:${order}!important}`
+        (_, order) =>
+            `#sidebar [${LIST_ATTR}="1"]>[${ORDER_ATTR}="${order}"]{order:${order}!important;--bcff-section-base:${order * SORT_GROUP_STRIDE}}`
     ).join("\n");
     // 색·모서리·팝오버 그림자·번들 Pretendard는 shared/uiTheme.js의 공통 변수(--bct-*)를 써요.
     // 머리 행·안내 줄·새 폴더 자리는 치지직 원본 행 사이에 있어 원본 글꼴을 그대로 따르고,
@@ -262,6 +266,8 @@
 #sidebar [${LIST_ATTR}="1"]{display:flex!important;flex-direction:column!important;align-items:stretch!important}
 #sidebar [${LIST_ATTR}="1"]>:not([${ORDER_ATTR}]){order:${MAX_ORDER + 1}!important}
 ${ORDER_RULES}
+#sidebar [${LIST_ATTR}="1"][data-bcsf-sort]>[${ORDER_ATTR}]{order:calc(var(--bcff-section-base) + var(--bcsf-sort-rank,0))!important}
+#sidebar [${LIST_ATTR}="1"][data-bcsf-sort]>:not([${ORDER_ATTR}]){order:${(MAX_ORDER + 1) * SORT_GROUP_STRIDE}!important}
 #sidebar [${LIST_ATTR}="1"]>[${HIDDEN_ATTR}="1"]{display:none!important}
 #sidebar [${MAX_ROWS_ATTR}="1"]{overflow-y:auto!important;scrollbar-width:thin}
 #sidebar [${MAX_ROWS_ATTR}="1"]>*{flex-shrink:0!important}
@@ -1432,11 +1438,13 @@ ${ORDER_RULES}
         const expanded = button.getAttribute("aria-expanded");
         if (expanded !== "true" && expanded !== "false") return;
         const rendered = new Set();
+        const sorted = currentList.hasAttribute("data-bcsf-sort");
         let nativeRows = 0;
         for (const child of currentList.children) {
             const info = getRowInfo(child);
             if (!info) continue;
-            rendered.add(info.channelId);
+            // 종료순 상위 행으로 대체된 원본은 펼친 폴더에서 아직 볼 수 없다.
+            if (expanded === "true" || !sorted || !child.hasAttribute(SOURCE_HIDDEN_ATTR)) rendered.add(info.channelId);
             if (!child.hasAttribute(PIN_SOURCE_ROW_ATTR)) nativeRows += 1;
         }
         // 행 수가 바뀌면 대신 누른 `더보기`의 응답이 온 거예요. 새로고침이 마지막으로 누른 때와 같은 55개로
@@ -1518,7 +1526,11 @@ ${ORDER_RULES}
                 const row = directChildOf(list, target);
                 if (!row || isExtensionRow(row)) continue;
                 rows.add(row);
-                if (mutation.attributeName === "href") structural = true;
+                if (
+                    mutation.attributeName === "href" ||
+                    (mutation.attributeName === SOURCE_HIDDEN_ATTR && list.hasAttribute("data-bcsf-sort"))
+                )
+                    structural = true;
                 continue;
             }
             if (mutation.target === list) {
@@ -3026,7 +3038,7 @@ ${ORDER_RULES}
                 childList: true,
                 subtree: true,
                 attributes: true,
-                attributeFilter: ["href", PIN_GROUP_ATTR],
+                attributeFilter: ["href", PIN_GROUP_ATTR, SOURCE_HIDDEN_ATTR],
             },
             onMutations: handleMutations,
             onObserved: syncAll,

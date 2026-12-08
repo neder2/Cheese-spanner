@@ -36,6 +36,7 @@
     let delay = 0,
         toast = null,
         toastStyle = null,
+        cancelClosingToast = null,
         timedNotice = null,
         dismissTimedNotice = null,
         progressAnimation = null,
@@ -44,6 +45,7 @@
         started = 0,
         hovered = false;
     let tutorial = null,
+        closingTutorial = null,
         waitForLayout = false,
         parked = false,
         playerObserver = null,
@@ -177,13 +179,39 @@
             if (timedNotice === node) pauseTimer();
         });
     }
+    function clearClosingToast() {
+        const cancel = cancelClosingToast;
+        cancelClosingToast = null;
+        cancel?.();
+    }
     function removeToast() {
+        clearClosingToast();
         if (timedNotice === toast) stopCountdown();
         toast?.remove();
         toastStyle?.remove();
         toast = toastStyle = null;
         parked = false;
         if (finished) playerObserver?.disconnect();
+    }
+    function dismissToast() {
+        if (!toast) {
+            clearClosingToast();
+            return;
+        }
+        if (parked || toast.hasAttribute("inert") || !visible()) {
+            removeToast();
+            return;
+        }
+        const node = toast,
+            css = toastStyle;
+        if (timedNotice === node) stopCountdown();
+        toast = toastStyle = null;
+        parked = false;
+        clearClosingToast();
+        cancelClosingToast = views.startExit(node, css, () => {
+            cancelClosingToast = null;
+            if (finished && !toast) playerObserver?.disconnect();
+        });
     }
     function playerFloating() {
         return !!document.querySelector(FLOATING_PLAYER_SELECTOR);
@@ -240,6 +268,9 @@
         const current = tutorial;
         tutorial = null;
         current?.destroy();
+        const closing = closingTutorial;
+        closingTutorial = null;
+        closing?.destroy();
     }
     function openTutorial() {
         if (!guide || !visible() || stopped) return false;
@@ -253,7 +284,10 @@
             guide,
             focusOnOpen: false,
             onClose() {
-                if (tutorial === next) tutorial = null;
+                if (tutorial === next) {
+                    tutorial = null;
+                    closingTutorial = next;
+                }
                 if (timedNotice === root) stopCountdown();
             },
         });
@@ -278,7 +312,7 @@
         }
         // Committed while the player floats: the inert notice keeps its full time until the player returns.
         if (!floating) setToastHidden(false);
-        startCountdown(toast, removeToast);
+        startCountdown(toast, dismissToast);
         parked = floating;
     }
     function prepareToast() {
@@ -288,14 +322,14 @@
         node.setAttribute("aria-label", "치즈 스패너 새 기능 안내");
         const style = document.createElement("style");
         style.textContent = views.CSS_TEXT;
-        const { body } = views.renderContent(node, guide, removeToast);
+        const { body } = views.renderContent(node, guide, dismissToast);
         prepareCountdown(node);
         body.setAttribute("role", "status");
         node.addEventListener("keydown", (event) => {
             if (event.key === "Escape" && node.contains(document.activeElement)) {
                 event.preventDefault();
                 event.stopPropagation();
-                removeToast();
+                dismissToast();
             }
         });
         toast = node;
@@ -445,6 +479,7 @@
     }
     function layoutChanged() {
         waitForLayout = false;
+        if (playerFloating()) clearClosingToast();
         if (toast && playerFloating()) parkToast();
         else if (toast && !placeToast()) {
             waitForLayout = true;

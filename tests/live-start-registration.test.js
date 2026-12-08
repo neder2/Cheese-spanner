@@ -885,6 +885,48 @@ test("the open panel stacks above the native in-page PiP instead of under it", a
     // A stacking-context ancestor would cap the value, so the panel stays a direct child of <body>.
     assert.equal(f.panel().parentElement, document.body);
 });
+test("header entry renders an accessible broadcast icon button that reflects fast-wait state and compact rules", async (t) => {
+    const f = fixture(t, { channels: [{ ...channel(), notify: true, autoOpen: false }] });
+    await waitForCondition(() => f.trigger());
+    const trigger = f.trigger();
+    const svg = trigger.querySelector('svg[aria-hidden="true"]');
+    const tip = trigger.querySelector('.bcls-entry-tip[aria-hidden="true"]');
+    assert.ok(svg, "renders decorative icon svg");
+    assert.ok(svg.querySelector("circle") && svg.querySelectorAll("path").length === 4, "uses broadcast waves icon");
+    assert.ok(tip, "renders hover/focus tooltip");
+    assert.equal(trigger.getAttribute("aria-label"), "방송 알림");
+    assert.equal(tip.textContent, "방송 알림");
+    assert.equal(trigger.hasAttribute("data-fast-wait"), false);
+
+    // Fast-wait state reflects on the header button even while the panel is closed.
+    const fastKey = "betterchzzk:live-start-fast-wait";
+    f.change({ [fastKey]: { channelId: CHANNEL, expiresAt: Date.now() + 60000, retryAt: 0 } });
+    assert.equal(trigger.hasAttribute("data-fast-wait"), true);
+    assert.equal(trigger.getAttribute("aria-label"), "방송 알림 · 5초 빠른 대기 중");
+    assert.equal(tip.textContent, "방송 알림 · 5초 빠른 대기 중");
+
+    f.change({ [fastKey]: null });
+    assert.equal(trigger.hasAttribute("data-fast-wait"), false);
+    assert.equal(trigger.getAttribute("aria-label"), "방송 알림");
+    assert.equal(tip.textContent, "방송 알림");
+
+    const css = f.w.document.getElementById(ID + "-style").textContent;
+    assert.match(css, /button>svg\{width:26px;height:26px/);
+    assert.match(css, /@media\(max-width:1320px\)\{[\s\S]*width:34px;height:34px[\s\S]*width:22px;height:22px/);
+    assert.match(
+        css,
+        /\.bcls-entry-tip\{[^}]*font-family:-apple-system,BlinkMacSystemFont,"Malgun Gothic","맑은 고딕",Helvetica,Arial,sans-serif;font-size:12px;font-weight:400;line-height:17px/
+    );
+
+    await f.open();
+    const notifyToggle = f.action(CHANNEL, "notify");
+    const autoOpenToggle = f.action(CHANNEL, "autoOpen");
+    assert.ok(notifyToggle.querySelector('.bcls-switch[aria-hidden="true"]'));
+    assert.ok(autoOpenToggle.querySelector('.bcls-switch[aria-hidden="true"]'));
+    assert.equal(notifyToggle.textContent, "알림");
+    assert.equal(autoOpenToggle.textContent, "자동 입장");
+});
+
 test("leaving a page after the extension reloaded cleans up without the storage API", async (t) => {
     const f = fixture(t, { channels: [{ ...channel(), notify: true }] });
     await f.open();

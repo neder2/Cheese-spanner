@@ -44,6 +44,7 @@
     const CONTENT_SYNC_OPTION_KEYS = Object.freeze([
         "skipSeconds",
         "ambientIntensity",
+        "videoBrightnessLevel",
         "followingPreviewSoundEnabled",
         "chatKeywordFilterEnabled",
         "chatKeywordFilterWords",

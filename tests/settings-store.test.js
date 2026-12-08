@@ -308,6 +308,7 @@ test("chat menu writes permit only the two chat options and retain strict value 
     assert.deepEqual(catalog.CONTENT_SYNC_OPTION_KEYS, [
         "skipSeconds",
         "ambientIntensity",
+        "videoBrightnessLevel",
         "followingPreviewSoundEnabled",
         "chatKeywordFilterEnabled",
         "chatKeywordFilterWords",
@@ -315,6 +316,12 @@ test("chat menu writes permit only the two chat options and retain strict value 
         "chatKeywordFilterMatchMode",
         "chatKeywordFilterExactWords",
     ]);
+    assert.deepEqual(await h.send(storeMessage("sync", { videoBrightnessLevel: 145 }), contentSender), { ok: true });
+    assert.equal(h.sync.videoBrightnessLevel, 145);
+    assert.deepEqual(await h.send(storeMessage("sync", { videoBrightnessLevel: 250 }), contentSender), {
+        ok: false,
+        error: "invalid-value",
+    });
     const values = { chatKeywordFilterEnabled: false, chatKeywordFilterWords: "스포\nSPOILER" };
     for (const sender of [
         { ...contentSender, frameId: 1 },

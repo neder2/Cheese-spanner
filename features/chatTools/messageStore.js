@@ -1,7 +1,7 @@
 /** 행 정체성, 블라인드 원문 캐시, 운영자 메시지와 재사용 안정화 상태를 소유한다.
  * isolated world. 의존: chatTools.parser, utils.normSpace.
  * createMessageStore는 개별 root·행 binding·timer를 캡슐화한다.
- * onChange에는 DOM 참조가 없는 불변 스냅샷을 보내고, 읽음·원본 이동은 명령으로 받는다.
+ * onChange에는 DOM 참조가 없는 불변 스냅샷을 보내고, 읽음은 명령으로 받는다.
  * recordId는 기존 message 객체의 정체성을 대신해 같은 네이티브 ID가 재등장해도 구분한다.
  */
 (() => {
@@ -78,6 +78,16 @@
 
         // 정체성 비교용 본문이에요. 이미지 토큰은 표시 이름이 겹칠 수 있어 parser의 textKey(원래 alt·title·src
         // 포함)로 비교하고, 표시·기록에는 text만 써요. textKey가 없는 입력은 text와 같게 다뤄요.
+        function cloneBodyParts(bodyParts) {
+            return Array.isArray(bodyParts) && bodyParts.length
+                ? bodyParts.map((part) =>
+                      part?.type === "image"
+                          ? { type: "image", src: part.src, alt: part.alt }
+                          : { type: "text", value: part?.value || "" }
+                  )
+                : [];
+        }
+
         function getTextKey(parsed) {
             return typeof parsed?.textKey === "string" ? parsed.textKey : parsed?.text || "";
         }
@@ -283,9 +293,10 @@
                 if (cached.identity) originalMessages.delete(cached.identity);
                 return;
             }
+            const bodyParts = cloneBodyParts(parsed.bodyParts);
             if (identity && parsed.author) {
                 originalMessages.delete(identity);
-                originalMessages.set(identity, { author: parsed.author, rowReuseSignal, text: parsed.text });
+                originalMessages.set(identity, { author: parsed.author, rowReuseSignal, text: parsed.text, bodyParts });
                 if (originalMessages.size > MAX_ORIGINAL_MESSAGES) {
                     originalMessages.delete(originalMessages.keys().next().value);
                 }
@@ -298,15 +309,20 @@
                 sourceTextEl: parsed.textEl instanceof Element ? parsed.textEl : null,
                 text: parsed.text,
                 textKey: getTextKey(parsed),
+                bodyParts,
             });
         }
 
-        function lookupCachedOriginalText(row, parsed, source = null) {
+        function lookupCachedOriginal(row, parsed, source = null) {
             const pageIdentity = pageMessageIdentity(source);
             if (source) {
                 if (!pageIdentity || source.message.status === "NORMAL" || retiredPageMessageIds.has(pageIdentity))
-                    return "";
-                return source.original || "";
+                    return { text: "", bodyParts: [] };
+                const text = source.original || "";
+                return {
+                    text,
+                    bodyParts: text ? parser.buildOriginalBodyParts(text, source.originalEmojis) : [],
+                };
             }
             const cached = rowOriginalTexts.get(row);
             const identity = getCacheMessageIdentity(row, parsed.textEl);
@@ -315,8 +331,8 @@
                 return original &&
                     original.author === parsed.author &&
                     original.rowReuseSignal === getCacheRowReuseSignal(row)
-                    ? original.text
-                    : "";
+                    ? { text: original.text, bodyParts: cloneBodyParts(original.bodyParts) }
+                    : { text: "", bodyParts: [] };
             }
             const hasIdentityMismatch = cached.identity || identity ? cached.identity !== identity : false;
             const hasRowReuseSignalMismatch = cached.rowReuseSignal !== getCacheRowReuseSignal(row);
@@ -335,10 +351,14 @@
             ) {
                 rowOriginalTexts.delete(row);
                 if (cached.identity) originalMessages.delete(cached.identity);
-                return "";
+                return { text: "", bodyParts: [] };
             }
 
-            return cached.text;
+            return { text: cached.text, bodyParts: cloneBodyParts(cached.bodyParts) };
+        }
+
+        function lookupCachedOriginalText(row, parsed, source = null) {
+            return lookupCachedOriginal(row, parsed, source).text;
         }
 
         function buildModeratorSnapshot(parsed) {
@@ -638,6 +658,15 @@
                 existing.timestamp = parsed.timestamp;
                 backfilled = true;
             }
+            if (
+                !existing.bodyParts?.length &&
+                Array.isArray(parsed.bodyParts) &&
+                parsed.bodyParts.length &&
+                existing.text === parsed.text
+            ) {
+                existing.bodyParts = cloneBodyParts(parsed.bodyParts);
+                backfilled = true;
+            }
             if (backfilled && !deferNotify) publish();
         }
 
@@ -782,6 +811,7 @@
                     author: parsed.author,
                     role: parsed.role,
                     text: parsed.text,
+                    bodyParts: cloneBodyParts(parsed.bodyParts),
                     observationOrder: parsed.observationOrder ?? observationOrder(parsed),
                     badges: moderatorBadges(parsed),
                     authorColor: parsed.authorColor || "",
@@ -1100,33 +1130,6 @@
             return commitModeratorMessage(parsed, { deferNotify });
         }
 
-        function scrollToOriginalMessage(messageId, recordId) {
-            const message = moderatorMessages.find((item) => item.id === messageId);
-            if (!message || message.recordId !== recordId) return;
-            for (const row of Array.from(message.nodes).reverse()) {
-                if (!row.isConnected || !chatRoot?.contains(row)) continue;
-                const binding = moderatorRowBindings.get(row);
-                if (
-                    binding?.message !== message ||
-                    binding.messageId !== message.id ||
-                    binding.rowReuseSignal !== getCacheRowReuseSignal(row)
-                )
-                    continue;
-                const parsed = parseChatMessage(row);
-                if (
-                    (binding.nativeIdentity && binding.nativeIdentity !== parsed.nativeIdentity) ||
-                    !isSameBoundModeratorMessage(binding, parsed)
-                )
-                    continue;
-                try {
-                    row.scrollIntoView({ block: "center", behavior: "smooth" });
-                } catch (_) {
-                    row.scrollIntoView();
-                }
-                break;
-            }
-        }
-
         function clearModeratorState() {
             clearOriginalMessages();
             clearModeratorTransitions();
@@ -1315,6 +1318,7 @@
                         author: message.author,
                         role: message.role,
                         text: message.text,
+                        bodyParts: Object.freeze((message.bodyParts || []).map((part) => Object.freeze({ ...part }))),
                         badges: Object.freeze(message.badges.map((badge) => Object.freeze({ ...badge }))),
                         authorColor: message.authorColor,
                         timestamp: message.timestamp,
@@ -1391,6 +1395,7 @@
             clearPageMessages,
             retirePageMessages,
             originalText: lookupCachedOriginalText,
+            originalContent: lookupCachedOriginal,
             removeHighlight: removeModeratorHighlight,
             collectedRow: getCollectedModeratorRow,
             noteMutation: bumpRowMutationRevision,
@@ -1403,8 +1408,8 @@
             cancelPending,
             resetRoot,
             markRead,
-            navigate: scrollToOriginalMessage,
             hasBinding: (row) => moderatorRowBindings.has(row),
+            boundRecordId: (row) => moderatorRowBindings.get(row)?.message?.recordId ?? null,
             clearRemounts: () => {
                 pendingModeratorRemounts = [];
                 for (const transition of moderatorRowTransitions.values()) transition.remountCandidates = [];

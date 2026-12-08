@@ -1538,7 +1538,7 @@
 #${BAR_ID} .bcgt-filter:focus-visible{outline-offset:-2px;}
 #${SEARCH_HINT_ID}{
   /* 툴바가 든 탭 줄의 상위 요소가 넘친 부분을 잘라내므로 메뉴처럼 문서에 고정 위치로 띄운다. */
-  position:fixed;top:0;left:0;z-index:2147483644;
+  position:fixed;top:0;left:0;z-index:var(--bct-z-popover);
   display:none;width:max-content;max-width:min(320px, calc(100vw - 16px));padding:6px 10px;
   border:1px solid var(--bct-border);border-radius:var(--bct-radius-md);
   background:var(--bct-surface);box-shadow:var(--bct-shadow);color:var(--bct-text-body);
@@ -1592,8 +1592,9 @@
 @keyframes bcgt-spin{to{transform:rotate(360deg);}}
 @media (prefers-reduced-motion:reduce){#${BAR_ID} .bcgt-spinner{animation:none;}}
 #${BAR_ID} .bcgt-filter-wrap{position:relative;display:inline-flex;margin-left:auto;}
-/* 접힘은 아래(▾), 메뉴가 열리면 위(▴)를 가리킨다. */
-#${BAR_ID} .bcgt-filter-caret{display:inline-block;transition:transform 120ms ease;}
+/* 접힘은 아래, 메뉴가 열리면 위를 가리킨다. */
+#${BAR_ID} .bcgt-filter-caret{display:inline-flex;align-items:center;justify-content:center;transition:transform 120ms ease;}
+#${BAR_ID} .bcgt-filter-caret svg{display:block;width:14px;height:14px;}
 #${BAR_ID}[data-menu-open="1"] .bcgt-filter-caret{transform:rotate(180deg);}
 @media (prefers-reduced-motion:reduce){#${BAR_ID} .bcgt-filter-caret{transition:none;}}
 #${BAR_ID} .bcgt-filter{
@@ -1650,7 +1651,7 @@
   overflow-y:auto;
   transform-origin:bottom right;
   box-sizing:border-box;
-  z-index:2147483644;
+  z-index:var(--bct-z-popover);
 }
 #${MENU_ID}[data-open="1"], #${CATEGORY_ADD_ID}[data-open="1"]{display:block;}
 /* 카테고리 제외의 추가 메뉴와 선택 목록은 패키지에 포함한 공통 글꼴을 쓴다. */
@@ -4752,7 +4753,7 @@
 <span class="bcgt-filter-wrap">
   <button type="button" class="bcgt-filter" aria-expanded="false" aria-controls="${MENU_ID}">
     <span class="bcgt-filter-label">필터</span>
-    <span class="bcgt-filter-caret" aria-hidden="true">▾</span>
+    <span class="bcgt-filter-caret" aria-hidden="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M6 9l6 6 6-6"/></svg></span>
   </button>
 </span>
 `;

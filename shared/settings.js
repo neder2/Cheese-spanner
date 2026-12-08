@@ -25,6 +25,12 @@
     const DURATION_FILTER_PRESET_MAX = 168;
     const LIVE_WATCH_HISTORY_MIN_MINUTES_MIN = 1;
     const LIVE_WATCH_HISTORY_MIN_MINUTES_MAX = 1440;
+    const AUDIO_COMPRESSOR_MAX_VOLUME_MIN = 100;
+    const AUDIO_COMPRESSOR_MAX_VOLUME_MAX = 300;
+    const AUDIO_COMPRESSOR_MAX_VOLUME_STEP = 50;
+    const VIDEO_BRIGHTNESS_DEFAULT = 100;
+    const VIDEO_BRIGHTNESS_MIN = 50;
+    const VIDEO_BRIGHTNESS_MAX = 200;
     const CHAT_TOOLS_MIN_MODERATOR_MESSAGES = 20;
     const CHAT_TOOLS_MAX_MODERATOR_MESSAGES = 200;
     const CHAT_TOOLS_DEFAULT_MODERATOR_BOX_HEIGHT = 420;
@@ -79,6 +85,13 @@
         playerZoomShortcutKey: { kind: "choice", values: ["alt", "ctrl", "shift", "meta"], default: "alt" },
         ambientEnabled: { kind: "bool", default: false, feature: true },
         ambientIntensity: { kind: "int", default: 60, min: 10, max: 100 },
+        videoBrightnessEnabled: { kind: "bool", default: false, feature: true },
+        videoBrightnessLevel: {
+            kind: "int",
+            default: VIDEO_BRIGHTNESS_DEFAULT,
+            min: VIDEO_BRIGHTNESS_MIN,
+            max: VIDEO_BRIGHTNESS_MAX,
+        },
         hideLiveBadgeEnabled: { kind: "bool", default: false, feature: true },
         playerClipHidden: { kind: "bool", default: false, feature: true },
         playerPipHidden: { kind: "bool", default: false, feature: true },
@@ -97,6 +110,13 @@
         audioCompressorAttack: { kind: "number", default: 0.003, min: 0, max: 1, step: 0.001 },
         audioCompressorRelease: { kind: "number", default: 0.25, min: 0, max: 1, step: 0.01 },
         audioCompressorMakeupGain: { kind: "number", default: 1, min: 0.5, max: 3, step: 0.1 },
+        audioCompressorMaxVolume: {
+            kind: "number",
+            default: AUDIO_COMPRESSOR_MAX_VOLUME_MIN,
+            min: AUDIO_COMPRESSOR_MAX_VOLUME_MIN,
+            max: AUDIO_COMPRESSOR_MAX_VOLUME_MAX,
+            step: AUDIO_COMPRESSOR_MAX_VOLUME_STEP,
+        },
         vodBroadcastClockEnabled: { kind: "bool", default: true, feature: true },
         timeMachineLagLabelEnabled: { kind: "bool", default: true, feature: true },
         streamInfoEnabled: { kind: "bool", default: true, feature: true },
@@ -142,6 +162,7 @@
         chatDonationMessagesHidden: { kind: "bool", default: false, feature: true },
         chatNicknameHidden: { kind: "bool", default: false, feature: true },
         chatWelcomeMessageRemovalEnabled: { kind: "bool", default: false, feature: true },
+        chatInputAutoHideEnabled: { kind: "bool", default: false, feature: true },
         chatKeywordFilterEnabled: { kind: "bool", default: true, feature: true },
         chatKeywordFilterWords: { kind: "chatKeywords", default: "" },
         chatKeywordFilterApplyMode: { kind: "choice", values: ["all", "individual"], default: "all" },
@@ -685,6 +706,12 @@
         MONTHLY_CALENDAR_MAX_PAGES,
         LIVE_WATCH_HISTORY_MIN_MINUTES_MIN,
         LIVE_WATCH_HISTORY_MIN_MINUTES_MAX,
+        AUDIO_COMPRESSOR_MAX_VOLUME_MIN,
+        AUDIO_COMPRESSOR_MAX_VOLUME_MAX,
+        AUDIO_COMPRESSOR_MAX_VOLUME_STEP,
+        VIDEO_BRIGHTNESS_DEFAULT,
+        VIDEO_BRIGHTNESS_MIN,
+        VIDEO_BRIGHTNESS_MAX,
         CHAT_TOOLS_MIN_MODERATOR_MESSAGES,
         CHAT_TOOLS_MAX_MODERATOR_MESSAGES,
         CHAT_TOOLS_DEFAULT_MODERATOR_BOX_HEIGHT,

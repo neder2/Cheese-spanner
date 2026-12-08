@@ -7,6 +7,7 @@
     namespace.keywordSettingsInstalled = true;
     const settings = globalThis.CheeseSpannerSettings;
     const {
+        bindFeatureOptions,
         createMutationObserverSync,
         createThrottledDomSync,
         ensureUiTheme,
@@ -19,12 +20,13 @@
         storageGet,
     } = root.utils;
     const KEYS = [
-        "chatKeywordFilterEnabled",
         "chatKeywordFilterWords",
         "chatKeywordFilterApplyMode",
         "chatKeywordFilterMatchMode",
         "chatKeywordFilterExactWords",
     ];
+    const CHEVRON_ICON =
+        '<svg class="bcct-select-chevron" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M6 9l6 6 6-6"/></svg>';
     const ENTRY = "data-bcct-keyword-settings-entry";
     const PANEL = "data-bcct-keyword-settings-panel";
     const STYLE_ID = "cheese-spanner-chat-keyword-settings-style";
@@ -33,32 +35,41 @@
 /* The entry and editor share the native menu's 1001 stacking context. Keep the collection open beneath them. */
 #aside-chatting:has([${ENTRY}]) [data-bcct-moderator-box]{z-index:1000}
 [${PANEL}] *{box-sizing:border-box}
-[${PANEL}] header{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px}
+[${PANEL}] header{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px;padding-bottom:10px;border-bottom:1px solid var(--bct-border-weaker)}
 [${PANEL}] h2{margin:0;font:700 15px/1.4 var(--bct-font);color:var(--bct-text)}
 [${PANEL}] label{display:block;margin:10px 0 6px;color:var(--bct-text)}
-[${PANEL}] .bcct-keyword-toggle{display:flex;gap:8px;align-items:center}
-[${PANEL}] input[type=checkbox]{width:16px;height:16px;flex:none;accent-color:var(--bct-brand-text)}
-[${PANEL}] textarea{display:block;width:100%;min-height:120px;max-height:240px;resize:vertical;padding:8px;border:1px solid var(--bct-border-strong);border-radius:var(--bct-radius-sm);background:var(--bct-surface-weak);color:var(--bct-text);font:inherit;line-height:1.5}
-[${PANEL}] select{max-width:100%;padding:6px;border:1px solid var(--bct-border-strong);border-radius:var(--bct-radius-sm);background:var(--bct-surface-weak);color:var(--bct-text);font:inherit}
-[${PANEL}] .bcct-keyword-choice{display:flex;align-items:center;justify-content:space-between;gap:8px}
+[${PANEL}] label[for="cheese-spanner-chat-keywords"]{margin:12px 0 6px;font-weight:600}
+[${PANEL}] textarea{display:block;width:100%;min-height:112px;max-height:240px;resize:vertical;padding:8px 10px;border:1px solid var(--bct-border-strong);border-radius:var(--bct-radius-sm);background:var(--bct-surface-weak);color:var(--bct-text);font:inherit;line-height:1.5;transition:border-color 120ms ease}
+[${PANEL}] textarea:hover:not(:disabled){border-color:var(--bct-text-muted)}
+[${PANEL}] .bcct-select-wrap{position:relative;display:inline-flex;align-items:center;flex:none;max-width:100%}
+[${PANEL}] .bcct-select-chevron{position:absolute;right:8px;width:14px;height:14px;color:var(--bct-text-muted);pointer-events:none}
+[${PANEL}] select{appearance:none;-webkit-appearance:none;max-width:100%;height:32px;padding:0 28px 0 10px;border:1px solid var(--bct-border-strong);border-radius:var(--bct-radius-sm);background:var(--bct-surface-weak);color:var(--bct-text);font:inherit;cursor:pointer;transition:border-color 120ms ease,background-color 120ms ease}
+[${PANEL}] select:hover:not(:disabled){border-color:var(--bct-text-muted);background-image:linear-gradient(var(--bct-hover),var(--bct-hover))}
+[${PANEL}] select:disabled{opacity:.5;cursor:default}
+[${PANEL}] .bcct-keyword-choice{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:10px 0 4px;font-weight:600}
 [${PANEL}] [data-field=rules]{max-height:200px;overflow-y:auto;overscroll-behavior:contain;padding:4px}
 [${PANEL}] [data-field=rules] label{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:8px;margin:0 0 8px}
-[${PANEL}] p{margin:6px 0;color:var(--bct-text-muted);font-size:12px}
-[${PANEL}] [role=status]{min-height:18px;color:var(--bct-text-body)}
+[${PANEL}] p{margin:4px 0 6px;color:var(--bct-text-muted);font-size:12px;line-height:1.45}
+[${PANEL}] [role=status]{min-height:18px;margin-top:8px;color:var(--bct-text-body)}
 [${PANEL}][data-error=true] [role=status]{color:var(--bct-danger)}
-[${PANEL}] .bcct-keyword-actions{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;margin-top:12px}
-[${PANEL}] button{padding:7px 12px;border:1px solid var(--bct-border);border-radius:var(--bct-radius-sm);background:var(--bct-surface-weak);color:var(--bct-text);font:inherit;cursor:pointer}
-[${PANEL}] button[data-action=close]{display:inline-grid;place-items:center;width:28px;height:28px;padding:0;border:0;background:transparent}
-[${PANEL}] button[data-action=close]:hover{background:var(--bct-hover)}
+[${PANEL}] .bcct-keyword-actions{display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end;margin-top:12px;padding-top:10px;border-top:1px solid var(--bct-border-weaker)}
+[${PANEL}] button{padding:7px 12px;border:1px solid var(--bct-border);border-radius:var(--bct-radius-sm);background:var(--bct-surface-weak);color:var(--bct-text);font:inherit;cursor:pointer;transition:background-color 120ms ease,border-color 120ms ease}
+[${PANEL}] button:hover:not(:disabled){background-image:linear-gradient(var(--bct-hover),var(--bct-hover));border-color:var(--bct-border-strong)}
+[${PANEL}] button[data-action=close]{display:inline-grid;place-items:center;width:28px;height:28px;padding:0;border:0;border-radius:var(--bct-radius-sm);background:transparent;color:var(--bct-text-muted)}
+[${PANEL}] button[data-action=close]:hover:not(:disabled){background:var(--bct-hover);background-image:none;color:var(--bct-text)}
 [${PANEL}] button[data-action=save]{background:var(--bct-brand);color:var(--bct-on-brand);border-color:transparent;font-weight:700}
+[${PANEL}] button[data-action=save]:hover:not(:disabled){background:var(--bct-brand-hover);background-image:none;border-color:transparent}
 [${PANEL}] button:disabled{opacity:.5;cursor:default}
 [${PANEL}] :is(button,input,textarea,select):focus-visible{outline:2px solid var(--bct-focus-ring);outline-offset:2px}
 [${PANEL}] [hidden]{display:none!important}
+@media (prefers-reduced-motion:reduce){[${PANEL}] :is(button,select,textarea){transition:none}}
 `;
     let observer = null;
     let removeRouteListener = null;
     let entry = null;
     let session = null;
+    let ready = false;
+    let enabled = false;
     let suspended = false;
     const sync = createThrottledDomSync(syncMenu, 80);
 
@@ -97,6 +108,7 @@
     function valid(s) {
         return (
             session === s &&
+            enabled &&
             !suspended &&
             isLiveRoute() &&
             s.chat.isConnected &&
@@ -151,12 +163,11 @@
     }
     function controls(s) {
         const busy = s.loading || s.pending;
-        s.toggle.disabled = busy;
         s.words.disabled = busy;
         s.applyMode.disabled = busy;
         const individual = s.draft.chatKeywordFilterApplyMode === "individual";
         s.matchMode.disabled = busy || individual;
-        s.matchMode.parentElement.hidden = individual;
+        s.matchModeRow.hidden = individual;
         s.individual.hidden = !individual;
         renderRules(s, busy || !individual);
         s.save.disabled = busy || s.conflict;
@@ -168,7 +179,6 @@
         s.baseRaw = { ...raw };
         s.baseForm = normalized(raw);
         s.draft = { ...s.baseForm };
-        s.toggle.checked = s.baseForm.chatKeywordFilterEnabled;
         s.words.value = s.baseForm.chatKeywordFilterWords;
         s.applyMode.value = s.baseForm.chatKeywordFilterApplyMode;
         s.matchMode.value = s.baseForm.chatKeywordFilterMatchMode;
@@ -189,13 +199,17 @@
                 const label = document.createElement("label");
                 const text = document.createElement("span");
                 text.textContent = phrase;
+                const wrap = document.createElement("span");
+                wrap.className = "bcct-select-wrap";
                 const select = document.createElement("select");
                 select.dataset.keywordPhrase = phrase;
                 s.phrases.set(select, phrase);
                 select.setAttribute("aria-label", `${phrase} 일치 조건`);
                 select.setAttribute("aria-describedby", "cheese-spanner-chat-keywords-match-help");
                 select.innerHTML = '<option value="contains">포함</option><option value="exact">완전 일치</option>';
-                label.append(text, select);
+                wrap.append(select);
+                wrap.insertAdjacentHTML("beforeend", CHEVRON_ICON);
+                label.append(text, wrap);
                 s.rules.append(label);
             }
             if (!rules.length) s.rules.textContent = "숨길 문구 입력 후 문구별 조건 표시";
@@ -311,7 +325,13 @@
     function open(e, event) {
         event.preventDefault();
         event.stopPropagation();
-        if (!event.isTrusted || suspended || !e.menu.isConnected || e.trigger.getAttribute("aria-expanded") !== "true")
+        if (
+            !event.isTrusted ||
+            !enabled ||
+            suspended ||
+            !e.menu.isConnected ||
+            e.trigger.getAttribute("aria-expanded") !== "true"
+        )
             return;
         close(false);
         const panel = document.createElement("section");
@@ -319,15 +339,15 @@
         panel.setAttribute("role", "dialog");
         panel.setAttribute("aria-label", "문구 숨김");
         panel.innerHTML = `<header><h2>문구 숨김</h2><button type="button" data-action="close" aria-label="문구 숨김 닫기">${CheeseSpanner.utils.panelCloseIcon}</button></header>
-<label class="bcct-keyword-toggle"><input type="checkbox" data-field="enabled">지정한 문구와 일치하는 채팅 숨기기</label>
-<label class="bcct-keyword-choice">조건 적용 방식<select data-field="applyMode" aria-describedby="cheese-spanner-chat-keywords-mode-help"><option value="all">전체 적용</option><option value="individual">부분 적용</option></select></label>
+<label class="bcct-keyword-choice">조건 적용 방식<span class="bcct-select-wrap"><select data-field="applyMode" aria-describedby="cheese-spanner-chat-keywords-mode-help"><option value="all">전체 적용</option><option value="individual">부분 적용</option></select>${CHEVRON_ICON}</span></label>
 <p id="cheese-spanner-chat-keywords-mode-help">전체 적용은 모든 문구에 같은 조건, 부분 적용은 문구마다 다른 조건</p>
-<label class="bcct-keyword-choice">모든 문구의 일치 조건<select data-field="matchMode" aria-describedby="cheese-spanner-chat-keywords-match-help"><option value="contains">포함</option><option value="exact">완전 일치</option></select></label>
+<label class="bcct-keyword-choice">모든 문구의 일치 조건<span class="bcct-select-wrap"><select data-field="matchMode" aria-describedby="cheese-spanner-chat-keywords-match-help"><option value="contains">포함</option><option value="exact">완전 일치</option></select>${CHEVRON_ICON}</span></label>
 <p id="cheese-spanner-chat-keywords-match-help">완전 일치: 본문 전체가 같으면 숨김. 포함: 본문에 문구가 있으면 숨김</p>
 <label for="cheese-spanner-chat-keywords">숨길 문구</label><textarea id="cheese-spanner-chat-keywords" data-field="words" rows="5" maxlength="2000" aria-describedby="cheese-spanner-chat-keywords-help" placeholder="한 줄에 문구 하나씩 입력" spellcheck="false"></textarea>
 <p id="cheese-spanner-chat-keywords-help">영문 대소문자 구분 없음. 최대 50개, 한 문구 100자, 전체 2,000자</p>
 <div data-field="individual" hidden><p>문구마다 일치 조건 선택. 새 문구는 기본 ‘포함’</p><div data-field="rules" role="group" aria-label="문구별 일치 조건"></div></div>
 <p role="status" aria-live="polite"></p><div class="bcct-keyword-actions"><button type="button" data-action="reload" hidden>최신 설정 불러오기</button><button type="button" data-action="save">저장</button></div>`;
+        const matchMode = panel.querySelector('[data-field="matchMode"]');
         const s = {
             ...e,
             entryButton: e.button,
@@ -341,10 +361,10 @@
             pending: false,
             conflict: false,
             readFailed: false,
-            toggle: panel.querySelector('[data-field="enabled"]'),
             words: panel.querySelector("textarea"),
             applyMode: panel.querySelector('[data-field="applyMode"]'),
-            matchMode: panel.querySelector('[data-field="matchMode"]'),
+            matchMode,
+            matchModeRow: matchMode.closest("label"),
             exactWords: "",
             individual: panel.querySelector('[data-field="individual"]'),
             rules: panel.querySelector('[data-field="rules"]'),
@@ -379,8 +399,7 @@
         });
         panel.addEventListener("change", (change) => {
             if (!change.isTrusted || s.pending || s.loading) return;
-            if (change.target === s.toggle) s.draft.chatKeywordFilterEnabled = s.toggle.checked;
-            else if (change.target === s.applyMode) s.draft.chatKeywordFilterApplyMode = s.applyMode.value;
+            if (change.target === s.applyMode) s.draft.chatKeywordFilterApplyMode = s.applyMode.value;
             else if (change.target === s.matchMode) s.draft.chatKeywordFilterMatchMode = s.matchMode.value;
             else if (s.phrases.has(change.target)) {
                 const phrase = s.phrases.get(change.target);
@@ -404,7 +423,7 @@
         void readCurrent(s, true);
     }
     function syncMenu() {
-        if (suspended) return;
+        if (!enabled || suspended) return;
         const next = nativeMenu();
         if (!next || entry?.menu !== next.menu || entry?.chat !== next.chat) removeEntry();
         if (!next) return;
@@ -450,7 +469,7 @@
     function observe() {
         observer?.disconnectAll?.();
         observer = null;
-        if (suspended || !isLiveRoute()) return;
+        if (!enabled || suspended || !isLiveRoute()) return;
         observer = createMutationObserverSync({
             target: host,
             options: { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-expanded"] },
@@ -470,8 +489,17 @@
         observe();
         sync();
     }
+    function stop() {
+        sync.cancel();
+        observer?.disconnectAll?.();
+        observer = null;
+        removeRouteListener?.();
+        removeRouteListener = null;
+        removeEntry();
+        document.getElementById(STYLE_ID)?.remove();
+    }
     function start() {
-        if (suspended) return;
+        if (!ready || !enabled || suspended) return;
         if (!removeRouteListener) removeRouteListener = startPageChangeDetection(routeChanged);
         observe();
         sync();
@@ -516,17 +544,19 @@
     });
     window.addEventListener("pagehide", () => {
         suspended = true;
-        sync.cancel();
-        observer?.disconnectAll?.();
-        observer = null;
-        removeRouteListener?.();
-        removeRouteListener = null;
-        removeEntry();
-        document.getElementById(STYLE_ID)?.remove();
+        stop();
     });
     window.addEventListener("pageshow", () => {
         suspended = false;
         start();
     });
-    onReady(start);
+    bindFeatureOptions((options) => {
+        enabled = options.chatKeywordFilterEnabled === true;
+        if (enabled) start();
+        else stop();
+    });
+    onReady(() => {
+        ready = true;
+        start();
+    });
 })();

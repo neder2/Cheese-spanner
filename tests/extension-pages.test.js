@@ -3283,6 +3283,91 @@ test("audio compressor button tooltip reports graph setup failures", async () =>
     assert.equal(button.getAttribute("aria-label"), "오디오 컴프레서(사용할 수 없음)");
 });
 
+test("audio compressor scales slider max up to 300% and clamps when the max option is lowered", async (t) => {
+    const { dom, chrome, document } = createAudioCompressorFixture();
+    t.after(() => dom.window.close());
+
+    const gainWrites = [];
+    const savedState = { active: true, volume: 1 };
+    chrome.runtime.sendMessage = (message, callback) => {
+        chrome.testState.runtimeMessages.push(message);
+        if (message?.type === "cheese-spanner:audio-compressor-state") {
+            if (message.kind === "set") {
+                savedState.active = message.state.active;
+                savedState.volume = message.state.volume;
+            }
+            callback?.({ ok: true, state: { ...savedState } });
+            return Promise.resolve({ ok: true, state: { ...savedState } });
+        }
+        callback?.({ ok: true });
+        return Promise.resolve({ ok: true });
+    };
+    dom.window.AudioContext = class {
+        constructor() {
+            this.state = "running";
+            this.currentTime = 0;
+            this.destination = { connect() {}, disconnect() {} };
+        }
+        createMediaElementSource() {
+            return { connect() {}, disconnect() {} };
+        }
+        createDynamicsCompressor() {
+            return {
+                threshold: { setTargetAtTime() {} },
+                knee: { setTargetAtTime() {} },
+                ratio: { setTargetAtTime() {} },
+                attack: { setTargetAtTime() {} },
+                release: { setTargetAtTime() {} },
+                connect() {},
+                disconnect() {},
+            };
+        }
+        createGain() {
+            return {
+                gain: {
+                    value: 1,
+                    setTargetAtTime(v) {
+                        gainWrites.push(v);
+                    },
+                },
+                connect() {},
+                disconnect() {},
+            };
+        }
+        close() {}
+    };
+
+    chrome.testState.sync.audioCompressorMaxVolume = 250;
+    await loadAudioCompressorFeature(dom);
+    await waitForCondition(() => document.getElementById("cheese-spanner-audio-compressor-volume"));
+
+    const slider = document.getElementById("cheese-spanner-audio-compressor-volume");
+    assert.equal(slider.max, "250");
+    assert.equal(slider.value, "100");
+    assert.equal(slider.style.getPropertyValue("--bcac-volume"), "40%");
+    assert.equal(slider.getAttribute("data-bcac-boost"), "0");
+
+    slider.value = "220";
+    dispatchTrusted(slider, new dom.window.Event("input", { bubbles: true }));
+    assert.equal(slider.value, "220");
+    assert.equal(slider.style.getPropertyValue("--bcac-volume"), "88%");
+    assert.equal(slider.getAttribute("data-bcac-boost"), "1");
+    assert.equal(slider.getAttribute("aria-valuetext"), "220%");
+    assert.equal(savedState.volume, 2.2);
+    assert.equal(gainWrites.at(-1), 2.2);
+
+    // Lowering the maximum clamps the active volume, gain and saved state back to the new ceiling.
+    chrome.testState.sync.audioCompressorMaxVolume = 150;
+    for (const listener of [...chrome.testState.storageChangeListeners]) {
+        listener({ audioCompressorMaxVolume: { oldValue: 250, newValue: 150 } }, "sync");
+    }
+    assert.equal(slider.max, "150");
+    assert.equal(slider.value, "150");
+    assert.equal(slider.style.getPropertyValue("--bcac-volume"), "100%");
+    assert.equal(savedState.volume, 1.5);
+    assert.equal(gainWrites.at(-1), 1.5);
+});
+
 test("quality and unified popup preferences save independently", async (t) => {
     const chrome = createFakeChrome();
     const dom = createDom("options.html", "options.html", chrome);

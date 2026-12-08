@@ -41,7 +41,16 @@
         generation = 0;
     let routeId = model.channelFromUrl(location.href);
     let message = "";
-    const { text, el, button, delayButton, multiviewIcon, setControlIcon, action: controlAction } = root.multiviewView;
+    const {
+        text,
+        el,
+        button,
+        delayButton,
+        panelIcon,
+        multiviewIcon,
+        setControlIcon,
+        action: controlAction,
+    } = root.multiviewView;
     const players = root.multiviewPlayback.create({
         state,
         onChange: updatePlayerUi,
@@ -159,7 +168,8 @@
 @container(max-width:190px){.bcmv-controls input[type="range"]{display:none}}
 @container(max-width:170px){.bcmv-controls{flex-wrap:wrap;justify-content:center}#${ID} .bcmv-controls [data-delta="-0.1"]{margin-left:0}}
 #${ID} .bcmv-head .bcmv-name{background:transparent;border:0;color:#fff;text-align:left;padding:0;overflow:hidden;text-overflow:ellipsis}
-#${ID} .bcmv-head [data-action="remove"]{flex:none;width:28px;height:28px;padding:0!important;border:0;border-radius:50%;background:transparent;color:#fff;font-size:24px;line-height:28px;text-shadow:0 1px 2px #000}
+#${ID} .bcmv-head [data-action="remove"]{display:inline-flex;align-items:center;justify-content:center;flex:none;width:28px;height:28px;padding:0!important;border:0;border-radius:50%;background:transparent;color:#fff;filter:drop-shadow(0 1px 2px #000)}
+#${ID} .bcmv-head [data-action="remove"] svg{width:16px;height:16px}
 #${ID} .bcmv-head [data-action="remove"]:hover{background:rgba(255,255,255,.15)}
 .bcmv-head .bcmv-name{flex-basis:80px;text-shadow:0 1px 3px #000}
 .bcmv-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:grab}
@@ -291,11 +301,11 @@ ${root.multiviewView.bottomGripCss(`#${ID} .bcmv-separator[data-path="bottom"]`)
 .bcmv-banner{position:absolute;top:0;left:0;right:0;z-index:6;background:var(--bcmv-surface);padding:8px;pointer-events:auto}
 .bcmv-banner:empty{display:none}
 /* Keep the launcher in the native button flow with its own predictable box. */
-#cheese-spanner-multiview-launcher{position:relative;inset:auto;transform:none;display:inline-flex;align-items:center;justify-content:center;flex:none;box-sizing:border-box;width:36px;height:36px;margin:0 0 0 10px;padding:6px;border:0;border-radius:var(--bct-radius-sm);background:transparent;color:inherit;cursor:pointer}
+#cheese-spanner-multiview-launcher{position:relative;inset:auto;transform:none;display:inline-flex;align-items:center;justify-content:center;flex:none;box-sizing:border-box;width:36px;height:36px;margin:0 0 0 10px;padding:6px;border:0;border-radius:50%;background:transparent;color:inherit;cursor:pointer}
 #cheese-spanner-multiview-launcher svg{width:24px;height:24px;pointer-events:none}
-#cheese-spanner-multiview-launcher::before{content:"";position:absolute;top:50%;left:50%;width:44px;height:44px;border-radius:50%;transform:translate(-50%,-50%);background:transparent;pointer-events:none}
-#cheese-spanner-multiview-launcher:hover::before{background:rgba(255,255,255,.2)}
+#cheese-spanner-multiview-launcher:hover{background:color-mix(in srgb,var(--bct-viewer-fg) 20%,transparent)}
 #cheese-spanner-multiview-launcher[aria-pressed="true"]{color:var(--bct-brand);background:color-mix(in srgb,var(--bct-brand) 14%,transparent)}
+#cheese-spanner-multiview-launcher[aria-pressed="true"]:hover{background:color-mix(in srgb,var(--bct-brand) 24%,transparent)}
 #cheese-spanner-multiview-launcher:focus-visible{outline:2px solid var(--bct-brand);outline-offset:-2px}
 /* Native pzp buttons fade individually with --controls (2026-09-06 player CSS). */
 .pzp-pc #cheese-spanner-multiview-launcher{opacity:0;pointer-events:none}
@@ -375,7 +385,8 @@ ${CHAT_ACTIONS} > ${MODERATOR_ACTIONS}{height:auto!important;margin-left:0!impor
                 name.dataset.channel = entry.id;
                 name.title = "우클릭으로 음소거 전환 · 드래그하여 위치 이동 · Alt + 드래그로 박스 안 이동";
                 if (index) {
-                    const remove = button("×", "remove", entry.id);
+                    const remove = button("", "remove", entry.id);
+                    remove.append(panelIcon("close"));
                     remove.setAttribute("aria-label", "방송 제거");
                     remove.title = "방송 제거";
                     header.append(name, remove);

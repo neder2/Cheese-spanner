@@ -203,6 +203,7 @@
                 style.id = `${ID}-style`;
                 style.textContent = `
                     #${ID}{display:inline-flex;align-items:center;gap:4px;margin-left:8px;vertical-align:middle}
+                    #${ID}:focus-visible{outline:2px solid var(--bct-focus-ring,var(--sem-color-content-brand-strong,#00ffa3));outline-offset:2px}
                     #${ID} svg{width:14px;height:14px;flex:none}
                     #${ID}[data-refreshing="1"] svg{animation:cheese-spanner-list-refresh-spin 1s linear infinite}
                     @keyframes cheese-spanner-list-refresh-spin{to{transform:rotate(360deg)}}

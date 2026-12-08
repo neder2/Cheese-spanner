@@ -20,6 +20,7 @@ function rect(width, height) {
 const FEATURE_ROWS = {
     stream: "cheese-spanner-stream-info-settings-item",
     ambient: "cheese-spanner-ambient-row",
+    brightness: "cheese-spanner-brightness-row",
     recorder: "cheese-spanner-video-recorder-folder-row",
 };
 
@@ -27,7 +28,12 @@ const FEATURE_ROWS = {
 // row is installed, so the given order is the real injection and menu keydown listener order (asserted below).
 async function fixture(t, order) {
     const chrome = createFakeChrome({
-        sync: { ambientEnabled: true, streamInfoEnabled: true, videoRecorderEnabled: true },
+        sync: {
+            ambientEnabled: true,
+            videoBrightnessEnabled: true,
+            streamInfoEnabled: true,
+            videoRecorderEnabled: true,
+        },
     });
     const dom = new JSDOM(
         `<!doctype html><html><body><div id="layout-body"><main><div class="pzp-pc"><div class="pzp-pc__video"><video></video></div>
@@ -81,16 +87,19 @@ ${MENU}</div></main></div></body></html>`,
     const features = {
         stream: ["features/streamInfoModel.js", "features/streamInfo.js"],
         ambient: ["features/ambientGlow.js"],
+        brightness: ["features/videoBrightness.js"],
         recorder: ["features/videoRecorder.js"],
     };
     t.after(() => {
         const off = {
             streamInfoEnabled: { newValue: false },
             ambientEnabled: { newValue: false },
+            videoBrightnessEnabled: { newValue: false },
             videoRecorderEnabled: { newValue: false },
         };
         for (const listener of [...chrome.testState.storageChangeListeners]) listener(off, "sync");
         w.CheeseSpanner.ambientGlow?.stop?.();
+        w.CheeseSpanner.videoBrightness?.stop?.();
         w.CheeseSpanner.videoRecorder?.stop?.();
         w.close();
     });
@@ -123,12 +132,15 @@ ${MENU}</div></main></div></body></html>`,
 for (const order of [
     ["stream", "ambient"],
     ["ambient", "stream"],
+    ["stream", "ambient", "brightness"],
+    ["brightness", "ambient", "stream"],
     ["stream", "ambient", "recorder"],
     ["stream", "recorder", "ambient"],
     ["ambient", "stream", "recorder"],
     ["ambient", "recorder", "stream"],
     ["recorder", "stream", "ambient"],
     ["recorder", "ambient", "stream"],
+    ["stream", "ambient", "brightness", "recorder"],
 ]) {
     test(`arrow keys reach every injected gear row when ${order.join(" then ")} install in that order`, async (t) => {
         const f = await fixture(t, order);

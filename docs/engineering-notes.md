@@ -13,7 +13,7 @@
 팔로잉 보충 행을 원본 행 전체에서 복제하면 이름을 바꿔도 원본 채널의 파티 인원 링크와 프로필의 파티 SVG가 남을 수 있어요. 두 요소 모두 해당 채널의 파티 상태에 속하므로 확장 소유 복제본에서 함께 정리해요. 이름에 들어 있는 `+숫자`와 구분하고 원본 행의 정상 표시·파티 이동 주소는 보존해요.
 
 2026-10-30 Chrome 155에서 끌기 원본이 끌기 도중 문서에서 빠지면 끝의 `dragend`는 그 원본에만 전달되고 window로 올라오지 않았어요(연결된 원본은 원본과 window 모두에 전달). 그 뒤 포인터 이벤트는 다시 왔어요. 목록이 끌기 중에 행을 교체할 수 있는 사이드바에서는 window의 `dragend`만으로 끌기 상태를 정리하지 말고 원본에도 직접 듣고, 끌기 뒤 포인터 입력·놓기에서도 정리해요.
-혼합 행이 일반 시청자로 확정됐을 때 철회할 대상은 이번 재사용 세대에서 잘못 만든 후보뿐이에요. 이미 정상 수집된 과거 운영자 메시지와 실제 새 반복 메시지는 보존해요. 철회·보관 상한·원본 이동·재마운트 정리가 서로 다른 세대의 항목을 지우거나 복원하지 않아야 해요.
+혼합 행이 일반 시청자로 확정됐을 때 철회할 대상은 이번 재사용 세대에서 잘못 만든 후보뿐이에요. 이미 정상 수집된 과거 운영자 메시지와 실제 새 반복 메시지는 보존해요. 철회·보관 상한·재마운트 정리가 서로 다른 세대의 항목을 지우거나 복원하지 않아야 해요.
 
 수집용 `native:` ID는 검증한 네이티브 정체성에 부여한 로컬 ID예요. 같은 행의 재사용 표식이 그대로여도 이전·현재 `nativeIdentity`가 모두 있고 다르면 이전 기록을 확정·보존해요. 재사용 회귀는 세 번째·네 번째 메시지까지 확인해요. 인증 배지의 클래스만 바뀌어도 해당 행을 다시 읽어요. 현재 작성자 영역의 DOM 인증 배지는 공용 `verifiedMarks`로 판별하고, 수집 여부는 [채팅 메시지의 역할과 본문 계약](contracts.md#채팅-메시지의-역할과-본문)을 따라요.
 
@@ -282,3 +282,11 @@ OFF 억제 저장이 실패한 뒤 ON 또는 워커 재시작이 이어지면 pe
 options.html에 안내 목적지 hash가 붙으면 문자열 전체로 발신자를 비교하던 광고 등록·방송 등록이 실패해요. 정확한 확장 페이지와 허용한 hash만 확인하는 공용 검증을 사용해요. 대상 그룹을 안내로 펼친 뒤 늦은 저장 상태 읽기가 다시 접지 않게 현재 조작 상태도 표시해요.
 
 뒤로 가기 캐시에 들어가는 persisted pagehide는 일반 종료와 달라요. 안내 UI·타이머·이전 요청 세대만 정리하고 수신·옵션·라우트 구독을 보존해요. persisted pageshow에서 옵션을 다시 읽고 미소비 안내만 재개하며 이미 소비한 자동 알림은 복원하지 않아요. 일반 종료·명시 stop 뒤에는 복귀 신호로 기능을 되살리지 않아요.
+
+## 플레이어 하단 컨트롤 페이드 불일치
+
+2026-11-26 공개 번들(`player-vendor-D9X_7Iln.css`·`index-BHHbfIJy.css`·`player-vendor-BKKdeJsd.js`) 정적 확인 기준, 플레이어 하단 컨트롤은 `.pzp-pc`의 `pzp-pc--controls` 클래스 토글(`showControlsFadeOut()` 1500ms)로 동시에 시작하지만 `opacity` 전환 곡선이 둘로 갈려요. `.pzp-button`이 직접 붙는 일시정지 버튼(`.pzp-pc__playback-switch`)과 우측 버튼들은 `.pzp-button`의 `transition: opacity .2s ease-in`에 레이아웃 규칙이 `transition-property: opacity; transition-duration: .2s`만 longhand로 겹쳐 `0.2s ease-in`이 남아요(확장의 빨리감기·라이브 스킵 pill도 일시정지 클래스를 복사해 동일). 반면 볼륨 버튼은 바깥 래퍼 `div.pzp-pc__volume-control`에 페이드가 걸리고, 실시간·VOD 시간·진행바·하단 그림자도 `.pzp-button`이 아니라 기본값 `0.2s ease`로 움직여요(확장의 컴프레서·VOD 스킵 pill·방송시각도 동일).
+
+또한 `.pzp-button`의 `:hover`·`:focus`·`:active`에는 `transition: all .33s cubic-bezier(.33, 1, .68, 1)`이 걸려 클릭 뒤 `:focus`가 남으면 해당 버튼의 `opacity` 전환까지 0.33초로 늘어나요. 스크롤 미니플레이어(`.hidden_ui.scroll_pip.miniplayer`)에서는 치지직 `index` CSS가 `.pzp-pc__playback-switch`와 `.pzp-pc__volume-control`을 모두 `transition: opacity .2s ease-out`으로 통일해 뒀어요.
+
+2026-12-08 사용자 결정으로 런타임은 수정하지 않고 메모만 남겨요. 추후 통일할 때는 고정값 `!important` 대신 보정 전 원본 상태에서 `.pzp-pc__playback-switch`와 `.pzp-pc__volume-control`의 계산된 `opacity` 전환을 비교해 다를 때만 볼륨 컨트롤 기준값을 따르고(치지직이 통일하거나 구조를 바꾸면 자동 비활성화), `transition-property`는 유지한 채 `transition-duration`·`transition-timing-function`만 맞춰 클립·샵·자막의 부가 전환과 호버 배경 전환, `.scroll_pip` 미니플레이어를 보존해요.

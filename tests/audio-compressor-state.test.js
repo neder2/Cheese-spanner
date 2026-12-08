@@ -246,7 +246,8 @@ test("compressor background trusts the sender tab and rejects foreign senders an
     for (const state of [
         { active: 1, volume: 1 },
         { active: true, volume: -0.1 },
-        { active: false, volume: 1.1 },
+        // Compressor max volume is now configurable up to 300% (volume 3.0); reject values above 3.0.
+        { active: false, volume: 3.1 },
         { active: false, volume: NaN },
         { active: true, volume: Infinity },
         null,
@@ -327,7 +328,8 @@ test("invalid compressor preferences and legacy states initialize only from a va
         { active: false, volume: NaN },
         { active: true, volume: Infinity },
         { active: false, volume: -0.1 },
-        { active: true, volume: 1.1 },
+        // Values up to 3.0 (300%) are valid with the configurable compressor max volume.
+        { active: true, volume: 3.1 },
     ]) {
         const h = createBackground({
             [PREFERENCE_KEY]: invalid,
@@ -648,6 +650,18 @@ test("a repeated session guard failure returns an error and preserves the recove
     assert.deepEqual((await h.get(1)).state, { active: false, volume: 0.7 });
 });
 
+test("compressor background accepts boosted volume up to 3.0 and preserves existing 0..1 snapshots", async () => {
+    const h = createBackground({
+        [PREFERENCE_KEY]: { active: true, volume: 0.85 },
+    });
+    assert.deepEqual((await h.get(1)).state, { active: true, volume: 0.85 });
+    assert.equal((await h.set(1, { active: true, volume: 1.75 })).ok, true);
+    assert.equal((await h.set(2, { active: true, volume: 3 })).ok, true);
+    assert.deepEqual((await h.get(1)).state, { active: true, volume: 1.75 });
+    assert.deepEqual((await h.get(2)).state, { active: true, volume: 3 });
+    assert.deepEqual((await h.get(3)).state, { active: true, volume: 3 });
+});
+
 test("absent session API or a cleared session store preserves normal existing snapshots", async () => {
     const local = {
         [KEY]: [{ tabId: 1, active: true, volume: 0.2 }],
@@ -723,4 +737,16 @@ test("failure of both pending storage areas returns an error, preserves source d
     assert.equal(h.writes.length, 0);
     assert.equal(h.sessionWrites.length, 0);
     assert.deepEqual((await h.get(1)).state, { active: false, volume: 0.7 });
+});
+
+test("compressor background accepts boosted volume up to 3.0 and preserves existing 0..1 snapshots", async () => {
+    const h = createBackground({
+        [PREFERENCE_KEY]: { active: true, volume: 0.85 },
+    });
+    assert.deepEqual((await h.get(1)).state, { active: true, volume: 0.85 });
+    assert.equal((await h.set(1, { active: true, volume: 1.75 })).ok, true);
+    assert.equal((await h.set(2, { active: true, volume: 3 })).ok, true);
+    assert.deepEqual((await h.get(1)).state, { active: true, volume: 1.75 });
+    assert.deepEqual((await h.get(2)).state, { active: true, volume: 3 });
+    assert.deepEqual((await h.get(3)).state, { active: true, volume: 3 });
 });

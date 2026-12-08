@@ -135,6 +135,10 @@ test("refresh follows recommend, preserves sort and suppresses clicks during one
     let refreshed = 0;
     window.addEventListener("cheese-spanner:live-list-refreshed", () => refreshed++);
     assert.equal(button.previousElementSibling.id, "RECOMMEND");
+    assert.match(
+        window.document.getElementById("cheese-spanner-live-list-refresh-style")?.textContent || "",
+        /#cheese-spanner-live-list-refresh:focus-visible\{outline:2px solid var\(--bct-focus-ring,var\(--sem-color-content-brand-strong,#00ffa3\)\);outline-offset:2px\}/
+    );
     button.click();
     button.click();
     assert.equal(calls.length, 1);

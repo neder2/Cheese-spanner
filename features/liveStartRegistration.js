@@ -1,8 +1,19 @@
 /* Header channel search and device-local live notification registration. Isolated world. */
 (() => {
     const ID = "cheese-spanner-live-start-registration";
+    const CHAT_ENTRY_ID = "cheese-spanner-chat-multiview";
     const PANEL_ID = ID + "-panel";
     const STYLE_ID = ID + "-style";
+    const ENTRY_LABEL = "방송 알림";
+    // Non-bell broadcast signal icon so it stays visually distinct from Chzzk's native notification bell.
+    const ENTRY_ICON =
+        '<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">' +
+        '<circle cx="12" cy="12" r="2.1" fill="currentColor" stroke="none"/>' +
+        '<path d="M8.3 8.3a5.2 5.2 0 0 0 0 7.4"/>' +
+        '<path d="M15.7 8.3a5.2 5.2 0 0 1 0 7.4"/>' +
+        '<path d="M5.4 5.4a9.3 9.3 0 0 0 0 13.2"/>' +
+        '<path d="M18.6 5.4a9.3 9.3 0 0 1 0 13.2"/>' +
+        "</svg>";
     const { CHANNELS_KEY, FAST_WAIT_KEY, MAX_CHANNELS, supportsFastWait, normalizeChannels, parseChannelId } =
         globalThis.CheeseSpannerLiveStart;
     const {
@@ -258,16 +269,16 @@
             const toggle = button("");
             toggle.dataset.channelId = channel.channelId;
             toggle.dataset.action = action.key;
-            const state = el("span", "bcls-state");
-            state.setAttribute("aria-hidden", "true");
-            toggle.append(el("span", "", action.key === "notify" ? "알림" : action.label), state);
+            const track = el("span", "bcls-switch");
+            track.setAttribute("aria-hidden", "true");
+            toggle.append(el("span", "", action.key === "notify" ? "알림" : action.label), track);
             toggle.title = action.label;
             toggle.addEventListener("click", (event) => {
                 if (!event.isTrusted) return;
                 register(target, channel, action);
             });
             controls.append(toggle);
-            return { ...action, toggle, state };
+            return { ...action, toggle };
         });
         const remove = button("", "등록 해제");
         remove.innerHTML =
@@ -322,7 +333,6 @@
         row.remove.setAttribute("aria-busy", String(pending.has(channel.channelId)));
         for (const action of row.actions) {
             const enabled = saved?.[action.key] === true;
-            action.state.textContent = enabled ? "켬" : "끔";
             action.toggle.disabled =
                 !ready || pending.has(channel.channelId) || (!saved && channels.length >= MAX_CHANNELS);
             action.toggle.setAttribute("aria-pressed", String(enabled));
@@ -437,7 +447,17 @@
         else render();
     }
 
+    function syncEntryState() {
+        if (!entry?.button) return;
+        const waiting = Boolean(fastWait);
+        entry.button.toggleAttribute("data-fast-wait", waiting);
+        const label = waiting ? `${ENTRY_LABEL} · 5초 빠른 대기 중` : ENTRY_LABEL;
+        if (entry.button.getAttribute("aria-label") !== label) entry.button.setAttribute("aria-label", label);
+        if (entry.tip && entry.tip.textContent !== label) entry.tip.textContent = label;
+    }
+
     function render() {
+        syncEntryState();
         const target = panel;
         if (!target) return;
         const keyword = target.input.value.trim();
@@ -714,15 +734,20 @@
         if (entry?.control !== control) {
             removeEntry();
             const node = el("span"),
-                trigger = button("방송 알림");
+                trigger = button("", ENTRY_LABEL),
+                tip = el("span", "bcls-entry-tip", ENTRY_LABEL);
+            tip.setAttribute("aria-hidden", "true");
             node.id = ID;
+            trigger.innerHTML = ENTRY_ICON;
+            trigger.append(tip);
             trigger.setAttribute("aria-haspopup", "dialog");
             trigger.setAttribute("aria-expanded", "false");
             trigger.setAttribute("aria-controls", PANEL_ID);
             trigger.addEventListener("click", openPanel);
             node.append(trigger);
-            entry = { node, button: trigger, control };
+            entry = { node, button: trigger, tip, control };
         }
+        syncEntryState();
         if (entry.node.parentElement !== control) {
             closePanel();
             control.prepend(entry.node);
@@ -853,13 +878,32 @@
     // Colors, radii, the popover shadow and the bundled Pretendard face come from shared/uiTheme.js (--bct-*).
     // 2026-11-04 bundle: the in-page PiP (._type_pip_*) is fixed at z-index 20000 and covered the panel's lower rows.
     // The panel is a user-opened dialog appended to <body>, so it uses the extension's dialog layer like the other panels.
+    // 2026-12-08 header measurement: native icon buttons are 40x40 (30x30 compact) with 6px radius, and between 1220px
+    // and 950px min-width only ~70px remains between the centered search bar and the native logged-in toolbar.
     const CSS = `
-#${ID}{display:inline-flex;align-self:center;flex:none;margin-right:8px;font-family:inherit;font-size:14px;font-style:normal;font-weight:400;line-height:1.4}
-#${ID}>button,#${PANEL_ID} button{box-sizing:border-box;min-height:34px;padding:6px 12px;border:1px solid var(--bct-border-strong);border-radius:var(--bct-radius-md);background-color:var(--bct-surface-weak);color:var(--bct-text);font:inherit;font-size:14px;font-weight:600;line-height:1.4;white-space:nowrap;cursor:pointer}
-#${ID}>button{border-radius:var(--bct-radius-full);font-weight:650}
-#${ID}>button:hover,#${PANEL_ID} button:not(.bcls-remove):hover{border-color:currentColor;background-image:linear-gradient(var(--bct-hover),var(--bct-hover))}
-#${ID}>button:focus-visible,#${PANEL_ID} :is(button,input):focus-visible{outline:2px solid var(--bct-focus-ring);outline-offset:2px}
-#${ID}>button[aria-expanded="true"],#${PANEL_ID} button[aria-pressed="true"]{color:var(--bct-text);border-color:var(--bct-brand-border);background-color:var(--bct-brand-weak)}
+#${ID}{display:inline-flex;align-items:center;align-self:center;flex:none;font-family:inherit;font-size:14px;font-style:normal;font-weight:400;line-height:1.4}
+#${ID}:has(+ #${CHAT_ENTRY_ID}){margin-right:-6px}
+#${ID}:not(:has(+ #${CHAT_ENTRY_ID})):has(+ *)::after{content:"";display:block;width:1px;height:18px;margin-left:6px;background:var(--bct-border-alpha);flex:none}
+#${ID}>button{position:relative;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;padding:0;border:1px solid transparent;border-radius:var(--bct-radius-sm);background:transparent;color:var(--bct-text-cool-stronger);font:inherit;cursor:pointer}
+#${ID}>button>svg{width:26px;height:26px;flex:none;pointer-events:none}
+#${ID}>button:hover{background-color:var(--bct-hover);color:var(--bct-text)}
+#${ID}>button:focus-visible{outline:2px solid var(--bct-focus-ring);outline-offset:2px}
+#${ID}>button[aria-expanded="true"]{background-color:var(--bct-brand-weak);border-color:var(--bct-brand-border);color:var(--bct-brand-text)}
+#${ID}>button[data-fast-wait]::after{content:"";position:absolute;top:5px;right:5px;width:7px;height:7px;border-radius:50%;background:var(--bct-brand);box-shadow:0 0 0 2px var(--bct-bg);pointer-events:none}
+#${ID} .bcls-entry-tip{position:absolute;top:calc(100% + 2px);left:50%;transform:translateX(-50%);z-index:var(--bct-z-popover);display:inline-flex;justify-content:center;align-items:center;height:27px;padding:0 9px;border-radius:var(--bct-radius-sm);background:var(--bct-surface-base);color:var(--bct-text-cool-stronger);box-shadow:var(--bct-shadow);font-family:-apple-system,BlinkMacSystemFont,"Malgun Gothic","맑은 고딕",Helvetica,Arial,sans-serif;font-size:12px;font-weight:400;line-height:17px;letter-spacing:-.3px;white-space:nowrap;pointer-events:none;opacity:0;visibility:hidden}
+#${ID}>button:is(:hover,:focus-visible):not([aria-expanded="true"]) .bcls-entry-tip{opacity:1;visibility:visible}
+@media(max-width:1320px){
+    #${ID}:has(+ #${CHAT_ENTRY_ID}){margin-right:-8px}
+    #${ID}:not(:has(+ #${CHAT_ENTRY_ID})){margin-right:-8px}
+    #${ID}::after{display:none}
+    #${ID}>button{width:34px;height:34px}
+    #${ID}>button>svg{width:22px;height:22px}
+    #${ID}>button[data-fast-wait]::after{top:3px;right:3px;width:6px;height:6px}
+}
+#${PANEL_ID} button{box-sizing:border-box;min-height:34px;padding:6px 12px;border:1px solid var(--bct-border-strong);border-radius:var(--bct-radius-md);background-color:var(--bct-surface-weak);color:var(--bct-text);font:inherit;font-size:14px;font-weight:600;line-height:1.4;white-space:nowrap;cursor:pointer}
+#${PANEL_ID} button:not(.bcls-remove):hover{border-color:currentColor;background-image:linear-gradient(var(--bct-hover),var(--bct-hover))}
+#${PANEL_ID} :is(button,input):focus-visible{outline:2px solid var(--bct-focus-ring);outline-offset:2px}
+#${PANEL_ID} button[aria-pressed="true"]{color:var(--bct-text);border-color:var(--bct-brand-border);background-color:var(--bct-brand-weak)}
 #${PANEL_ID}{position:fixed;z-index:var(--bct-z-dialog);box-sizing:border-box;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-gutter:stable;padding:16px;border:1px solid var(--bct-border);border-radius:var(--bct-radius-lg);box-shadow:var(--bct-shadow);background-color:var(--bct-surface);color:var(--bct-text);font-family:var(--bct-font);font-size:14px;font-style:normal;font-weight:400;line-height:1.5}
 #${PANEL_ID} h2,#${PANEL_ID} h3,#${PANEL_ID} p{margin:0}
 #${PANEL_ID} h2{font-size:15px;font-weight:700}
@@ -881,8 +925,13 @@
 /* Reserve the bolt and remove columns even when their buttons are hidden. */
 #${PANEL_ID} .bcls-row{display:grid;grid-template-columns:auto minmax(0,1fr) 28px auto 24px;grid-template-areas:"avatar info wait actions remove";align-items:center;gap:6px;padding:7px 0;border-bottom:1px solid var(--bct-border-alpha-weaker);anchor-scope:--bcls-wait-button}
 #${PANEL_ID} .bcls-row:last-child{border-bottom:0}
-#${PANEL_ID} .bcls-actions{grid-area:actions;display:flex;align-items:center;gap:3px}
-#${PANEL_ID} .bcls-actions button{display:inline-flex;align-items:center;justify-content:center;gap:3px;min-height:28px;padding:3px 6px;border:0;border-radius:var(--bct-radius-full);font-size:12px;font-weight:600}
+#${PANEL_ID} .bcls-actions{grid-area:actions;display:flex;align-items:center;gap:4px}
+#${PANEL_ID} .bcls-actions button{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:28px;padding:3px 6px 3px 8px;border:1px solid transparent;border-radius:var(--bct-radius-full);font-size:12px;font-weight:600}
+#${PANEL_ID} .bcls-switch{position:relative;flex:none;width:24px;height:14px;border-radius:var(--bct-radius-full);background:var(--bct-border-strong);transition:background-color .14s ease}
+#${PANEL_ID} .bcls-switch::after{content:"";position:absolute;top:2px;left:2px;width:10px;height:10px;border-radius:50%;background:var(--bct-surface);transition:transform .14s ease,background-color .14s ease}
+#${PANEL_ID} .bcls-actions button[aria-pressed="true"] .bcls-switch{background:var(--bct-brand)}
+#${PANEL_ID} .bcls-actions button[aria-pressed="true"] .bcls-switch::after{transform:translateX(10px);background:var(--bct-on-brand)}
+@media(prefers-reduced-motion:reduce){#${PANEL_ID} .bcls-switch,#${PANEL_ID} .bcls-switch::after{transition:none}}
 #${PANEL_ID} .bcls-fast,#${PANEL_ID} .bcls-remove{display:inline-flex;align-items:center;justify-content:center;width:28px;min-height:28px;padding:0;border:0;border-radius:var(--bct-radius-full);background:transparent;color:var(--bct-text-muted)}
 #${PANEL_ID} .bcls-fast{grid-area:wait;position:relative;anchor-name:--bcls-wait-button}
 #${PANEL_ID} .bcls-fast[aria-pressed="true"]{color:var(--bct-brand-text);background:var(--bct-brand-weak)}
@@ -895,7 +944,6 @@
 #${PANEL_ID} .bcls-fast:is(:hover,:focus-visible) .bcls-fast-tip{visibility:visible}
 #${PANEL_ID} .bcls-remove{grid-area:remove;width:24px;color:var(--bct-danger)}
 #${PANEL_ID} .bcls-remove:hover{background:var(--bct-hover)}
-#${PANEL_ID} .bcls-state{inline-size:1em;text-align:center;font-size:11px;font-weight:500}
 #${PANEL_ID} .bcls-avatar{grid-area:avatar;width:28px;height:28px;border-radius:50%;overflow:hidden;background-color:var(--bct-surface-weak)}
 #${PANEL_ID} .bcls-avatar img{display:block;width:100%;height:100%;object-fit:cover}
 #${PANEL_ID} .bcls-info{grid-area:info;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -906,7 +954,10 @@
     #${PANEL_ID} .bcls-row{gap:3px}
     #${PANEL_ID} .bcls-avatar{width:24px;height:24px}
     #${PANEL_ID} .bcls-actions{gap:2px}
-    #${PANEL_ID} .bcls-actions button{gap:2px;padding-inline:3px}
+    #${PANEL_ID} .bcls-actions button{gap:3px;padding:3px 4px 3px 6px}
+    #${PANEL_ID} .bcls-switch{width:20px;height:12px}
+    #${PANEL_ID} .bcls-switch::after{width:8px;height:8px}
+    #${PANEL_ID} .bcls-actions button[aria-pressed="true"] .bcls-switch::after{transform:translateX(8px)}
 }
 #${PANEL_ID} button:disabled{opacity:.55;cursor:default}
 #${PANEL_ID} [hidden]{display:none!important}

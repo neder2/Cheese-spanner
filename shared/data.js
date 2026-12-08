@@ -627,29 +627,32 @@
         return dailySeconds;
     }
 
-    /**
-     * 여러 탭의 시청 구간은 한 번만 세되, 범위 상한·legacy/retired 세션 때문에 구간으로 표현되지
-     * 않은 누적값은 보존한다. 반드시 UI용 연속 세션 병합 전의 원본 세션 배열을 전달해야 한다.
-     */
-    function getUniqueWatchTotals(record, sessionDetails) {
-        const sessions = (Array.isArray(sessionDetails) ? sessionDetails : []).filter(
-            (session) => session && typeof session === "object"
-        );
+    // 방송별로 상세 구간과 구간이 남지 않은 누적초를 구분한 뒤, 필요한 범위(방송·채널)에서 겹침을 제거한다.
+    function getEntryWatchTimeParts(record, sessionDetails, collectSessionDays) {
         const allRanges = [];
-        const exactRangesByDate = {};
-        const representedDailySeconds = {};
-        const residualDailySeconds = {};
         let representedSeconds = 0;
         let residualSeconds = 0;
-
-        for (const session of sessions) {
+        for (const session of Array.isArray(sessionDetails) ? sessionDetails : []) {
+            if (!session || typeof session !== "object") continue;
             const storedSeconds = Math.max(0, Number(session.watchedSeconds) || 0);
             const ranges = normalizeSessionWatchRanges(session);
             const rangeSeconds = sumWatchRanges(ranges);
             representedSeconds += Math.max(storedSeconds, rangeSeconds);
             residualSeconds += Math.max(0, storedSeconds - rangeSeconds);
             allRanges.push(...ranges);
+            collectSessionDays?.(session, ranges);
+        }
+        const storedSeconds = Math.max(0, Number(record?.watchedSeconds) || 0);
+        residualSeconds += Math.max(0, storedSeconds - representedSeconds);
+        return { ranges: allRanges, residualSeconds };
+    }
 
+    // UI용 연속 세션으로 합치기 전의 원본 세션을 전달한다.
+    function getUniqueWatchTotals(record, sessionDetails) {
+        const exactRangesByDate = {};
+        const representedDailySeconds = {};
+        const residualDailySeconds = {};
+        const parts = getEntryWatchTimeParts(record, sessionDetails, (session, ranges) => {
             const sessionRangesByDate = {};
             for (const range of ranges) {
                 addWatchRangeToRangesByDate(exactRangesByDate, range);
@@ -669,11 +672,8 @@
                 residualDailySeconds[dateKey] =
                     (Number(residualDailySeconds[dateKey]) || 0) + Math.max(0, seconds - rangeDailySeconds);
             }
-        }
-
-        const storedSeconds = Math.max(0, Number(record?.watchedSeconds) || 0);
-        const legacyOrRetiredSeconds = Math.max(0, storedSeconds - representedSeconds);
-        const watchedSeconds = sumWatchRanges(allRanges) + residualSeconds + legacyOrRetiredSeconds;
+        });
+        const watchedSeconds = sumWatchRanges(parts.ranges) + parts.residualSeconds;
         const exactDailySeconds = sumWatchRangesByDate(exactRangesByDate);
         const storedDailySeconds = normalizeDailySeconds(record?.dailySeconds);
         const dailySeconds = {};
@@ -696,6 +696,24 @@
         }
 
         return { watchedSeconds, dailySeconds };
+    }
+
+    function getChannelWatchSecondsById(history) {
+        const groups = new Map();
+        const entries = history?.entries;
+        for (const entry of entries && typeof entries === "object" ? Object.values(entries) : []) {
+            const id = normalizeChzzkChannelId(entry?.channelId);
+            if (!id) continue;
+            const { ranges, residualSeconds } = getEntryWatchTimeParts(entry, entry.sessionDetails);
+            if (!Number.isFinite(residualSeconds) || (!ranges.length && !residualSeconds)) continue;
+            if (!groups.has(id)) groups.set(id, { ranges: [], residualSeconds: 0 });
+            const group = groups.get(id);
+            group.residualSeconds += residualSeconds;
+            for (const range of ranges) group.ranges.push(range);
+        }
+        const seconds = new Map();
+        for (const [id, group] of groups) seconds.set(id, sumWatchRanges(group.ranges, 0) + group.residualSeconds);
+        return seconds;
     }
 
     function trimMapToSize(map, maxSize) {
@@ -1216,6 +1234,7 @@
         getNextKstDayStartMs,
         getWatchSessionRanges,
         getUniqueWatchTotals,
+        getChannelWatchSecondsById,
         isLastPage,
         isSameKstDate,
         mergeDailySeconds,

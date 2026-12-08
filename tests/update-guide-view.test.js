@@ -37,7 +37,12 @@ function fixture(t, { oneCard = false, summaryOnly = false, maliciousText = fals
     const flush = async () => {
         await new Promise((resolve) => setImmediate(resolve));
     };
-    return { win, doc, view, opener, guide, frames, flush, closes: () => closes };
+    const finishExit = (node) => {
+        const event = new win.Event("animationend", { bubbles: true });
+        Object.defineProperty(event, "animationName", { value: "bcug-out" });
+        node.dispatchEvent(event);
+    };
+    return { win, doc, view, opener, guide, frames, flush, finishExit, closes: () => closes };
 }
 
 test("one nonmodal window shows both features safely with one close control and focus return", async (t) => {
@@ -61,9 +66,16 @@ test("one nonmodal window shows both features safely with one close control and 
         null
     );
     root.querySelector("button").click();
-    assert.equal(f.doc.querySelector("[data-bcug-view]"), null);
+    assert.equal(f.view.element, null);
+    assert.equal(root.hasAttribute("data-bcug-closing"), true);
+    assert.equal(root.hasAttribute("inert"), true);
+    assert.equal(root.getAttribute("aria-hidden"), "true");
+    assert.match(f.win.getComputedStyle(root).animation, /\bbcug-out\b/);
     assert.equal(f.doc.activeElement, f.opener);
     assert.equal(f.closes(), 1);
+    f.finishExit(root);
+    assert.equal(f.doc.querySelector("[data-bcug-view]"), null);
+    assert.equal(f.doc.querySelectorAll("style").length, 0);
 });
 
 test("Escape is scoped to guide focus and manually moved focus is never stolen", (t) => {
@@ -75,8 +87,13 @@ test("Escape is scoped to guide focus and manually moved focus is never stolen",
     assert.ok(f.doc.querySelector("[data-bcug-view]"));
     f.view.close();
     assert.equal(f.doc.activeElement, elsewhere);
-    f.view.open();
+    assert.equal(f.view.open(), true, "reopening sweeps away any fading previous view");
+    assert.equal(f.doc.querySelectorAll("[data-bcug-view]").length, 1);
+    const reopened = f.doc.querySelector("[data-bcug-view]");
     f.doc.activeElement.dispatchEvent(new f.win.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    assert.equal(f.view.element, null);
+    assert.equal(reopened.hasAttribute("data-bcug-closing"), true);
+    f.finishExit(reopened);
     assert.equal(f.doc.querySelector("[data-bcug-view]"), null);
 });
 
@@ -172,6 +189,26 @@ test("summary-only releases show their authored summary without invented items o
     assert.equal(root.querySelector("li"), null);
     assert.equal(root.querySelectorAll("button").length, 1);
     root.querySelector("button").click();
+    assert.equal(root.hasAttribute("data-bcug-closing"), true);
+    f.finishExit(root);
+    assert.equal(f.doc.querySelector("[data-bcug-view]"), null);
+});
+
+test("reduced motion skips exit delay and ignores unrelated animationend events", (t) => {
+    const f = fixture(t);
+    f.view.open();
+    const first = f.doc.querySelector("[data-bcug-view]");
+    first.querySelector("button").click();
+    const wrong = new f.win.Event("animationend", { bubbles: true });
+    Object.defineProperty(wrong, "animationName", { value: "bcug-in" });
+    first.dispatchEvent(wrong);
+    assert.equal(f.doc.querySelector("[data-bcug-view]"), first);
+    f.finishExit(first);
+    assert.equal(f.doc.querySelector("[data-bcug-view]"), null);
+
+    f.win.matchMedia = () => ({ matches: true });
+    assert.equal(f.view.open(), true);
+    f.doc.querySelector("[data-bcug-view] button").click();
     assert.equal(f.doc.querySelector("[data-bcug-view]"), null);
 });
 

@@ -2368,6 +2368,46 @@ test("a pending channel addition preserves the new search input and its results"
     assert.equal(f.sheetShown("add"), true);
 });
 
+test("header entry renders a multi-chat icon button with open-only count badge and compact narrow-screen rules", async (t) => {
+    const f = fixture(t, { stored: layout([A, B]), withTheme: true });
+    await waitForCondition(() => f.entry());
+    const entry = f.entry();
+    const svg = entry.querySelector('svg.bccmv-entry-icon[aria-hidden="true"]');
+    const tip = entry.querySelector('.bccmv-entry-tip[aria-hidden="true"]');
+    assert.ok(svg, "renders decorative multi-chat icon");
+    assert.equal(svg.querySelectorAll("path").length, 3);
+    assert.ok(tip, "renders hover/focus tooltip");
+    assert.equal(entry.getAttribute("aria-label"), "채팅 멀티뷰");
+    assert.equal(tip.textContent, "채팅 멀티뷰");
+    assert.equal(entry.hasAttribute("data-count"), false, "closed button stays free of count badge noise");
+
+    await f.open();
+    assert.equal(f.entry().getAttribute("data-count"), "2");
+    assert.equal(f.entry().getAttribute("aria-label"), "채팅 멀티뷰 (2/4)");
+    assert.equal(f.entry().querySelector(".bccmv-entry-tip").textContent, "채팅 멀티뷰 (2/4)");
+
+    // Remounting the header on SPA while open preserves the open state and active count badge.
+    f.w.document.getElementById("header").outerHTML = headerHtml();
+    f.navigate("/live/" + MAIN_CHANNEL);
+    await waitForCondition(() => f.entry() && f.entry() !== entry);
+    assert.equal(f.entry().getAttribute("aria-expanded"), "true");
+    assert.equal(f.entry().getAttribute("data-count"), "2");
+    assert.equal(f.entry().getAttribute("aria-label"), "채팅 멀티뷰 (2/4)");
+
+    f.panel().querySelector('[aria-label="채팅 멀티뷰 닫기"]').click();
+    assert.equal(f.entry().getAttribute("aria-expanded"), "false");
+    assert.equal(f.entry().hasAttribute("data-count"), false);
+    assert.equal(f.entry().getAttribute("aria-label"), "채팅 멀티뷰");
+
+    const css = f.w.document.getElementById(ENTRY_ID + "-style").textContent;
+    assert.match(css, /\.bccmv-entry-icon\{width:26px;height:26px/);
+    assert.match(css, /@media\(max-width:1320px\)\{[\s\S]*width:34px;height:34px[\s\S]*width:22px;height:22px/);
+    assert.match(
+        css,
+        /\.bccmv-entry-tip\{[^}]*font-family:-apple-system,BlinkMacSystemFont,"Malgun Gothic","맑은 고딕",Helvetica,Arial,sans-serif;font-size:12px;font-weight:400;line-height:17px/
+    );
+});
+
 test("confirmed additions from video multiview leave every chat cell intact after cancellation, stale preview or save failure", async (t) => {
     const f = fixture(t, { stored: layout([A]) });
     await waitForCondition(() => f.w.CheeseSpanner.previewLiveChatAddition?.());

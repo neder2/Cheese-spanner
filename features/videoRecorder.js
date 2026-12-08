@@ -972,7 +972,8 @@
         injectStyleOnce(
             STYLE_ID,
             `
-:is(#${BUTTON_ID}, [data-bcvm-recorder]) { position:relative; display:inline-flex; align-items:center; justify-content:center; width:36px; height:36px; padding:6px; border:0; background:transparent; color:inherit; cursor:pointer; flex-shrink:0; }
+:is(#${BUTTON_ID}, [data-bcvm-recorder]) { position:relative; display:inline-flex; align-items:center; justify-content:center; width:36px; height:36px; padding:6px; border:0; border-radius:50%; background:transparent; color:inherit; cursor:pointer; flex-shrink:0; }
+:is(#${BUTTON_ID}, [data-bcvm-recorder]):hover { background:color-mix(in srgb,var(--bct-viewer-fg) 20%,transparent); }
 :is(#${BUTTON_ID}, [data-bcvm-recorder])[aria-pressed="true"] { color:var(--bct-status-live); }
 :is(#${BUTTON_ID}, [data-bcvm-recorder]):focus-visible { outline:2px solid var(--bct-focus-ring); outline-offset:2px; }
 .pzp-pc:not(.pzp-pc--controls) :is(#${BUTTON_ID}, [data-bcvm-recorder]):not(:focus-visible) { opacity:0; pointer-events:none; }
