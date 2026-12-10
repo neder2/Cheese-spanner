@@ -103,6 +103,7 @@
         videoRecorderFolder: { kind: "downloadFolder", default: "" },
         liveStartTimeEnabled: { kind: "bool", default: false, feature: true },
         offlineLiveReloadEnabled: { kind: "bool", default: true, feature: true },
+        playbackErrorReloadEnabled: { kind: "bool", default: true, feature: true },
         audioCompressorEnabled: { kind: "bool", default: false, feature: true },
         audioCompressorThreshold: { kind: "number", default: -24, min: -60, max: 0, step: 1 },
         audioCompressorKnee: { kind: "number", default: 30, min: 0, max: 40, step: 1 },

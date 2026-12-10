@@ -2,6 +2,7 @@
 (() => {
     "use strict";
     const MODE_KEY = "cheese-spanner:following-sort";
+    const LIVE_KEY = "cheese-spanner:following-sort-include-live";
     const CACHE_KEY = "cheese-spanner:following-close-dates";
     const SEEN_KEY = "cheese-spanner:following-sort-observations";
     const TYPE = "cheese-spanner:following-sort-snapshot";
@@ -148,5 +149,5 @@
             return true;
         });
     }
-    globalThis.CheeseSpannerFollowingSort = { MODE_KEY, CACHE_KEY, TYPE, BATCH_SIZE, install };
+    globalThis.CheeseSpannerFollowingSort = { MODE_KEY, LIVE_KEY, CACHE_KEY, TYPE, BATCH_SIZE, install };
 })();

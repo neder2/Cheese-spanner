@@ -2103,6 +2103,7 @@ test("content scripts and the dynamic ad script stay in the top frame, so chat f
         "features/autoQualityPage.js",
         "features/skipControl.js",
         "features/offlineLiveReload.js",
+        "features/playbackErrorReload.js",
     ])
         assert.ok(injected.has(file), file + " is injected only through the checked top-frame entries");
     const runtimeFiles = [

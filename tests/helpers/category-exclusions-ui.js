@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
-const { JSDOM } = require("jsdom");
+const { JSDOM, VirtualConsole } = require("jsdom");
 const { dispatchTrusted } = require("./extension-page-fixture.js");
 const { createCategoryExclusionsWorker } = require("./category-exclusions-worker.js");
 
@@ -28,12 +28,27 @@ async function createCategoryUI(
         followerCounts = {},
         bootstrapOptions = false,
         initialTabUrl,
+        captureReload = false,
     } = {}
 ) {
     await worker.ready();
+    let reloads = 0;
+    let virtualConsole;
+    if (captureReload) {
+        virtualConsole = new VirtualConsole();
+        virtualConsole.on("jsdomError", (error) => {
+            if (/Not implemented: navigation/i.test(String(error?.message || ""))) reloads++;
+            else console.error(error);
+        });
+    }
     const dom = new JSDOM(
         '<body><nav id="sort"><button aria-selected="true">인기</button><button>최신</button><button>추천</button></nav><main id="grid"><article id="a"><a class="thumbnail" href="/live/channel-a"><img width="320" height="180" src="https://example.com/a.jpg" /></a><a class="title" href="/live/channel-a">게임 하나 Alpha</a><a class="category" href="/category/GAME/A/lives">게임 하나</a><span>100명 시청</span></article><article id="b"><a class="thumbnail" href="/live/channel-b"><img width="320" height="180" src="https://example.com/b.jpg" /></a><a class="title" href="/live/channel-b">게임 하나 Beta</a><a class="category" href="/category/SPORTS/A/lives">게임 하나</a><span>200명 시청</span></article><article id="c"><a class="thumbnail" href="/live/channel-c"><img width="320" height="180" src="https://example.com/c.jpg" /></a><a class="title" href="/live/channel-c">게임 하나 Gamma</a><span>300명 시청</span></article></main></body>',
-        { url: `https://chzzk.naver.com${pathname}`, runScripts: "outside-only", pretendToBeVisual: true }
+        {
+            url: `https://chzzk.naver.com${pathname}`,
+            runScripts: "outside-only",
+            pretendToBeVisual: true,
+            ...(virtualConsole ? { virtualConsole } : {}),
+        }
     );
     const { window } = dom;
     const buttons = new WeakMap();
@@ -358,6 +373,7 @@ async function createCategoryUI(
             if (!observer.shouldIgnoreMutations([record]) && observer.shouldSchedule()) observer.schedule();
         },
         observer: () => observer,
+        reloads: () => reloads,
         cleanup,
     };
 }

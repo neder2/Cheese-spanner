@@ -2643,6 +2643,39 @@ test("a moderator emoticon whose src arrives late reaches the panel once with it
     );
 });
 
+test("a moderator emoticon initially collected with alt only updates its panel row when a valid src arrives on remount", async (t) => {
+    const iconSrc = "https://ssl.pstatic.net/static/nng/glive/icon/face.png";
+    const rowHtml = (src) =>
+        realChzzkChatRow({
+            chatId: "late-emoticon-remount",
+            nickname: "안내 담당",
+            text: `공지 <button type="button" class="_button_w9pvh_18"><img alt="face" width="24" height="24"${src ? ` src="${src}"` : ""}></button>`,
+            badgeImg: '<img src="https://nng-phinf.pstatic.net/manager.png" alt="채팅 운영자">',
+            nicknameColor: "",
+        });
+    const { dom } = createPageDom(rowHtml(""));
+    t.after(() => closeChatToolsDom(dom));
+    const document = dom.window.document;
+    loadChatTools(dom);
+    await waitForCondition(() => moderatorRows(document).length === 1);
+    const panelRow = moderatorRows(document)[0];
+    assert.deepEqual(renderedBodySummary(panelRow.querySelector(".bcct-moderator-row__text")), [
+        "공지 [이모티콘:face]",
+    ]);
+
+    const list = document.querySelector(".chat-list");
+    list.innerHTML = rowHtml(iconSrc);
+    await waitForCondition(() =>
+        Boolean(moderatorRows(document)[0]?.querySelector("img.bcct-moderator-row__emoticon"))
+    );
+    assert.equal(moderatorRows(document).length, 1);
+    assert.equal(moderatorRows(document)[0], panelRow);
+    assert.deepEqual(renderedBodySummary(panelRow.querySelector(".bcct-moderator-row__text")), [
+        "공지 ",
+        { src: iconSrc, alt: "[이모티콘:face]", referrer: "no-referrer" },
+    ]);
+});
+
 // 행·img 노드를 그대로 두고 본문 이모티콘 src만 바꾸는 재사용도 실제 observer가 그 행을 다시 처리해야 해요.
 // 닉네임 영역 배지 src 변경은 본문 정체성을 바꾸지 않으므로 같은 기록으로 남아요(대조).
 test("a src-only body emoticon change is reparsed through the chat observer, unlike a nickname badge change", async (t) => {

@@ -1627,3 +1627,58 @@ test("moderator snapshots freeze verified emoticon bodyParts and keep untrusted 
     );
     assert.deepEqual(Array.from(second.bodyParts), []);
 });
+
+test("panel updates rendered body when bodyParts backfill arrives while preserving nodes on appearance-only updates", (t) => {
+    const h = createModules(t);
+    const panel = h.namespace.createPanel({
+        onRead: () => {},
+        onRequestSync: () => {},
+    });
+    h.cleanup.push(() => panel.remove());
+    panel.mount(h.root);
+    const validSrc = `${ICON_BASE}/icon/face.png`;
+    const base = {
+        id: "data-chat-id:late-emoticon",
+        recordId: 1,
+        author: "운영자",
+        role: "manager",
+        text: "안녕 [이모티콘:face]",
+        bodyParts: [],
+        badges: [],
+        authorColor: "",
+        timestamp: "",
+        unread: true,
+    };
+    panel.render([base]);
+    const row = h.dom.window.document.querySelector(".bcct-moderator-row");
+    const textEl = row.querySelector(".bcct-moderator-row__text");
+    const initialTextNode = textEl.firstChild;
+    assert.equal(textEl.textContent, "안녕 [이모티콘:face]");
+    assert.equal(textEl.querySelector("img.bcct-moderator-row__emoticon"), null);
+
+    // 색상·읽음만 바뀌면 본문 텍스트 노드를 교체하지 않는다.
+    panel.render([{ ...base, unread: false, authorColor: "rgb(10, 20, 30)" }]);
+    assert.equal(h.dom.window.document.querySelector(".bcct-moderator-row"), row);
+    assert.equal(textEl.firstChild, initialTextNode);
+
+    // 같은 recordId에 bodyParts가 뒤늦게 채워지면 기존 행 본문을 이미지로 갱신한다.
+    const filled = {
+        ...base,
+        unread: false,
+        authorColor: "rgb(10, 20, 30)",
+        bodyParts: [
+            { type: "text", value: "안녕 " },
+            { type: "image", src: validSrc, alt: "[이모티콘:face]" },
+        ],
+    };
+    panel.render([filled]);
+    assert.equal(h.dom.window.document.querySelector(".bcct-moderator-row"), row);
+    const emoticon = textEl.querySelector("img.bcct-moderator-row__emoticon");
+    assert.ok(emoticon, "late bodyParts must render inline emoticon image in the existing row");
+    assert.equal(emoticon.getAttribute("src"), validSrc);
+    assert.equal(emoticon.getAttribute("alt"), "[이모티콘:face]");
+
+    // 이후 외형(색상)만 다시 바뀔 때는 본문 이모티콘 노드를 보존한다.
+    panel.render([{ ...filled, authorColor: "rgb(40, 50, 60)" }]);
+    assert.equal(textEl.querySelector("img.bcct-moderator-row__emoticon"), emoticon);
+});

@@ -466,29 +466,24 @@
         let moderatorAnchorDirty = false;
         let moderatorPanelOpen = false;
 
-        function getModeratorRenderKey(message) {
+        function getModeratorBodyKey(message) {
+            const bodyPartsKey = (Array.isArray(message.bodyParts) ? message.bodyParts : [])
+                .map((part) => (part?.type === "image" ? `i:${part.src}|${part.alt}` : `t:${part?.value}`))
+                .join("\u001e");
+            return `${String(message.text || "")}\u001f${bodyPartsKey}`;
+        }
+
+        function getModeratorRenderKey(message, bodyKey = getModeratorBodyKey(message)) {
             const badgeKey = (Array.isArray(message.badges) ? message.badges : [])
                 .map((badge) => `${badge?.src}|${badge?.alt}`)
                 .join(",");
-            const bodyKey = (Array.isArray(message.bodyParts) ? message.bodyParts : [])
-                .map((part) => (part?.type === "image" ? `i:${part.src}|${part.alt}` : `t:${part?.value}`))
-                .join("\u001e");
             const timestamp = isChatTimestampEnabled() ? message.timestamp : "";
-            return [
-                message.id,
-                message.role,
-                message.author,
-                message.text,
-                bodyKey,
-                badgeKey,
-                message.authorColor,
-                timestamp,
-            ]
+            return [message.id, message.role, message.author, bodyKey, badgeKey, message.authorColor, timestamp]
                 .map((value) => String(value || ""))
                 .join("\u001f");
         }
 
-        function buildModeratorRow(message) {
+        function buildModeratorRow(message, { includeBody = true } = {}) {
             const row = document.createElement("div");
             row.className = "bcct-moderator-row";
             row.setAttribute(MODERATOR_ROW_ATTR, message.id);
@@ -528,7 +523,7 @@
 
             const text = document.createElement("span");
             text.className = "bcct-moderator-row__text";
-            renderBodyParts(text, message.text, message.bodyParts, "bcct-moderator-row__emoticon");
+            if (includeBody) renderBodyParts(text, message.text, message.bodyParts, "bcct-moderator-row__emoticon");
 
             if (isChatTimestampEnabled() && CHAT_TIMESTAMP_VALUE_RE.test(message.timestamp || "")) {
                 const timestamp = document.createElement("span");
@@ -690,9 +685,10 @@
             if (moderatorBottomButton.hidden !== hidden) moderatorBottomButton.hidden = hidden;
         }
 
-        function updateModeratorRowAppearance(row, message) {
-            // 백필은 본문/닉네임 텍스트 노드를 교체하지 않아 드래그 선택을 유지한다.
-            const fresh = buildModeratorRow(message);
+        function updateModeratorRowAppearance(row, message, { bodyChanged = false } = {}) {
+            // 외형만 바뀐 백필은 본문/닉네임 노드를 교체하지 않아 드래그 선택을 유지하고,
+            // 본문 정보(예: 늦게 확인된 이모티콘 bodyParts)가 바뀐 경우에만 본문을 갱신한다.
+            const fresh = buildModeratorRow(message, { includeBody: bodyChanged });
             const author = row.querySelector(".bcct-moderator-row__author");
             if (author && message.authorColor) author.style.color = message.authorColor;
             const meta = row.querySelector(".bcct-moderator-row__meta");
@@ -705,6 +701,11 @@
                         if (!node.matches?.(".bcct-moderator-row__author")) meta.insertBefore(node, author);
                     }
                 }
+            }
+            if (bodyChanged) {
+                const text = row.querySelector(".bcct-moderator-row__text");
+                const freshText = fresh.querySelector(".bcct-moderator-row__text");
+                if (text && freshText) text.replaceChildren(...freshText.childNodes);
             }
             const nextTime = fresh.querySelector(".bcct-moderator-row__time");
             const time = row.querySelector(".bcct-moderator-row__time");
@@ -757,14 +758,16 @@
                 nextNode = node.nextElementSibling;
             }
             for (const message of moderatorMessages) {
-                const key = getModeratorRenderKey(message);
+                const bodyKey = getModeratorBodyKey(message);
+                const key = getModeratorRenderKey(message, bodyKey);
                 let entry = moderatorRenderedRows.get(message.id);
                 if (!entry) {
-                    entry = { row: buildModeratorRow(message), message, key };
+                    entry = { row: buildModeratorRow(message), message, key, bodyKey };
                     moderatorRenderedRows.set(message.id, entry);
                 } else if (entry.key !== key) {
-                    updateModeratorRowAppearance(entry.row, message);
+                    updateModeratorRowAppearance(entry.row, message, { bodyChanged: entry.bodyKey !== bodyKey });
                     entry.key = key;
+                    entry.bodyKey = bodyKey;
                 }
                 entry.message = message;
                 if (message.recordId === unreadStartRecordId) placeInOrder(moderatorUnreadDivider);

@@ -1965,3 +1965,36 @@ test("the exclusion option hides the row and stops filtering without erasing the
     assert.equal(document.querySelectorAll("[data-category-summary-remove]").length, 1);
     assert.equal(hidden(ui, "a"), true);
 });
+
+test("invalidated extension context switches the retry control to a trusted page reload instead of failing forever", async (t) => {
+    const ui = await createCategoryUI(t, { worker: withState(1, [category()]), captureReload: true });
+    const doc = ui.window.document;
+    const status = doc.querySelector("[data-category-store-status]");
+    const retry = doc.querySelector("[data-category-store-retry]");
+
+    // Simulate Chrome invalidating the content script runtime after an extension reload.
+    ui.window.chrome.runtime.id = undefined;
+    ui.window.chrome.runtime.sendMessage = () => {
+        throw new Error("Extension context invalidated.");
+    };
+    const countBefore = ui.messages.length;
+    ui.trustedClick(doc.querySelector('[role="switch"]'));
+    await settle();
+
+    assert.equal(status.textContent, "확장이 새로고침되어 페이지 새로고침이 필요해요.");
+    assert.equal(retry.hidden, false);
+    assert.equal(retry.textContent, "페이지 새로고침");
+    assert.equal(
+        [...ui.timers.values()].some((timer) => timer.delay === 200),
+        false,
+        "context invalidation does not schedule futile read retries"
+    );
+
+    retry.click();
+    await settle();
+    assert.equal(ui.reloads(), 0, "untrusted clicks cannot reload the page");
+    assert.equal(ui.messages.length, countBefore);
+
+    ui.trustedClick(retry);
+    assert.equal(ui.reloads(), 1, "trusted click reloads the page to reattach the updated extension");
+});

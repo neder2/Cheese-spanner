@@ -8,7 +8,8 @@
  *   고정 오프라인도 최상단에 모은다. 접힌 목록의 네이티브 상위 5개 밖에 고정 채널이 있으면 치지직이
  *   사용하는 팔로잉 API 순서에서 확인한 채널만 확장 소유 행으로 보충한다. React가 소유한 행은 이동하지
  *   않으며, 목록 갱신·DOM 재마운트·노드 재사용 때 현재 href를 다시 검증한다.
- *   같은 고정 그룹 안에서 오프라인 채널을 종료 시각이나 누적 시청 시간으로 정렬한다. 원본 목록이
+ *   같은 고정 그룹 안에서 오프라인 채널을 종료 시각이나 누적 시청 시간으로 정렬하며,
+ *   온라인 채널 포함을 켜면 내가 많이 본 순에서 방송 중 채널도 함께 정렬한다. 원본 목록이
  *   일부만 보일 때는 전체 팔로잉에서 현재 표시 개수만큼 선택한다.
  *   보충 행의 일반 클릭은 routeBridgePage.js에 DOM 이벤트로 전달해 치지직 라우터로 이동한다.
  *   팔로잉 링크 드래그는 고정 옵션과 독립적으로 URL 데이터를 전달하며, 드래그 종료 때 원래 속성을 복구한다.
@@ -229,10 +230,20 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     let lastSortSample = 0;
     let lastSortSignature = "";
     let sortScope = null;
-    const followingSort = CheeseSpanner.followingSort?.create(resetSort, scheduleSync);
+    const followingSort = CheeseSpanner.followingSort?.create(resetSort, syncSort);
+
+    function sortsLive() {
+        return Boolean(followingSort && followingSort.mode === "watched" && followingSort.includeLive);
+    }
 
     function customSort() {
-        return Boolean(followingSort && followingSort.mode !== "native" && !featureOptions.followingOfflineHidden);
+        if (!followingSort || followingSort.mode === "native") return false;
+        return !featureOptions.followingOfflineHidden || sortsLive();
+    }
+
+    function syncSort() {
+        syncStyle();
+        scheduleSync();
     }
 
     function stopSortObservation() {
@@ -356,7 +367,17 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
                 const id = row?.channelId || row?.channel?.channelId;
                 const member = members.get(id);
                 if (member?.isLive) {
-                    entries.push(member);
+                    const liveEntry = normalizeSourceEntry(row, true);
+                    entries.push(
+                        liveEntry
+                            ? {
+                                  ...member,
+                                  liveCategoryValue: liveEntry.liveCategoryValue || member.liveCategoryValue,
+                                  concurrentUserCount: liveEntry.concurrentUserCount ?? member.concurrentUserCount,
+                                  cvExposure: row?.liveInfo ? liveEntry.cvExposure : member.cvExposure,
+                              }
+                            : member
+                    );
                     members.delete(id);
                 }
             }
@@ -393,13 +414,14 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
 
     function orderedEntries(entries) {
         const sorted = customSort();
+        const sortLive = sortsLive();
         return entries
             .filter((entry) => !featureOptions.followingOfflineHidden || entry.isLive)
             .map((entry, index) => ({
                 entry,
                 index,
                 rank: getSourceOrderRank(entry),
-                score: sorted && !entry.isLive ? followingSort.score(entry.channelId) : 0,
+                score: sorted && (!entry.isLive || sortLive) ? followingSort.score(entry.channelId) : 0,
             }))
             .sort(
                 (a, b) =>

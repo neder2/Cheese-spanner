@@ -488,6 +488,10 @@ function sortChoice(document, label) {
     );
 }
 
+function sortIncludeLiveToggle(document) {
+    return document.querySelector('#cheese-spanner-following-sort-menu [role="menuitemcheckbox"]');
+}
+
 test("most watched ranks offline channels by local unique time, updates on deletion, and keeps live, pin and tie order", async (t) => {
     const ids = "abcdef12".split("").map((c) => c.repeat(32));
     const dom = createSidebarDom(createFakeChrome({ [STORAGE_KEY]: [ids[2]], liveWatchHistoryEnabled: false }));
@@ -864,6 +868,203 @@ test("following sort button overrides native flex-1 expansion and renders a comp
 
     while (title.nextSibling) title.nextSibling.remove();
     assert.equal(title.matches("[data-bcsf-sort-title]:not(:last-child)"), false);
+});
+
+test("most watched optionally includes live channels via sort menu toggle, respects pin and offline hiding, and handles errors", async (t) => {
+    const ids = "abcdef12".split("").map((c) => c.repeat(32));
+    // ids[0..1]: pinned live, ids[2..4]: normal live, ids[5]: pinned offline, ids[6..7]: normal offline
+    const chrome = createFakeChrome({ [STORAGE_KEY]: [ids[0], ids[1], ids[5]], liveWatchHistoryEnabled: false });
+    const dom = createSidebarDom(chrome);
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const list = document.getElementById("followingList");
+    list.innerHTML = ids
+        .map((id, i) => `<li><a href="/${i < 5 ? "live/" : ""}${id}"><span class="name_text">채널 ${i}</span></a></li>`)
+        .join("");
+    const historyKey = "betterChzzkLiveWatchHistory";
+    const liveKey = "cheese-spanner:following-sort-include-live";
+    const history = {
+        entries: [
+            { id: "live:0", channelId: ids[0], watchedSeconds: 100 },
+            { id: "live:1", channelId: ids[1], watchedSeconds: 600 },
+            { id: "live:2", channelId: ids[2], watchedSeconds: 50 },
+            { id: "live:3", channelId: ids[3], watchedSeconds: 400 },
+            { id: "live:4", channelId: ids[4], watchedSeconds: 900 },
+            { id: "live:6", channelId: ids[6], watchedSeconds: 200 },
+            { id: "live:7", channelId: ids[7], watchedSeconds: 800 },
+        ],
+    };
+    const requestedClose = [];
+    dom.window.fetch = async (url) => {
+        const id = new URL(url).pathname.split("/")[4];
+        requestedClose.push(id);
+        return {
+            ok: true,
+            json: async () => ({
+                code: 200,
+                content: {
+                    channel: { channelId: id },
+                    status: "CLOSE",
+                    closeDate: `2026-01-0${ids.indexOf(id) + 1} 12:00:00`,
+                },
+            }),
+        };
+    };
+    const { local } = installSortHarness(dom, { [historyKey]: history });
+    const title = document.querySelector("#followingSection strong");
+    const menu = () => document.getElementById("cheese-spanner-following-sort-menu");
+    const ranks = () =>
+        Array.from(list.children)
+            .sort(
+                (a, b) =>
+                    Number(a.style.getPropertyValue("--bcsf-sort-rank")) -
+                    Number(b.style.getPropertyValue("--bcsf-sort-rank"))
+            )
+            .map((row) => row.querySelector("a").getAttribute("href").split("/").at(-1));
+    await waitForCondition(() => title.hasAttribute("data-bcsf-sort-title"));
+
+    const sortStyle = document.getElementById("cheese-spanner-following-sort-style")?.textContent || "";
+    assert.deepEqual(colorLiterals(sortStyle), [], "sort menu styles must use shared theme tokens only");
+
+    dispatchClick(dom, title);
+    const liveToggle = sortIncludeLiveToggle(document);
+    assert.ok(liveToggle);
+    assert.equal(liveToggle.getAttribute("aria-checked"), "false");
+    untrustedClick(dom, liveToggle);
+    assert.equal(local.data[liveKey], undefined);
+
+    local.state.failNextSet = true;
+    dispatchClick(dom, liveToggle);
+    await waitForCondition(() => menu()?.querySelector('[role="status"]'));
+    assert.equal(liveToggle.getAttribute("aria-checked"), "false");
+    assert.equal(local.data[liveKey], undefined);
+
+    // Toggle online inclusion ON (menu stays open so mode can be selected right after).
+    dispatchClick(dom, liveToggle);
+    await waitForCondition(() => liveToggle.getAttribute("aria-checked") === "true");
+    assert.ok(menu(), "toggling online inclusion keeps the sort menu open");
+    assert.equal(local.data[liveKey], true);
+    assert.equal(menu().querySelector('[role="status"]'), null);
+
+    dispatchClick(dom, sortChoice(document, "내가 많이 본 순"));
+    await waitForCondition(() => ranks()[0] === ids[1] && ranks()[2] === ids[4]);
+    assert.equal(title.getAttribute("aria-label"), "팔로잉 채널 정렬, 내가 많이 본 순, 온라인 포함");
+    assert.deepEqual(ranks(), [ids[1], ids[0], ids[4], ids[3], ids[2], ids[5], ids[7], ids[6]]);
+
+    // Even with offline channels hidden, online channels stay sorted by watch time.
+    chrome.testState.emitSync({ followingOfflineHidden: { newValue: true } });
+    await waitForCondition(() => list.children[5].getAttribute("data-bcsf-offline-hidden") === "1");
+    assert.equal(list.getAttribute("data-bcsf-sort"), "watched");
+    const liveRanks = () =>
+        Array.from(list.children)
+            .slice(0, 5)
+            .sort(
+                (a, b) =>
+                    Number(a.style.getPropertyValue("--bcsf-sort-rank")) -
+                    Number(b.style.getPropertyValue("--bcsf-sort-rank"))
+            )
+            .map((row) => row.querySelector("a").getAttribute("href").split("/").at(-1));
+    assert.deepEqual(liveRanks(), [ids[1], ids[0], ids[4], ids[3], ids[2]]);
+
+    // Turning online inclusion OFF while offline is hidden disables sorting cleanly.
+    dispatchClick(dom, title);
+    dispatchClick(dom, sortIncludeLiveToggle(document));
+    await waitForCondition(() => !list.hasAttribute("data-bcsf-sort"));
+    assert.equal(local.data[liveKey], false);
+    assert.equal(title.getAttribute("aria-label"), "팔로잉 채널 정렬, 내가 많이 본 순");
+    assert.ok(menu(), "menu remains open after toggling online inclusion off");
+    dispatchKey(dom, document.activeElement, "Escape");
+    assert.equal(menu(), null);
+    assert.equal(document.activeElement, title);
+
+    // Restoring offline visibility sorts offline channels only while live stays native.
+    chrome.testState.emitSync({ followingOfflineHidden: { newValue: false } });
+    await waitForCondition(() => list.getAttribute("data-bcsf-sort") === "watched" && ranks()[6] === ids[7]);
+    assert.deepEqual(ranks(), [ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[7], ids[6]]);
+
+    // Re-enabling online inclusion in recent mode does not sort or fetch live channels.
+    await new Promise((resolve) => local.set({ [liveKey]: true }, resolve));
+    await waitForCondition(() => ranks()[0] === ids[1]);
+    dispatchClick(dom, title);
+    dispatchClick(dom, sortChoice(document, "최근 방송 종료순"));
+    await waitForCondition(
+        () => list.getAttribute("data-bcsf-sort") === "recent" && requestedClose.length === 3 && ranks()[6] === ids[7]
+    );
+    assert.equal(title.getAttribute("aria-label"), "팔로잉 채널 정렬, 최근 방송 종료순");
+    assert.deepEqual(requestedClose.sort(), ids.slice(5).sort());
+    assert.deepEqual(ranks(), [ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[7], ids[6]]);
+});
+
+test("most watched with online inclusion fills collapsed list from live followings and preserves live info", async (t) => {
+    const ids = "abcdef12".split("").map((c) => c.repeat(32));
+    const dom = createSidebarDom(createFakeChrome({ followingPinEnabled: false }));
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const list = document.getElementById("followingList");
+    list.replaceChildren(
+        ...ids.slice(0, 5).map((id) => {
+            const row = createNativePartyRow(document, id);
+            row.querySelector("a").href = "/live/" + id;
+            return row;
+        })
+    );
+    list.insertAdjacentHTML("afterend", '<button aria-label="더보기">더보기</button>');
+    // All 7 first channels are live; ids[7] is offline. /followings omits liveInfo, /followings/live provides it.
+    const followingRows = ids.map((id, i) => ({
+        channelId: id,
+        channel: { channelId: id, channelName: "채널 " + i },
+        streamer: { openLive: i < 7 },
+    }));
+    const liveRows = ids.slice(0, 7).map((id, i) => ({
+        channelId: id,
+        channel: { channelId: id, channelName: "채널 " + i },
+        liveInfo: {
+            liveCategoryValue: `카테고리 ${i}`,
+            concurrentUserCount: 1000 + i * 111,
+            cvExposure: true,
+        },
+    }));
+    dom.window.fetch = async (url) => {
+        const p = new URL(url).pathname;
+        let content;
+        if (p.endsWith("/followings/live")) content = { followingList: liveRows };
+        else if (p.endsWith("/followings"))
+            content = { followingList: followingRows, totalCount: followingRows.length };
+        else content = { data: [] };
+        return { ok: true, json: async () => ({ code: 200, content }) };
+    };
+    installSortHarness(dom, {
+        "cheese-spanner:following-sort": "watched",
+        "cheese-spanner:following-sort-include-live": true,
+        betterChzzkLiveWatchHistory: {
+            entries: [
+                { id: "live:6", channelId: ids[6], watchedSeconds: 900 },
+                { id: "live:5", channelId: ids[5], watchedSeconds: 600 },
+                { id: "live:2", channelId: ids[2], watchedSeconds: 300 },
+            ],
+        },
+    });
+    const shown = () =>
+        Array.from(list.querySelectorAll("li:not([data-bcsf-source-hidden])"))
+            .sort(
+                (a, b) =>
+                    Number(a.style.getPropertyValue("--bcsf-sort-rank")) -
+                    Number(b.style.getPropertyValue("--bcsf-sort-rank"))
+            )
+            .map((r) => r.getAttribute("data-bcsf-channel-id"));
+    await waitForCondition(() => shown().includes(ids[6]) && shown().includes(ids[5]));
+    assert.deepEqual(shown(), [ids[6], ids[5], ids[2], ids[0], ids[1]]);
+    const supplemented = list.querySelector(`li[data-bcsf-source-row][data-bcsf-channel-id="${ids[6]}"]`);
+    assert.ok(supplemented);
+    assert.equal(supplemented.querySelector("[class*='description']").textContent, "카테고리 6");
+    assert.equal(supplemented.querySelector("em").textContent, "1,666");
+
+    // Toggling online inclusion OFF restores the native 5 live rows and cleans supplemented rows.
+    const title = document.querySelector("#followingSection strong");
+    dispatchClick(dom, title);
+    dispatchClick(dom, sortIncludeLiveToggle(document));
+    await waitForCondition(() => !list.querySelector("[data-bcsf-source-row]"));
+    assert.deepEqual(shown(), ids.slice(0, 5));
 });
 
 test("stable following metadata does not rewrite row or list attributes", async (t) => {

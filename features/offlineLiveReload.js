@@ -6,15 +6,32 @@
  * liveId 20936615 and channel.channelId matching the route. OPEN is the live status.
  */
 (() => {
-    const { bindFeatureOptions, createMutationObserverSync, fetchJson, startPageChangeDetection } = CheeseSpanner.utils;
+    const {
+        bindFeatureOptions,
+        createMutationObserverSync,
+        fetchJson,
+        startPageChangeDetection,
+        startStorageChangeListener,
+        storageGet,
+    } = CheeseSpanner.utils;
+    const FAST_WAIT_KEY = globalThis.CheeseSpannerLiveStart?.FAST_WAIT_KEY || "betterchzzk:live-start-fast-wait";
     const PLAYER_SELECTOR = "[class*='_player_']";
     const END_SELECTOR = `#layout-body ${PLAYER_SELECTOR} :is(p, strong)`;
     const POLL_MS = 30000;
+    const FAST_POLL_MS = 5000;
+    const FAST_RETRY_MIN_MS = 60000;
     let enabled = false;
     let suspended = false;
     let observer = null;
     let removeRouteListener = null;
+    let removeStorageListener = null;
+    let fastWait = null;
+    let fastWaitVersion = 0;
     let session = null;
+
+    function supportsFastWait() {
+        return globalThis.CheeseSpannerLiveStart?.supportsFastWait === true;
+    }
 
     function currentChannel() {
         return location.pathname.match(/^\/live\/([a-f0-9]{32})\/?$/i)?.[1] || "";
@@ -28,6 +45,33 @@
         );
     }
 
+    function isFastWaitActive(channelId, now = Date.now()) {
+        return Boolean(
+            supportsFastWait() &&
+            channelId &&
+            typeof fastWait?.channelId === "string" &&
+            fastWait.channelId.toLowerCase() === channelId.toLowerCase() &&
+            Number.isFinite(fastWait.expiresAt) &&
+            fastWait.expiresAt > now
+        );
+    }
+
+    function parseRetryAfter(retryAfter, now) {
+        if (!retryAfter) return 0;
+        const text = String(retryAfter).trim();
+        if (/^\d+$/.test(text)) return now + Number(text) * 1000;
+        const parsed = Date.parse(text);
+        return Number.isFinite(parsed) ? parsed : 0;
+    }
+
+    function computeDelay(state, now = Date.now()) {
+        const fast = isFastWaitActive(state.channelId, now);
+        const base = fast ? FAST_POLL_MS : POLL_MS;
+        const workerRetryAt = fast && Number.isFinite(fastWait.retryAt) ? fastWait.retryAt : 0;
+        const retryAt = Math.max(state.retryAt, workerRetryAt);
+        return retryAt > now ? Math.max(base, retryAt - now) : base;
+    }
+
     function stopSession() {
         if (!session) return;
         window.clearTimeout(session.timer);
@@ -37,6 +81,18 @@
 
     function isCurrent(state) {
         return enabled && !suspended && session === state && currentChannel() === state.channelId && hasEndedScreen();
+    }
+
+    function scheduleNext(state, delay) {
+        if (!isCurrent(state) || state.reloaded || state.controller) return;
+        window.clearTimeout(state.timer);
+        state.timer = window.setTimeout(
+            () => {
+                state.timer = 0;
+                void checkStatus(state);
+            },
+            Math.max(0, delay)
+        );
     }
 
     async function checkStatus(state) {
@@ -51,6 +107,7 @@
             if (controller.signal.aborted || !isCurrent(state)) return;
             const content = json?.content;
             if (json?.code === 200 && content?.channel?.channelId === state.channelId) {
+                state.retryAt = 0;
                 if (content.status === "CLOSE") state.sawClosed = true;
                 if (content.status === "OPEN" && state.sawClosed) {
                     // A new document must observe CLOSE again, preventing a stale end screen reload loop.
@@ -58,14 +115,67 @@
                     location.reload();
                 }
             }
-        } catch {
+        } catch (error) {
             // A timeout, denied request or malformed response never establishes a start.
+            if (!controller.signal.aborted && isCurrent(state)) {
+                const now = Date.now();
+                const retryAt = parseRetryAfter(error?.retryAfter, now);
+                if (retryAt > now) {
+                    state.retryAt = Math.max(state.retryAt, retryAt);
+                } else if (isFastWaitActive(state.channelId, now)) {
+                    state.retryAt = Math.max(state.retryAt, Math.min(fastWait.expiresAt, now + FAST_RETRY_MIN_MS));
+                }
+            }
         } finally {
             state.controller = null;
+            state.checkedAt = Date.now();
             if (isCurrent(state) && !state.reloaded) {
-                state.timer = window.setTimeout(() => void checkStatus(state), POLL_MS);
+                scheduleNext(state, computeDelay(state, state.checkedAt));
             }
         }
+    }
+
+    function applyFastWait(next) {
+        const now = Date.now();
+        const wasFast = Boolean(session && isFastWaitActive(session.channelId, now));
+        fastWait = supportsFastWait() && next && typeof next === "object" ? next : null;
+        const nowFast = Boolean(session && isFastWaitActive(session.channelId, now));
+        if (!session || !isCurrent(session) || session.reloaded || session.controller || !session.timer) return;
+        if (wasFast && !nowFast && next === null && session.sawClosed) {
+            // The worker clears fast wait as soon as it observes OPEN; check immediately instead of waiting 30s.
+            window.clearTimeout(session.timer);
+            session.timer = 0;
+            void checkStatus(session);
+            return;
+        }
+        if (!wasFast && nowFast) {
+            const elapsed = session.checkedAt ? now - session.checkedAt : 0;
+            const baseDelay = computeDelay(session, now);
+            const remaining = baseDelay > FAST_POLL_MS ? baseDelay : Math.max(0, FAST_POLL_MS - elapsed);
+            scheduleNext(session, remaining);
+            return;
+        }
+        if (wasFast && nowFast) {
+            const delay = computeDelay(session, now);
+            if (delay > FAST_POLL_MS) scheduleNext(session, delay);
+        }
+    }
+
+    function readFastWait() {
+        if (!supportsFastWait() || typeof storageGet !== "function" || !globalThis.chrome?.storage?.local) return;
+        const version = ++fastWaitVersion;
+        storageGet(globalThis.chrome.storage.local, FAST_WAIT_KEY)
+            .then((data) => {
+                if (!enabled || suspended || version !== fastWaitVersion) return;
+                applyFastWait(data?.[FAST_WAIT_KEY] || null);
+            })
+            .catch(() => {});
+    }
+
+    function onStorageChange(changes, area) {
+        if (area !== "local" || !Object.hasOwn(changes, FAST_WAIT_KEY)) return;
+        fastWaitVersion++;
+        applyFastWait(changes[FAST_WAIT_KEY].newValue || null);
     }
 
     function sync() {
@@ -76,7 +186,15 @@
         }
         if (session?.channelId === channelId) return;
         stopSession();
-        session = { channelId, sawClosed: false, reloaded: false, timer: 0, controller: null };
+        session = {
+            channelId,
+            sawClosed: false,
+            reloaded: false,
+            timer: 0,
+            controller: null,
+            checkedAt: 0,
+            retryAt: 0,
+        };
         void checkStatus(session);
     }
 
@@ -87,11 +205,14 @@
 
     function onPageHide() {
         suspended = true;
+        fastWaitVersion++;
+        fastWait = null;
         stopSession();
     }
 
     function onPageShow() {
         suspended = false;
+        readFastWait();
         sync();
     }
 
@@ -115,13 +236,19 @@
                 if (session?.channelId !== currentChannel()) stopSession();
                 sync();
             });
+            removeStorageListener = startStorageChangeListener?.(onStorageChange) || null;
             window.addEventListener("pagehide", onPageHide);
             window.addEventListener("pageshow", onPageShow);
+            readFastWait();
         } else if (!enabled) {
             observer?.disconnectAll();
             observer = null;
             removeRouteListener?.();
             removeRouteListener = null;
+            removeStorageListener?.();
+            removeStorageListener = null;
+            fastWaitVersion++;
+            fastWait = null;
             window.removeEventListener("pagehide", onPageHide);
             window.removeEventListener("pageshow", onPageShow);
             stopSession();

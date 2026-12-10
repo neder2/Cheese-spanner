@@ -1,11 +1,12 @@
 /** 팔로잉 제목의 정렬 메뉴. 종료순에서만 현재 팔로잉 스냅샷을 워커에 전달한다. */
 (() => {
     "use strict";
-    const { MODE_KEY, CACHE_KEY, TYPE, BATCH_SIZE } = globalThis.CheeseSpannerFollowingSort;
+    const { MODE_KEY, LIVE_KEY, CACHE_KEY, TYPE, BATCH_SIZE } = globalThis.CheeseSpannerFollowingSort;
     const { storageGet, storageSet, startStorageChangeListener, injectStyleOnce, getChannelWatchSecondsById } =
         CheeseSpanner.utils;
     const HISTORY_KEY = "betterChzzkLiveWatchHistory";
     const MENU = "cheese-spanner-following-sort-menu";
+    const LIVE_HINT = "cheese-spanner-following-sort-live-hint";
     const TITLE = "data-bcsf-sort-title";
     const SORT_ICON =
         "data:image/svg+xml," +
@@ -24,17 +25,26 @@
 #sidebar [${TITLE}]::after{content:"";position:relative;flex:none;width:14px;height:14px;margin-inline:5px;background-color:var(--bct-text-muted);-webkit-mask:url("${SORT_ICON}") no-repeat center/contain;mask:url("${SORT_ICON}") no-repeat center/contain}
 #sidebar [${TITLE}]:hover::before{content:"";position:absolute;inset-inline-end:0;top:50%;width:24px;height:24px;transform:translateY(-50%);border-radius:var(--bct-radius-sm);background-color:var(--bct-overlay-hover);pointer-events:none}
 #sidebar [${TITLE}]:focus-visible,#${MENU} button:focus-visible{outline:2px solid var(--bct-focus-ring);outline-offset:1px}
-#${MENU}{position:fixed;z-index:var(--bct-z-popover);box-sizing:border-box;min-width:148px;padding:5px;border:1px solid var(--bct-border-alpha);border-radius:var(--bct-radius-md);background:var(--bct-surface);color:var(--bct-text);box-shadow:var(--bct-shadow);font:13px/1.45 var(--bct-font)}
+#${MENU}{position:fixed;z-index:var(--bct-z-popover);box-sizing:border-box;min-width:172px;padding:5px;border:1px solid var(--bct-border-alpha);border-radius:var(--bct-radius-md);background:var(--bct-surface);color:var(--bct-text);box-shadow:var(--bct-shadow);font:13px/1.45 var(--bct-font)}
 #${MENU} .bcsf-sort-label{padding:5px 8px;color:var(--bct-text-muted);font-size:12px}
+#${MENU} .bcsf-sort-divider{height:1px;margin:4px 6px;background:var(--bct-border-alpha-weaker)}
+#${MENU} .bcsf-sort-hint{padding:2px 8px 4px;color:var(--bct-text-muted);font-size:11px;line-height:1.35}
 #${MENU} button{display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;min-height:32px;padding:5px 8px;border:0;border-radius:var(--bct-radius-sm);background:transparent;color:inherit;text-align:start;font:inherit;cursor:pointer}
 #${MENU} button:hover,#${MENU} button:focus-visible{background:var(--bct-hover)}
 #${MENU} button[aria-checked="true"]::after{content:"";flex:none;width:14px;height:14px;background-color:var(--bct-brand-text);-webkit-mask:url("${CHECK_ICON}") no-repeat center/contain;mask:url("${CHECK_ICON}") no-repeat center/contain}
+#${MENU} button[role="menuitemcheckbox"]::after{display:none}
+#${MENU} .bcsf-sort-switch{position:relative;flex:none;box-sizing:border-box;width:28px;height:16px;border:1px solid var(--bct-border-strong);border-radius:var(--bct-radius-full);background:var(--bct-surface-base);transition:background-color 120ms ease,border-color 120ms ease}
+#${MENU} .bcsf-sort-switch::before{content:"";position:absolute;top:1px;left:1px;width:12px;height:12px;border-radius:var(--bct-radius-full);background:var(--bct-text-muted);transition:transform 120ms ease,background-color 120ms ease}
+#${MENU} button[role="menuitemcheckbox"][aria-checked="true"] .bcsf-sort-switch{border-color:var(--bct-brand);background:var(--bct-brand)}
+#${MENU} button[role="menuitemcheckbox"][aria-checked="true"] .bcsf-sort-switch::before{transform:translateX(12px);background:var(--bct-on-brand)}
+@media (prefers-reduced-motion:reduce){#${MENU} .bcsf-sort-switch,#${MENU} .bcsf-sort-switch::before{transition:none}}
 `;
 
     function create(onMode, onRanking) {
         const area = chrome.storage?.local;
         if (!area || chrome.extension?.inIncognitoContext) return null;
         let mode = "native";
+        let includeLive = false;
         let dates = {};
         let watchSeconds = new Map();
         let watchActive = false;
@@ -43,6 +53,7 @@
         let attributes = null;
         let menu = null;
         let modeRevision = 0;
+        let liveRevision = 0;
         let dateRevision = 0;
         let sampleGeneration = 0;
         let nativeListObserver = null;
@@ -73,8 +84,21 @@
         }
         function syncLabel() {
             if (!title) return;
-            const label = `팔로잉 채널 정렬, ${choices[mode]}`;
+            const suffix = mode === "watched" && includeLive ? ", 온라인 포함" : "";
+            const label = `팔로잉 채널 정렬, ${choices[mode]}${suffix}`;
             if (title.getAttribute("aria-label") !== label) title.setAttribute("aria-label", label);
+        }
+        function syncMenuLiveToggle() {
+            const toggleButton = menu?.querySelector('[role="menuitemcheckbox"]');
+            if (toggleButton) toggleButton.setAttribute("aria-checked", String(includeLive));
+        }
+        function applyIncludeLive(value) {
+            const next = value === true;
+            if (next === includeLive) return;
+            includeLive = next;
+            syncMenuLiveToggle();
+            syncLabel();
+            onRanking();
         }
         function updateWatchSeconds(history) {
             const next = getChannelWatchSecondsById(history);
@@ -155,10 +179,10 @@
             menu = document.createElement("div");
             menu.id = MENU;
             menu.setAttribute("role", "menu");
-            menu.setAttribute("aria-label", "오프라인 채널 정렬");
+            menu.setAttribute("aria-label", "팔로잉 채널 정렬");
             const label = document.createElement("div");
             label.className = "bcsf-sort-label";
-            label.textContent = "오프라인 채널 정렬";
+            label.textContent = "팔로잉 채널 정렬";
             menu.append(label);
             for (const [value, text] of Object.entries(choices)) {
                 const button = document.createElement("button");
@@ -188,6 +212,50 @@
                 });
                 menu.append(button);
             }
+            const divider = document.createElement("div");
+            divider.className = "bcsf-sort-divider";
+            divider.setAttribute("role", "separator");
+            const liveButton = document.createElement("button");
+            liveButton.type = "button";
+            liveButton.setAttribute("role", "menuitemcheckbox");
+            liveButton.setAttribute("aria-checked", String(includeLive));
+            liveButton.setAttribute("aria-describedby", LIVE_HINT);
+            liveButton.tabIndex = -1;
+            const liveText = document.createElement("span");
+            liveText.textContent = "온라인 채널 포함";
+            const liveSwitch = document.createElement("span");
+            liveSwitch.className = "bcsf-sort-switch";
+            liveSwitch.setAttribute("aria-hidden", "true");
+            liveButton.append(liveText, liveSwitch);
+            liveButton.addEventListener("click", async (action) => {
+                if (!action.isTrusted || !menu?.contains(liveButton) || !title?.isConnected) return;
+                if (menu.getAttribute("aria-busy") === "true") return;
+                const pendingMenu = menu;
+                const next = !includeLive;
+                pendingMenu.setAttribute("aria-busy", "true");
+                try {
+                    await storageSet(area, { [LIVE_KEY]: next });
+                    if (menu !== pendingMenu) return;
+                    menu.removeAttribute("aria-busy");
+                    label.removeAttribute("role");
+                    label.textContent = "팔로잉 채널 정렬";
+                    if (includeLive !== next) {
+                        liveRevision++;
+                        applyIncludeLive(next);
+                    }
+                    liveButton.focus({ preventScroll: true });
+                } catch {
+                    if (menu !== pendingMenu) return;
+                    menu.removeAttribute("aria-busy");
+                    label.setAttribute("role", "status");
+                    label.textContent = "정렬을 저장하지 못했습니다. 다시 선택해 주세요.";
+                }
+            });
+            const liveHint = document.createElement("div");
+            liveHint.id = LIVE_HINT;
+            liveHint.className = "bcsf-sort-hint";
+            liveHint.textContent = "내가 많이 본 순에 적용";
+            menu.append(divider, liveButton, liveHint);
             menu.addEventListener("keydown", (event) => {
                 if (event.key === "Escape" || event.key === "Tab") {
                     if (event.key === "Escape") event.preventDefault();
@@ -213,7 +281,7 @@
             menu.style.left = `${Math.max(4, Math.min(anchor.left, innerWidth - bounds.width - 4))}px`;
             menu.style.top = `${anchor.bottom + bounds.height + 4 <= innerHeight ? anchor.bottom + 3 : Math.max(4, anchor.top - bounds.height - 3)}px`;
             title.setAttribute("aria-expanded", "true");
-            menu.querySelector('[aria-checked="true"]').focus({ preventScroll: true });
+            menu.querySelector('[role="menuitemradio"][aria-checked="true"]').focus({ preventScroll: true });
             document.addEventListener("pointerdown", outside, true);
             document.addEventListener("focusin", outside, true);
             window.addEventListener("resize", onMove);
@@ -265,6 +333,10 @@
                 modeRevision++;
                 applyMode(changes[MODE_KEY].newValue);
             }
+            if (Object.hasOwn(changes, LIVE_KEY)) {
+                liveRevision++;
+                applyIncludeLive(changes[LIVE_KEY].newValue);
+            }
             if (mode === "recent" && Object.hasOwn(changes, CACHE_KEY)) {
                 dateRevision++;
                 dates = changes[CACHE_KEY].newValue || {};
@@ -275,10 +347,12 @@
                 updateWatchSeconds(changes[HISTORY_KEY].newValue);
             }
         });
-        const initialRevision = modeRevision;
-        storageGet(area, MODE_KEY)
+        const initialModeRevision = modeRevision;
+        const initialLiveRevision = liveRevision;
+        storageGet(area, [MODE_KEY, LIVE_KEY])
             .then((data) => {
-                if (modeRevision === initialRevision) applyMode(data[MODE_KEY]);
+                if (liveRevision === initialLiveRevision) applyIncludeLive(data[LIVE_KEY]);
+                if (modeRevision === initialModeRevision) applyMode(data[MODE_KEY]);
             })
             .catch(() => {});
         async function observe(entries, sampledAt) {
@@ -313,6 +387,9 @@
             },
             get mode() {
                 return mode;
+            },
+            get includeLive() {
+                return includeLive;
             },
             get hasSortData() {
                 return mode === "recent" || watchSeconds.size > 0;

@@ -58,6 +58,7 @@
         "liveStartAutoOpenEnabled",
         "rewardAutoCollectEnabled",
         "offlineLiveReloadEnabled",
+        "playbackErrorReloadEnabled",
         "liveWatchHistoryEnabled",
         "liveWatchHistoryChatEnabled",
         "liveWatchHistoryDonationEnabled",

@@ -512,6 +512,17 @@
                                 <span><strong>방송 시작 시 자동 새로고침</strong></span>
                                 <input type="checkbox" data-option="offlineLiveReloadEnabled" />
                             </label>
+                            <label class="toggle-row" data-search-terms="재생 오류 자동 새로고침 복구">
+                                <span><strong>재생 오류 시 자동 새로고침</strong></span>
+                                <input
+                                    type="checkbox"
+                                    data-option="playbackErrorReloadEnabled"
+                                    aria-describedby="playbackErrorReloadNote"
+                                />
+                            </label>
+                            <p id="playbackErrorReloadNote" class="setting-note">
+                                일시적 재생 오류 시 자동 새로고침(최대 3회). 녹화 중 보류.
+                            </p>
                         </div>
                     </details>
 

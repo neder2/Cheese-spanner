@@ -209,49 +209,56 @@ function revealOf(dom, id) {
     return rowOf(dom, id).querySelector(".bcct-blind-reveal");
 }
 
-test("duplicate renders of the same native message keep one record and retain binding on the remaining row", async (t) => {
-    const row = (id) => chatRow({ id, text: "같은 공지" });
-    const { dom, chrome } = createPageDom(row("first"), { sync: { chatToolsModeratorBoxEnabled: true } });
-    t.after(() => {
-        setOption(chrome, "chatToolsModeratorBoxEnabled", true, false);
-        closeDom(dom, chrome);
-    });
-    const native = message({
-        content: "같은 공지",
-        originalContent: "같은 공지",
-        profile: { userIdHash: "user-1", nickname: "viewer", userRoleCode: "streaming_chat_manager" },
-    });
-    attachMessage(dom, "first", native);
-    const { document } = dom.window;
-    document
-        .querySelector("[role='log']")
-        .insertAdjacentHTML(
-            "beforebegin",
-            '<header class="chat-header"><strong>채팅</strong><button type="button" aria-label="더보기 메뉴">더보기</button></header>'
-        );
-    const first = rowOf(dom, "first");
-    const visited = [];
-    first.scrollIntoView = () => visited.push("first");
-    loadPageBridge(dom);
-    loadChatTools(dom);
-    await waitForCondition(() => document.querySelector(".bcct-moderator-row"));
-    first.insertAdjacentHTML("afterend", row("second"));
-    attachMessage(dom, "second", native);
-    const second = rowOf(dom, "second");
-    second.scrollIntoView = () => visited.push("second");
-    await waitForCondition(() => second.hasAttribute("data-bcct-moderator-collected"));
-    assert.equal(document.querySelectorAll(".bcct-moderator-row").length, 1);
-    document.querySelector(".bcct-moderator-trigger").click();
-    document.querySelector(".bcct-moderator-row").click();
-    assert.deepEqual(visited, []);
-    first.remove();
-    await settle();
-    assert.equal(second.hasAttribute("data-bcct-moderator-collected"), true);
-    assert.equal(document.querySelectorAll(".bcct-moderator-row").length, 1);
-    second.querySelector("._nickname_o04z9_57").style.color = "rgb(11, 22, 33)";
-    await waitForCondition(
-        () => document.querySelector(".bcct-moderator-row__author").style.color === "rgb(11, 22, 33)"
-    );
+test("duplicate renders of the same native message keep one record and retain binding regardless of removal order", async (t) => {
+    for (const removedId of ["first", "second"]) {
+        await t.test(`removing ${removedId} keeps the other render bound`, async (st) => {
+            const row = (id) => chatRow({ id, text: "같은 공지" });
+            const { dom, chrome } = createPageDom(row("first"), { sync: { chatToolsModeratorBoxEnabled: true } });
+            st.after(() => {
+                setOption(chrome, "chatToolsModeratorBoxEnabled", true, false);
+                closeDom(dom, chrome);
+            });
+            const native = message({
+                content: "같은 공지",
+                originalContent: "같은 공지",
+                profile: { userIdHash: "user-1", nickname: "viewer", userRoleCode: "streaming_chat_manager" },
+            });
+            attachMessage(dom, "first", native);
+            const { document } = dom.window;
+            document
+                .querySelector("[role='log']")
+                .insertAdjacentHTML(
+                    "beforebegin",
+                    '<header class="chat-header"><strong>채팅</strong><button type="button" aria-label="더보기 메뉴">더보기</button></header>'
+                );
+            const first = rowOf(dom, "first");
+            const visited = [];
+            first.scrollIntoView = () => visited.push("first");
+            loadPageBridge(dom);
+            loadChatTools(dom);
+            await waitForCondition(() => document.querySelector(".bcct-moderator-row"));
+            first.insertAdjacentHTML("afterend", row("second"));
+            attachMessage(dom, "second", native);
+            const second = rowOf(dom, "second");
+            second.scrollIntoView = () => visited.push("second");
+            await waitForCondition(() => second.hasAttribute("data-bcct-moderator-collected"));
+            assert.equal(document.querySelectorAll(".bcct-moderator-row").length, 1);
+            document.querySelector(".bcct-moderator-trigger").click();
+            document.querySelector(".bcct-moderator-row").click();
+            assert.deepEqual(visited, []);
+
+            const removed = removedId === "first" ? first : second;
+            const remaining = removedId === "first" ? second : first;
+            removed.remove();
+            await settle();
+            assert.equal(remaining.hasAttribute("data-bcct-moderator-collected"), true);
+            assert.equal(document.querySelectorAll(".bcct-moderator-row").length, 1);
+            remaining.querySelector("._nickname_o04z9_57").style.color = "rgb(11, 22, 33)";
+            await waitForCondition(
+                () => document.querySelector(".bcct-moderator-row__author").style.color === "rgb(11, 22, 33)"
+            );
+        });
+    }
 });
 
 test("a first notice rendered during channel navigation requires the destination chat client's message", async (t) => {

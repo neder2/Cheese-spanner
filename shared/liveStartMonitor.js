@@ -182,8 +182,8 @@
         }
         const config = await readConfig();
         if (config.apiAccessMissing) throw userError(API_ACCESS_ERROR);
-        if (!config.channels.some((channel) => channel.channelId === id))
-            throw userError("이 채널의 데스크톱 알림 또는 자동 입장을 먼저 켜 주세요.");
+        if (!config.channels.some((channel) => channel.channelId === id && channel.autoOpen))
+            throw userError("이 채널의 자동 입장을 먼저 켜 주세요.");
         const wait = { channelId: id, expiresAt: Date.now() + FAST_MAX_MS, retryAt: 0 };
         await chrome.alarms.create(FAST_ALARM, {
             delayInMinutes: FAST_PERIOD,
@@ -211,8 +211,9 @@
         let failed = false;
         let index = 0;
         const wait = fastWait;
-        const regular = config.channels.filter((channel) => channel.channelId !== wait?.channelId);
-        const fastChannel = wait && config.channels.find((channel) => channel.channelId === wait.channelId);
+        const fastChannel =
+            wait && config.channels.find((channel) => channel.channelId === wait.channelId && channel.autoOpen);
+        const regular = config.channels.filter((channel) => channel.channelId !== fastChannel?.channelId);
         const fastCurrent = () => fastWait === wait && !fastCancelled && Date.now() < wait.expiresAt;
         async function check(channel, fast) {
             try {
@@ -361,7 +362,7 @@
             fastWait &&
             (resetAll ||
                 fastWait.expiresAt <= Date.now() ||
-                !config.channels.some((c) => c.channelId === fastWait.channelId))
+                !config.channels.some((c) => c.channelId === fastWait.channelId && c.autoOpen))
         )
             await clearFastWait();
         if (token !== generation) return;

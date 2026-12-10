@@ -112,12 +112,14 @@
         enabled = next;
         if (enabled) {
             CheeseSpanner.utils.ensureUiTheme?.();
+            // 네이티브 탭 클래스(about.className)가 색·패딩·호버를 결정하고, :where()는 폴백으로만 동작한다.
             injectStyleOnce(
                 STYLE_ID,
                 `
-#${LINK_ID}{display:block;box-sizing:border-box;flex-shrink:0;text-decoration:none;cursor:pointer;
-font-size:16px;line-height:22px;padding:8px 15px 13px;color:var(--bct-text-muted)}
-#${LINK_ID}:hover,#${LINK_ID}:focus-visible{color:var(--bct-text-body)}
+:where(#${LINK_ID}){display:block;box-sizing:border-box;flex-shrink:0;
+font-size:16px;line-height:22px;padding:8px 15px 13px;color:var(--bct-text-secondary)}
+:where(#${LINK_ID}:hover,#${LINK_ID}:focus-visible){color:var(--bct-text-muted)}
+#${LINK_ID}{text-decoration:none;cursor:pointer}
 #${LINK_ID}:focus-visible{outline:2px solid var(--bct-focus-ring);outline-offset:-2px}
 `
             );

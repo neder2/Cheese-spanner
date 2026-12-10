@@ -111,3 +111,14 @@ test("1.4.6 briefly announces the replay start and end time where the date was, 
     assert.doesNotMatch(guide.summary, /\./, "the summary separates items with commas only");
     assert.doesNotMatch(guide.summary, /방송 목록 필터|내 채팅|사이트 액세스/);
 });
+
+test("1.5.1 briefly announces following sort, video brightness, chat input auto-hide, compressor max volume, and playback error reload", () => {
+    const guide = catalog.getGuide("1.5.1");
+    assert.equal(
+        guide.summary,
+        "팔로잉 채널 정렬(온라인 포함 선택), 영상 밝기 조절(기본 꺼짐), 채팅 입력창 자동 숨기기(기본 꺼짐), 컴프레서 출력 볼륨 최대 300%, 재생 오류 시 자동 새로고침, 이모티콘 표시 및 UI 개선"
+    );
+    assert.equal(guide.cards.length, 0);
+    assert.ok(Object.isFrozen(guide.cards));
+    assert.doesNotMatch(guide.summary, /\./, "the summary separates items with commas only");
+});

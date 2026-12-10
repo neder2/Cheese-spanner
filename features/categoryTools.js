@@ -346,8 +346,18 @@
         );
     }
 
+    function isContextInvalidatedError(error) {
+        return (
+            /Extension context invalidated/i.test(String(error?.message || error || "")) ||
+            (Boolean(globalThis.chrome?.runtime) &&
+                Object.hasOwn(globalThis.chrome.runtime, "id") &&
+                !globalThis.chrome.runtime.id)
+        );
+    }
+
     function categoryErrorText(error) {
         if (!error) return "";
+        if (error.code === "context-invalidated") return "확장이 새로고침되어 페이지 새로고침이 필요해요.";
         if (error.code === "limit-reached") return "카테고리는 최대 100개까지 제외 가능. 기존 항목 해제 후 재선택.";
         if (error.code === "invalid-stored-state" || error.code === "unsupported-version")
             return "제외 목록 확인 실패(기존 목록 보존됨, 다시 불러오기 가능).";
@@ -361,10 +371,16 @@
                     reject(new Error("storage-unavailable"));
                     return;
                 }
+                if (Object.hasOwn(globalThis.chrome.runtime, "id") && !globalThis.chrome.runtime.id) {
+                    reject(new Error("context-invalidated"));
+                    return;
+                }
                 chrome.runtime.sendMessage({ type: CATEGORY_MESSAGE_TYPE, version: 1, operation }, (response) => {
                     const error = chrome.runtime.lastError;
                     if (error || response == null) {
-                        reject(new Error("message-unavailable"));
+                        reject(
+                            new Error(isContextInvalidatedError(error) ? "context-invalidated" : "message-unavailable")
+                        );
                         return;
                     }
                     const state = response?.ok === true ? normalizeCategoryState(response.state) : null;
@@ -380,8 +396,8 @@
                     }
                     resolve(state);
                 });
-            } catch (_) {
-                reject(new Error("message-unavailable"));
+            } catch (error) {
+                reject(new Error(isContextInvalidatedError(error) ? "context-invalidated" : "message-unavailable"));
             }
         });
     }
@@ -926,9 +942,13 @@
                     categoryAddView.input.focus();
                 }
             });
-            root.querySelector("[data-category-store-retry]").addEventListener("click", () => {
-                if (isCategoryExclusionRoute() && categorySummaryView?.root === root && root.isConnected)
-                    readCategoryState();
+            root.querySelector("[data-category-store-retry]").addEventListener("click", (event) => {
+                if (!isCategoryExclusionRoute() || categorySummaryView?.root !== root || !root.isConnected) return;
+                if (categoryStoreError?.code === "context-invalidated") {
+                    if (event.isTrusted) location.reload();
+                    return;
+                }
+                readCategoryState();
             });
         }
         const view = categorySummaryView;
@@ -955,6 +975,10 @@
         const retry = view.root.querySelector("[data-category-store-retry]");
         retry.hidden = !categoryStoreError;
         retry.disabled = categoryStoreLoading;
+        setText(
+            retry,
+            categoryStoreError?.code === "context-invalidated" ? "페이지 새로고침" : "제외 목록 다시 불러오기"
+        );
     }
 
     function syncCategoryAdd() {
