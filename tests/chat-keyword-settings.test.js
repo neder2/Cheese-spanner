@@ -51,12 +51,12 @@ function fixture(t, { raw = {}, url = "/live/test-channel", deferWrites = false,
     };
     const area = {
         get(keys, callback) {
+            const list = keys === null || keys === undefined ? Object.keys(data) : Array.isArray(keys) ? keys : [keys];
             const result = Object.fromEntries(
-                (Array.isArray(keys) ? keys : [keys])
-                    .filter((key) => Object.hasOwn(data, key))
-                    .map((key) => [key, data[key]])
+                list.filter((key) => Object.hasOwn(data, key)).map((key) => [key, data[key]])
             );
-            if (pauseReads) reads.push(() => callback(result));
+            const isEditorRead = Array.isArray(keys) && keys.includes(WORDS) && !keys.includes(ENABLED);
+            if (pauseReads && isEditorRead) reads.push(() => callback(result));
             else setTimeout(() => callback(result), 0);
         },
     };
@@ -187,7 +187,7 @@ test("the native menu remains reachable when moderator actions wrap its trigger"
 test("multiview wrappers keep the native phrase menu reachable with or without moderator actions", async (t) => {
     for (const moderatorEnabled of [false, true]) {
         await t.test(moderatorEnabled ? "multiview and collection" : "multiview only", async (t) => {
-            const f = fixture(t, { raw: { [ENABLED]: false, [WORDS]: "" } });
+            const f = fixture(t, { raw: { [WORDS]: "" } });
             const host = f.trigger.parentElement;
             const multiview = f.document.createElement("span");
             multiview.setAttribute("data-bcmv-chat-actions", "1");
@@ -205,7 +205,7 @@ test("multiview wrappers keep the native phrase menu reachable with or without m
             await f.openPanel();
             const panel = await f.loaded();
             assert.equal(panel.getAttribute("aria-label"), "문구 숨김");
-            assert.equal(panel.querySelector("input").checked, false);
+            assert.equal(panel.querySelector('[data-field="enabled"]'), null);
             assert.equal(panel.querySelector("textarea").value, "");
             assert.equal(f.writes.length, 0, "opening the menu never changes saved options");
 
@@ -222,8 +222,8 @@ test("multiview wrappers keep the native phrase menu reachable with or without m
     }
 });
 
-test("only the real header menu gains one entry even when filtering is OFF or empty", async (t) => {
-    const f = fixture(t, { raw: { [ENABLED]: false, [WORDS]: "" } });
+test("only the real header menu gains one entry when enabled with an empty list, and omits redundant toggle", async (t) => {
+    const f = fixture(t, { raw: { [WORDS]: "" } });
     const fixed = f.document.createElement("div");
     fixed.innerHTML = '<button aria-label="더보기 메뉴" aria-haspopup="true" aria-expanded="true">⋯</button>';
     f.document.querySelector('[role="log"]').append(fixed);
@@ -237,18 +237,41 @@ test("only the real header menu gains one entry even when filtering is OFF or em
     assert.equal(f.document.querySelector(PANEL), null, "untrusted page click cannot open the editor");
     await f.openPanel();
     const panel = await f.loaded();
-    assert.equal(panel.querySelector("input").checked, false);
+    assert.equal(panel.querySelector('input[type="checkbox"]'), null);
+    assert.equal(panel.querySelectorAll(".bcct-select-wrap svg.bcct-select-chevron").length, 2);
     assert.equal(panel.querySelector("textarea").value, "");
     assert.equal(menu.querySelectorAll(ENTRY).length, 1);
     assert.equal(menu.querySelectorAll("._wrapper_11w2f_52").length, 2, "native cleanbot row stays in place");
 });
 
-test("a real save normalizes phrases and uses raw absent expectations, while a synthetic click writes nothing", async (t) => {
+test("disabling chatKeywordFilterEnabled hides the menu entry, closes an open editor, and re-enabling restores it", async (t) => {
+    const f = fixture(t, { raw: { [ENABLED]: false, [WORDS]: "숨김" }, deferWrites: true });
+    const menu = f.openMenu();
+    await new Promise((resolve) => setTimeout(resolve, 130));
+    assert.equal(menu.querySelector(ENTRY), null);
+    assert.equal(f.document.querySelector(PANEL), null);
+
+    f.emit({ [ENABLED]: true });
+    await waitForCondition(() => menu.querySelector(ENTRY));
+    await f.openPanel();
+    const panel = await f.loaded();
+    assert.equal(panel.querySelector("textarea").value, "숨김");
+    typeWords(f, "미저장 입력");
+    clickAction(f, "save");
+
+    f.emit({ [ENABLED]: false });
+    await waitForCondition(() => !menu.querySelector(ENTRY) && !f.document.querySelector(PANEL));
+    f.pending[0].resolve();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(menu.querySelector(ENTRY), null);
+    assert.equal(f.document.querySelector(PANEL), null);
+});
+
+test("a real save normalizes phrases and uses raw absent expectations without touching enabled, while a synthetic click writes nothing", async (t) => {
     const f = fixture(t);
     f.openMenu();
     await f.openPanel();
     const panel = await f.loaded();
-    assert.equal(panel.querySelector("input").checked, true);
     typeWords(f, " 금지 \nABC\nabc\n");
     panel.querySelector("textarea").value = "프로그램으로 바꾼 값";
     panel.querySelector("textarea").dispatchEvent(new f.dom.window.Event("input", { bubbles: true }));
@@ -261,8 +284,8 @@ test("a real save normalizes phrases and uses raw absent expectations, while a s
     assert.deepEqual(f.writes, [
         {
             area: "sync",
-            values: { [ENABLED]: true, [WORDS]: "금지\nABC", ...defaultConditions },
-            expected: { [ENABLED]: { absent: true }, [WORDS]: { absent: true }, ...absentConditions },
+            values: { [WORDS]: "금지\nABC", ...defaultConditions },
+            expected: { [WORDS]: { absent: true }, ...absentConditions },
         },
     ]);
     assert.equal(panel.querySelector("textarea").value, "금지\nABC");
@@ -339,23 +362,24 @@ test("external changes preserve a dirty edit and require explicit reload before 
     await f.openPanel();
     const panel = await f.loaded();
     typeWords(f, "내 입력");
-    f.emit({ [ENABLED]: false, [WORDS]: "다른 창 입력" });
+    f.emit({ [MATCH]: "exact", [WORDS]: "다른 창 입력" });
     assert.equal(panel.querySelector("textarea").value, "내 입력");
-    assert.equal(panel.querySelector("input").checked, true);
+    assert.equal(panel.querySelector('[data-field="matchMode"]').value, "contains");
     assert.equal(panel.querySelector('[data-action="save"]').disabled, true);
     clickAction(f, "save");
     assert.equal(f.writes.length, 0);
     clickAction(f, "reload");
     await f.loaded();
     assert.equal(panel.querySelector("textarea").value, "다른 창 입력");
-    assert.equal(panel.querySelector("input").checked, false);
+    assert.equal(panel.querySelector('[data-field="matchMode"]').value, "exact");
     typeWords(f, "명시 재편집");
     clickAction(f, "save");
     await waitForCondition(() => f.writes.length === 1);
     assert.deepEqual(f.writes[0].expected, {
-        [ENABLED]: { value: false },
         [WORDS]: { value: "다른 창 입력" },
-        ...absentConditions,
+        [APPLY]: { absent: true },
+        [MATCH]: { value: "exact" },
+        [EXACT]: { absent: true },
     });
 });
 

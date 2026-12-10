@@ -1,9 +1,20 @@
 /* Header channel search and device-local live notification registration. Isolated world. */
 (() => {
     const ID = "cheese-spanner-live-start-registration";
+    const CHAT_ENTRY_ID = "cheese-spanner-chat-multiview";
     const PANEL_ID = ID + "-panel";
     const STYLE_ID = ID + "-style";
-    const { CHANNELS_KEY, FAST_WAIT_KEY, MAX_CHANNELS, normalizeChannels, parseChannelId } =
+    const ENTRY_LABEL = "방송 알림";
+    // Non-bell broadcast signal icon so it stays visually distinct from Chzzk's native notification bell.
+    const ENTRY_ICON =
+        '<svg aria-hidden="true" focusable="false" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">' +
+        '<circle cx="12" cy="12" r="2.1" fill="currentColor" stroke="none"/>' +
+        '<path d="M8.3 8.3a5.2 5.2 0 0 0 0 7.4"/>' +
+        '<path d="M15.7 8.3a5.2 5.2 0 0 1 0 7.4"/>' +
+        '<path d="M5.4 5.4a9.3 9.3 0 0 0 0 13.2"/>' +
+        '<path d="M18.6 5.4a9.3 9.3 0 0 1 0 13.2"/>' +
+        "</svg>";
+    const { CHANNELS_KEY, FAST_WAIT_KEY, MAX_CHANNELS, supportsFastWait, normalizeChannels, parseChannelId } =
         globalThis.CheeseSpannerLiveStart;
     const {
         bindFeatureOptions,
@@ -41,8 +52,29 @@
     let waitVersion = 0;
     const profileCache = new Map();
     const ACTIONS = [
-        { key: "notify", label: "데스크톱 알림", kind: "set-notify", option: "liveStartNotificationsEnabled" },
-        { key: "autoOpen", label: "자동 입장", kind: "set-auto-open", option: "liveStartAutoOpenEnabled" },
+        {
+            key: "notify",
+            label: "데스크톱 알림",
+            kind: "set-notify",
+            option: "liveStartNotificationsEnabled",
+            icon:
+                '<svg class="bcls-fill" aria-hidden="true" focusable="false" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">' +
+                '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/>' +
+                '<path d="M13.73 21a2 2 0 0 1-3.46 0"/>' +
+                "</svg>",
+        },
+        {
+            key: "autoOpen",
+            label: "자동 입장",
+            kind: "set-auto-open",
+            option: "liveStartAutoOpenEnabled",
+            icon:
+                '<svg aria-hidden="true" focusable="false" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
+                '<path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/>' +
+                '<polyline points="10 17 15 12 10 7"/>' +
+                '<line x1="15" y1="12" x2="3" y2="12"/>' +
+                "</svg>",
+        },
     ];
 
     function el(tag, className, text) {
@@ -165,14 +197,14 @@
             row.avatar.append(image);
         }
     }
-    function hasEnabledAction(channel) {
-        return ACTIONS.some(({ key, option }) => channel?.[key] && options[option]);
+    function canUseFastWait(channel) {
+        return Boolean(supportsFastWait && channel?.autoOpen && options.liveStartAutoOpenEnabled);
     }
     async function toggleFastWait(target, id) {
         if (!active || panel !== target || target.path !== location.pathname || !ready || pending.has(id)) return;
         const stop = fastWait?.channelId === id;
         const saved = channels.find((item) => item.channelId === id);
-        if (!hasEnabledAction(saved) || (!stop && fastWait)) return;
+        if (!canUseFastWait(saved) || (!stop && fastWait)) return;
         const cycle = lifecycle;
         pending.add(id);
         render();
@@ -258,24 +290,26 @@
             const toggle = button("");
             toggle.dataset.channelId = channel.channelId;
             toggle.dataset.action = action.key;
-            const state = el("span", "bcls-state");
-            state.setAttribute("aria-hidden", "true");
-            toggle.append(el("span", "", action.key === "notify" ? "알림" : action.label), state);
-            toggle.title = action.label;
+            toggle.innerHTML = action.icon;
+            const actionTip = el("span", "bcls-tip", action.label);
+            actionTip.setAttribute("aria-hidden", "true");
+            toggle.append(actionTip);
             toggle.addEventListener("click", (event) => {
                 if (!event.isTrusted) return;
                 register(target, channel, action);
             });
             controls.append(toggle);
-            return { ...action, toggle, state };
+            return { ...action, toggle };
         });
         const remove = button("", "등록 해제");
         remove.innerHTML =
-            '<svg aria-hidden="true" focusable="false" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5h10M6 2.5h4M4 4.5l.5 9h7l.5-9M6.5 7v4M9.5 7v4"/></svg>';
+            '<svg aria-hidden="true" focusable="false" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4.5h10M6 2.5h4M4 4.5l.5 9h7l.5-9M6.5 7v4M9.5 7v4"/></svg>';
+        const removeTip = el("span", "bcls-tip", "등록 해제");
+        removeTip.setAttribute("aria-hidden", "true");
+        remove.append(removeTip);
         remove.className = "bcls-remove";
         remove.dataset.channelId = channel.channelId;
         remove.dataset.action = "remove";
-        remove.title = "등록 해제";
         remove.addEventListener("click", (event) => {
             if (!event.isTrusted) return;
             register(target, channel, { kind: "remove" });
@@ -285,15 +319,15 @@
         wait.dataset.action = "fastWait";
         wait.dataset.channelId = channel.channelId;
         wait.innerHTML =
-            '<svg aria-hidden="true" focusable="false" width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="m14 2-10 12h7l-1 8 10-13h-7l1-7Z"/></svg>';
-        const tip = el("span", "bcls-fast-tip", FAST_WAIT_LABEL);
+            '<svg class="bcls-fill" aria-hidden="true" focusable="false" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"><path d="m14 2-10 12h7l-1 8 10-13h-7l1-7Z"/></svg>';
+        const tip = el("span", "bcls-tip bcls-fast-tip", FAST_WAIT_LABEL);
         tip.setAttribute("aria-hidden", "true");
         wait.append(tip);
         wait.addEventListener("click", (event) => {
             if (event.isTrusted) void toggleFastWait(target, channel.channelId);
         });
         node.append(avatar, info, wait, controls, remove);
-        return { node, name, detail, actions, remove, wait, avatar, imageUrl: "" };
+        return { node, name, detail, actions, remove, wait, waitTip: tip, avatar, imageUrl: "" };
     }
     function updateRow(row, channel) {
         row.name.textContent = channel.channelName || channel.channelId;
@@ -306,7 +340,7 @@
         syncAvatar(row, normalizeChzzkImageUrl(channel.channelImageUrl) || profileCache.get(channel.channelId) || "");
         const saved = channels.find((item) => item.channelId === channel.channelId);
         const waiting = fastWait?.channelId === channel.channelId;
-        const eligible = hasEnabledAction(saved);
+        const eligible = canUseFastWait(saved);
         if ((!eligible && document.activeElement === row.wait) || (!saved && document.activeElement === row.remove))
             row.restoreFocus = true;
         row.wait.hidden = !eligible;
@@ -316,13 +350,17 @@
             "aria-disabled",
             String(!ready || pending.has(channel.channelId) || (!!fastWait && !waiting))
         );
+        row.waitTip.textContent = waiting
+            ? `${FAST_WAIT_LABEL} 해제`
+            : fastWait
+              ? "다른 채널 5초 대기 중"
+              : FAST_WAIT_LABEL;
         row.remove.hidden = !saved;
         row.remove.disabled = !ready || pending.has(channel.channelId);
         row.remove.setAttribute("aria-label", (channel.channelName || channel.channelId) + " 등록 해제");
         row.remove.setAttribute("aria-busy", String(pending.has(channel.channelId)));
         for (const action of row.actions) {
             const enabled = saved?.[action.key] === true;
-            action.state.textContent = enabled ? "켬" : "끔";
             action.toggle.disabled =
                 !ready || pending.has(channel.channelId) || (!saved && channels.length >= MAX_CHANNELS);
             action.toggle.setAttribute("aria-pressed", String(enabled));
@@ -437,7 +475,17 @@
         else render();
     }
 
+    function syncEntryState() {
+        if (!entry?.button) return;
+        const waiting = Boolean(fastWait);
+        entry.button.toggleAttribute("data-fast-wait", waiting);
+        const label = waiting ? `${ENTRY_LABEL} · 5초 빠른 대기 중` : ENTRY_LABEL;
+        if (entry.button.getAttribute("aria-label") !== label) entry.button.setAttribute("aria-label", label);
+        if (entry.tip && entry.tip.textContent !== label) entry.tip.textContent = label;
+    }
+
     function render() {
+        syncEntryState();
         const target = panel;
         if (!target) return;
         const keyword = target.input.value.trim();
@@ -714,15 +762,20 @@
         if (entry?.control !== control) {
             removeEntry();
             const node = el("span"),
-                trigger = button("방송 알림");
+                trigger = button("", ENTRY_LABEL),
+                tip = el("span", "bcls-entry-tip", ENTRY_LABEL);
+            tip.setAttribute("aria-hidden", "true");
             node.id = ID;
+            trigger.innerHTML = ENTRY_ICON;
+            trigger.append(tip);
             trigger.setAttribute("aria-haspopup", "dialog");
             trigger.setAttribute("aria-expanded", "false");
             trigger.setAttribute("aria-controls", PANEL_ID);
             trigger.addEventListener("click", openPanel);
             node.append(trigger);
-            entry = { node, button: trigger, control };
+            entry = { node, button: trigger, tip, control };
         }
+        syncEntryState();
         if (entry.node.parentElement !== control) {
             closePanel();
             control.prepend(entry.node);
@@ -760,7 +813,7 @@
         if (area !== "local") return;
         if (Object.hasOwn(changes, FAST_WAIT_KEY)) {
             waitVersion++;
-            fastWait = changes[FAST_WAIT_KEY].newValue || null;
+            fastWait = (supportsFastWait && changes[FAST_WAIT_KEY].newValue) || null;
             render();
         }
         if (!Object.hasOwn(changes, CHANNELS_KEY)) return;
@@ -775,7 +828,8 @@
         const initialWaitVersion = waitVersion;
         try {
             const data = await storageGet(chrome.storage.local, [CHANNELS_KEY, FAST_WAIT_KEY]);
-            if (active && initialWaitVersion === waitVersion) fastWait = data[FAST_WAIT_KEY] || null;
+            if (active && initialWaitVersion === waitVersion)
+                fastWait = (supportsFastWait && data[FAST_WAIT_KEY]) || null;
             if (!active || version !== loadVersion) return;
             channels = normalizeChannels(data[CHANNELS_KEY]);
             ready = true;
@@ -852,13 +906,32 @@
     // Colors, radii, the popover shadow and the bundled Pretendard face come from shared/uiTheme.js (--bct-*).
     // 2026-11-04 bundle: the in-page PiP (._type_pip_*) is fixed at z-index 20000 and covered the panel's lower rows.
     // The panel is a user-opened dialog appended to <body>, so it uses the extension's dialog layer like the other panels.
+    // 2026-12-08 header measurement: native icon buttons are 40x40 (30x30 compact) with 6px radius, and between 1220px
+    // and 950px min-width only ~70px remains between the centered search bar and the native logged-in toolbar.
     const CSS = `
-#${ID}{display:inline-flex;align-self:center;flex:none;margin-right:8px;font-family:inherit;font-size:14px;font-style:normal;font-weight:400;line-height:1.4}
-#${ID}>button,#${PANEL_ID} button{box-sizing:border-box;min-height:34px;padding:6px 12px;border:1px solid var(--bct-border-strong);border-radius:var(--bct-radius-md);background-color:var(--bct-surface-weak);color:var(--bct-text);font:inherit;font-size:14px;font-weight:600;line-height:1.4;white-space:nowrap;cursor:pointer}
-#${ID}>button{border-radius:var(--bct-radius-full);font-weight:650}
-#${ID}>button:hover,#${PANEL_ID} button:not(.bcls-remove):hover{border-color:currentColor;background-image:linear-gradient(var(--bct-hover),var(--bct-hover))}
-#${ID}>button:focus-visible,#${PANEL_ID} :is(button,input):focus-visible{outline:2px solid var(--bct-focus-ring);outline-offset:2px}
-#${ID}>button[aria-expanded="true"],#${PANEL_ID} button[aria-pressed="true"]{color:var(--bct-text);border-color:var(--bct-brand-border);background-color:var(--bct-brand-weak)}
+#${ID}{display:inline-flex;align-items:center;align-self:center;flex:none;font-family:inherit;font-size:14px;font-style:normal;font-weight:400;line-height:1.4}
+#${ID}:has(+ #${CHAT_ENTRY_ID}){margin-right:-6px}
+#${ID}:not(:has(+ #${CHAT_ENTRY_ID})):has(+ *)::after{content:"";display:block;width:1px;height:18px;margin-left:6px;background:var(--bct-border-alpha);flex:none}
+#${ID}>button{position:relative;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;padding:0;border:1px solid transparent;border-radius:var(--bct-radius-sm);background:transparent;color:var(--bct-text-cool-stronger);font:inherit;cursor:pointer}
+#${ID}>button>svg{width:26px;height:26px;flex:none;pointer-events:none}
+#${ID}>button:hover{background-color:var(--bct-hover);color:var(--bct-text)}
+#${ID}>button:focus-visible{outline:2px solid var(--bct-focus-ring);outline-offset:2px}
+#${ID}>button[aria-expanded="true"]{background-color:var(--bct-brand-weak);border-color:var(--bct-brand-border);color:var(--bct-brand-text)}
+#${ID}>button[data-fast-wait]::after{content:"";position:absolute;top:5px;right:5px;width:7px;height:7px;border-radius:50%;background:var(--bct-brand);box-shadow:0 0 0 2px var(--bct-bg);pointer-events:none}
+#${ID} .bcls-entry-tip{position:absolute;top:calc(100% + 2px);left:50%;transform:translateX(-50%);z-index:var(--bct-z-popover);display:inline-flex;justify-content:center;align-items:center;height:27px;padding:0 9px;border-radius:var(--bct-radius-sm);background:var(--bct-surface-base);color:var(--bct-text-cool-stronger);box-shadow:var(--bct-shadow);font-family:-apple-system,BlinkMacSystemFont,"Malgun Gothic","맑은 고딕",Helvetica,Arial,sans-serif;font-size:12px;font-weight:400;line-height:17px;letter-spacing:-.3px;white-space:nowrap;pointer-events:none;opacity:0;visibility:hidden}
+#${ID}>button:is(:hover,:focus-visible):not([aria-expanded="true"]) .bcls-entry-tip{opacity:1;visibility:visible}
+@media(max-width:1320px){
+    #${ID}:has(+ #${CHAT_ENTRY_ID}){margin-right:-8px}
+    #${ID}:not(:has(+ #${CHAT_ENTRY_ID})){margin-right:-8px}
+    #${ID}::after{display:none}
+    #${ID}>button{width:34px;height:34px}
+    #${ID}>button>svg{width:22px;height:22px}
+    #${ID}>button[data-fast-wait]::after{top:3px;right:3px;width:6px;height:6px}
+}
+#${PANEL_ID} button{box-sizing:border-box;min-height:34px;padding:6px 12px;border:1px solid var(--bct-border-strong);border-radius:var(--bct-radius-md);background-color:var(--bct-surface-weak);color:var(--bct-text);font:inherit;font-size:14px;font-weight:600;line-height:1.4;white-space:nowrap;cursor:pointer}
+#${PANEL_ID} button:not(.bcls-remove):not(:disabled):not([aria-disabled="true"]):hover{border-color:currentColor;background-image:linear-gradient(var(--bct-hover),var(--bct-hover))}
+#${PANEL_ID} :is(button,input):focus-visible{outline:2px solid var(--bct-focus-ring);outline-offset:2px}
+#${PANEL_ID} button[aria-pressed="true"]{color:var(--bct-text);border-color:var(--bct-brand-border);background-color:var(--bct-brand-weak)}
 #${PANEL_ID}{position:fixed;z-index:var(--bct-z-dialog);box-sizing:border-box;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-gutter:stable;padding:16px;border:1px solid var(--bct-border);border-radius:var(--bct-radius-lg);box-shadow:var(--bct-shadow);background-color:var(--bct-surface);color:var(--bct-text);font-family:var(--bct-font);font-size:14px;font-style:normal;font-weight:400;line-height:1.5}
 #${PANEL_ID} h2,#${PANEL_ID} h3,#${PANEL_ID} p{margin:0}
 #${PANEL_ID} h2{font-size:15px;font-weight:700}
@@ -878,34 +951,44 @@
 #${PANEL_ID} .bcls-search button[type="submit"]:not(:disabled):hover{background:var(--bct-brand-hover)}
 #${PANEL_ID} .bcls-list{box-sizing:content-box;list-style:none;margin:-4px;padding:4px;max-height:245px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
 /* Reserve the bolt and remove columns even when their buttons are hidden. */
-#${PANEL_ID} .bcls-row{display:grid;grid-template-columns:auto minmax(0,1fr) 28px auto 24px;grid-template-areas:"avatar info wait actions remove";align-items:center;gap:6px;padding:7px 0;border-bottom:1px solid var(--bct-border-alpha-weaker);anchor-scope:--bcls-wait-button}
+#${PANEL_ID} .bcls-row{display:grid;grid-template-columns:auto minmax(0,1fr) 28px auto 26px;grid-template-areas:"avatar info wait actions remove";align-items:center;gap:5px;padding:7px 0;border-bottom:1px solid var(--bct-border-alpha-weaker);anchor-scope:--bcls-wait-button,--bcls-notify-button,--bcls-open-button,--bcls-remove-button}
 #${PANEL_ID} .bcls-row:last-child{border-bottom:0}
-#${PANEL_ID} .bcls-actions{grid-area:actions;display:flex;align-items:center;gap:3px}
-#${PANEL_ID} .bcls-actions button{display:inline-flex;align-items:center;justify-content:center;gap:3px;min-height:28px;padding:3px 6px;border:0;border-radius:var(--bct-radius-full);font-size:12px;font-weight:600}
-#${PANEL_ID} .bcls-fast,#${PANEL_ID} .bcls-remove{display:inline-flex;align-items:center;justify-content:center;width:28px;min-height:28px;padding:0;border:0;border-radius:var(--bct-radius-full);background:transparent;color:var(--bct-text-muted)}
-#${PANEL_ID} .bcls-fast{grid-area:wait;position:relative;anchor-name:--bcls-wait-button}
-#${PANEL_ID} .bcls-fast[aria-pressed="true"]{color:var(--bct-brand-text);background:var(--bct-brand-weak)}
-#${PANEL_ID} .bcls-fast[aria-pressed="true"] svg{fill:currentColor}
-#${PANEL_ID} .bcls-fast[aria-disabled="true"]{color:var(--bct-text-dim);cursor:default}
-#${PANEL_ID} .bcls-fast-tip{position:absolute;z-index:1;inset-inline-start:calc(100% + 4px);top:50%;transform:translateY(-50%);visibility:hidden;pointer-events:none;padding:4px 8px;border-radius:var(--bct-radius-sm);background:var(--bct-text);color:var(--bct-surface);font-size:12px;font-weight:500;line-height:1.45;white-space:nowrap}
+#${PANEL_ID} .bcls-actions{grid-area:actions;display:flex;align-items:center;gap:4px}
+#${PANEL_ID} .bcls-actions button,#${PANEL_ID} .bcls-fast,#${PANEL_ID} .bcls-remove{position:relative;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;min-height:28px;padding:0;border:1px solid transparent;border-radius:var(--bct-radius-sm);background-color:var(--bct-surface-weak);color:var(--bct-text-muted);transition:background-color .12s ease,border-color .12s ease,color .12s ease,transform .09s ease}
+#${PANEL_ID} :is(.bcls-actions button,.bcls-fast,.bcls-remove):active:not(:disabled):not([aria-disabled="true"]){transform:scale(.96)}
+#${PANEL_ID} :is(.bcls-actions button,.bcls-fast):not(:disabled):not([aria-disabled="true"]):hover{border-color:var(--bct-border-strong);color:var(--bct-text)}
+#${PANEL_ID} .bcls-actions button[aria-pressed="true"],#${PANEL_ID} .bcls-fast[aria-pressed="true"]{color:var(--bct-brand-text);border-color:var(--bct-brand-border);background-color:var(--bct-brand-weak)}
+#${PANEL_ID} .bcls-actions button[aria-pressed="true"]:not(:disabled):hover,#${PANEL_ID} .bcls-fast[aria-pressed="true"]:not([aria-disabled="true"]):hover{border-color:var(--bct-brand-text);color:var(--bct-brand-text)}
+#${PANEL_ID} :is(.bcls-actions button,.bcls-fast)[aria-pressed="true"] svg.bcls-fill{fill:currentColor}
+@media(prefers-reduced-motion:reduce){#${PANEL_ID} :is(.bcls-actions button,.bcls-fast,.bcls-remove){transition:none}}
+#${PANEL_ID} .bcls-fast{grid-area:wait;background-color:transparent;anchor-name:--bcls-wait-button}
+#${PANEL_ID} .bcls-fast[aria-disabled="true"]{color:var(--bct-text-dim);opacity:.45;cursor:default}
+#${PANEL_ID} .bcls-actions button[data-action="notify"]{anchor-name:--bcls-notify-button}
+#${PANEL_ID} .bcls-actions button[data-action="autoOpen"]{anchor-name:--bcls-open-button}
+#${PANEL_ID} .bcls-remove{grid-area:remove;width:26px;background-color:transparent;color:var(--bct-text-dim);anchor-name:--bcls-remove-button}
+#${PANEL_ID} .bcls-remove:not(:disabled):hover{color:var(--bct-danger);background-color:color-mix(in srgb,var(--bct-danger) 14%,transparent)}
+#${PANEL_ID} .bcls-tip{position:absolute;z-index:1;left:50%;bottom:calc(100% + 4px);transform:translateX(-50%);visibility:hidden;pointer-events:none;padding:4px 8px;border:1px solid var(--bct-border-alpha);border-radius:var(--bct-radius-sm);background:var(--bct-surface-base);color:var(--bct-text-cool-stronger);box-shadow:var(--bct-shadow);font-size:12px;font-weight:500;line-height:1.4;white-space:nowrap}
+#${PANEL_ID} .bcls-remove .bcls-tip{left:auto;right:0;transform:none}
 @supports (anchor-scope:--bcls-wait-button) and (position-visibility:anchors-visible){
-    #${PANEL_ID} .bcls-fast-tip{position:fixed;position-anchor:--bcls-wait-button;position-visibility:anchors-visible;inset:auto;left:anchor(center);bottom:anchor(top);transform:translate(-50%,-4px)}
+    #${PANEL_ID} .bcls-tip{position:fixed;position-visibility:anchors-visible;inset:auto;left:anchor(center);bottom:anchor(top);transform:translate(-50%,-4px)}
+    #${PANEL_ID} .bcls-fast .bcls-tip{position-anchor:--bcls-wait-button}
+    #${PANEL_ID} .bcls-actions button[data-action="notify"] .bcls-tip{position-anchor:--bcls-notify-button}
+    #${PANEL_ID} .bcls-actions button[data-action="autoOpen"] .bcls-tip{position-anchor:--bcls-open-button}
+    #${PANEL_ID} .bcls-remove .bcls-tip{position-anchor:--bcls-remove-button;left:auto;right:anchor(right);transform:translateY(-4px)}
 }
-#${PANEL_ID} .bcls-fast:is(:hover,:focus-visible) .bcls-fast-tip{visibility:visible}
-#${PANEL_ID} .bcls-remove{grid-area:remove;width:24px;color:var(--bct-danger)}
-#${PANEL_ID} .bcls-remove:hover{background:var(--bct-hover)}
-#${PANEL_ID} .bcls-state{inline-size:1em;text-align:center;font-size:11px;font-weight:500}
-#${PANEL_ID} .bcls-avatar{grid-area:avatar;width:28px;height:28px;border-radius:50%;overflow:hidden;background-color:var(--bct-surface-weak)}
+#${PANEL_ID} :is(.bcls-fast,.bcls-actions button,.bcls-remove):is(:hover,:focus-visible) .bcls-tip{visibility:visible}
+#${PANEL_ID} .bcls-avatar{grid-area:avatar;width:28px;height:28px;border-radius:50%;overflow:hidden;background-color:var(--bct-surface-weak);outline:1px solid var(--bct-border-alpha-weaker);outline-offset:-1px}
 #${PANEL_ID} .bcls-avatar img{display:block;width:100%;height:100%;object-fit:cover}
 #${PANEL_ID} .bcls-info{grid-area:info;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #${PANEL_ID} .bcls-name{font-size:13px;font-weight:600}
 #${PANEL_ID} .bcls-detail:not(:empty){margin-inline-start:5px;font-size:11px;color:var(--bct-text-muted)}
 @media(max-width:320px){
     #${PANEL_ID}{padding-inline:10px}
-    #${PANEL_ID} .bcls-row{gap:3px}
+    #${PANEL_ID} .bcls-row{grid-template-columns:auto minmax(0,1fr) 26px auto 24px;gap:3px}
     #${PANEL_ID} .bcls-avatar{width:24px;height:24px}
-    #${PANEL_ID} .bcls-actions{gap:2px}
-    #${PANEL_ID} .bcls-actions button{gap:2px;padding-inline:3px}
+    #${PANEL_ID} .bcls-actions{gap:3px}
+    #${PANEL_ID} .bcls-actions button,#${PANEL_ID} .bcls-fast{width:26px;height:26px;min-height:26px}
+    #${PANEL_ID} .bcls-remove{width:24px;height:26px;min-height:26px}
 }
 #${PANEL_ID} button:disabled{opacity:.55;cursor:default}
 #${PANEL_ID} [hidden]{display:none!important}

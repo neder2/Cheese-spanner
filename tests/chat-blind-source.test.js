@@ -209,47 +209,56 @@ function revealOf(dom, id) {
     return rowOf(dom, id).querySelector(".bcct-blind-reveal");
 }
 
-test("chat navigation uses the remaining coherent render of the same native message", async (t) => {
-    const row = (id) => chatRow({ id, text: "같은 공지" });
-    const { dom, chrome } = createPageDom(row("first"), { sync: { chatToolsModeratorBoxEnabled: true } });
-    t.after(() => {
-        setOption(chrome, "chatToolsModeratorBoxEnabled", true, false);
-        closeDom(dom, chrome);
-    });
-    const native = message({
-        content: "같은 공지",
-        originalContent: "같은 공지",
-        profile: { userIdHash: "user-1", nickname: "viewer", userRoleCode: "streaming_chat_manager" },
-    });
-    attachMessage(dom, "first", native);
-    const { document } = dom.window;
-    document
-        .querySelector("[role='log']")
-        .insertAdjacentHTML(
-            "beforebegin",
-            '<header class="chat-header"><strong>채팅</strong><button type="button" aria-label="더보기 메뉴">더보기</button></header>'
-        );
-    const first = rowOf(dom, "first");
-    const visited = [];
-    first.scrollIntoView = () => visited.push("first");
-    loadPageBridge(dom);
-    loadChatTools(dom);
-    await waitForCondition(() => document.querySelector(".bcct-moderator-row"));
-    first.insertAdjacentHTML("afterend", row("second"));
-    attachMessage(dom, "second", native);
-    const second = rowOf(dom, "second");
-    second.scrollIntoView = () => visited.push("second");
-    await waitForCondition(() => second.hasAttribute("data-bcct-moderator-collected"));
-    assert.equal(document.querySelectorAll(".bcct-moderator-row").length, 1);
-    document.querySelector(".bcct-moderator-trigger").click();
-    document.querySelector(".bcct-moderator-row").click();
-    assert.equal(visited.length, 1);
-    const preferred = visited[0] === "first" ? first : second;
-    const remaining = visited[0] === "first" ? "second" : "first";
-    preferred.remove();
-    await settle();
-    document.querySelector(".bcct-moderator-row").click();
-    assert.deepEqual(visited.slice(1), [remaining]);
+test("duplicate renders of the same native message keep one record and retain binding regardless of removal order", async (t) => {
+    for (const removedId of ["first", "second"]) {
+        await t.test(`removing ${removedId} keeps the other render bound`, async (st) => {
+            const row = (id) => chatRow({ id, text: "같은 공지" });
+            const { dom, chrome } = createPageDom(row("first"), { sync: { chatToolsModeratorBoxEnabled: true } });
+            st.after(() => {
+                setOption(chrome, "chatToolsModeratorBoxEnabled", true, false);
+                closeDom(dom, chrome);
+            });
+            const native = message({
+                content: "같은 공지",
+                originalContent: "같은 공지",
+                profile: { userIdHash: "user-1", nickname: "viewer", userRoleCode: "streaming_chat_manager" },
+            });
+            attachMessage(dom, "first", native);
+            const { document } = dom.window;
+            document
+                .querySelector("[role='log']")
+                .insertAdjacentHTML(
+                    "beforebegin",
+                    '<header class="chat-header"><strong>채팅</strong><button type="button" aria-label="더보기 메뉴">더보기</button></header>'
+                );
+            const first = rowOf(dom, "first");
+            const visited = [];
+            first.scrollIntoView = () => visited.push("first");
+            loadPageBridge(dom);
+            loadChatTools(dom);
+            await waitForCondition(() => document.querySelector(".bcct-moderator-row"));
+            first.insertAdjacentHTML("afterend", row("second"));
+            attachMessage(dom, "second", native);
+            const second = rowOf(dom, "second");
+            second.scrollIntoView = () => visited.push("second");
+            await waitForCondition(() => second.hasAttribute("data-bcct-moderator-collected"));
+            assert.equal(document.querySelectorAll(".bcct-moderator-row").length, 1);
+            document.querySelector(".bcct-moderator-trigger").click();
+            document.querySelector(".bcct-moderator-row").click();
+            assert.deepEqual(visited, []);
+
+            const removed = removedId === "first" ? first : second;
+            const remaining = removedId === "first" ? second : first;
+            removed.remove();
+            await settle();
+            assert.equal(remaining.hasAttribute("data-bcct-moderator-collected"), true);
+            assert.equal(document.querySelectorAll(".bcct-moderator-row").length, 1);
+            remaining.querySelector("._nickname_o04z9_57").style.color = "rgb(11, 22, 33)";
+            await waitForCondition(
+                () => document.querySelector(".bcct-moderator-row__author").style.color === "rgb(11, 22, 33)"
+            );
+        });
+    }
 });
 
 test("a first notice rendered during channel navigation requires the destination chat client's message", async (t) => {
@@ -906,4 +915,136 @@ test("turning the blind option off cancels a pending source recheck with keyword
     assert.equal(requests, requestsAtDisable);
     assert.equal(revealOf(dom, "off"), null);
     assert.equal(rowOf(dom, "off").getAttribute("data-bcct-keyword-filtered"), null);
+});
+
+test("blind originals render verified emoticon codes as inline images and keep keyword filtering and fallbacks", async (t) => {
+    const gliveSrc = "https://ssl.pstatic.net/static/nng/glive/icon/c_57.png";
+    const phinfSrc = "https://nng-phinf.pstatic.net/glive/emoji/d_1.png";
+    const { dom, chrome } = createPageDom(
+        chatRow({ id: "direct", text: BLIND_NOTICE }) +
+            chatRow({ id: "cached", text: `미리본 <button><img alt="" src="${gliveSrc}"></button>` }) +
+            chatRow({ id: "kept-text", text: `원문유지 <button><img alt="" src="${gliveSrc}"></button>` }) +
+            chatRow({ id: "changed-text", text: `다른문장 <button><img alt="" src="${gliveSrc}"></button>` }) +
+            chatRow({ id: "untrusted", text: BLIND_NOTICE }),
+        { sync: { chatKeywordFilterEnabled: true, chatKeywordFilterWords: "숨길" } }
+    );
+    t.after(() => closeDom(dom, chrome));
+
+    attachMessage(
+        dom,
+        "direct",
+        message({
+            key: "direct",
+            status: "BLIND",
+            originalContent: "숨길 {:d_1:} 확인 {:missing:}",
+            extras: { emojis: { d_1: phinfSrc } },
+        })
+    );
+    const cachedProps = attachMessage(
+        dom,
+        "cached",
+        message({
+            key: "cached",
+            status: "NORMAL",
+            originalContent: "미리본 {:c_57:}",
+            extras: { emojis: { c_57: gliveSrc } },
+        })
+    );
+    const keptTextProps = attachMessage(
+        dom,
+        "kept-text",
+        message({
+            key: "kept-text",
+            status: "NORMAL",
+            originalContent: "원문유지 {:c_57:}",
+            extras: { emojis: { c_57: gliveSrc } },
+        })
+    );
+    const changedTextProps = attachMessage(
+        dom,
+        "changed-text",
+        message({
+            key: "changed-text",
+            status: "NORMAL",
+            originalContent: "다른문장 {:c_57:}",
+            extras: { emojis: { c_57: gliveSrc } },
+        })
+    );
+    attachMessage(
+        dom,
+        "untrusted",
+        message({
+            key: "untrusted",
+            status: "BLIND",
+            originalContent: "외부 {:bad:}",
+            extras: { emojis: { bad: "https://evil.example/bad.png" } },
+        })
+    );
+
+    loadPageBridge(dom);
+    loadChatTools(dom);
+    await waitForCondition(() => revealOf(dom, "direct") && revealOf(dom, "untrusted"));
+
+    const directReveal = revealOf(dom, "direct");
+    const directImgs = Array.from(directReveal.querySelectorAll("img.bcct-blind-reveal__emoticon"));
+    assert.equal(directImgs.length, 1);
+    assert.equal(directImgs[0].getAttribute("src"), `${phinfSrc}?type=f60_60`);
+    assert.equal(directImgs[0].getAttribute("alt"), "{:d_1:}");
+    assert.equal(directImgs[0].referrerPolicy, "no-referrer");
+    assert.equal(directReveal.textContent, "숨길  확인 {:missing:}");
+    assert.equal(rowOf(dom, "direct").getAttribute("data-bcct-keyword-filtered"), "1");
+
+    // 이미지 로딩 실패 시 원래 코드 텍스트로 폴백한다.
+    directImgs[0].dispatchEvent(new dom.window.Event("error"));
+    assert.equal(directReveal.querySelector("img"), null);
+    assert.equal(directReveal.textContent, "숨길 {:d_1:} 확인 {:missing:}");
+
+    // 비허용 호스트 URL은 거부되어 이미지로 렌더링되지 않는다.
+    const untrustedReveal = revealOf(dom, "untrusted");
+    assert.equal(untrustedReveal.querySelector("img"), null);
+    assert.equal(untrustedReveal.textContent, "외부 {:bad:}");
+
+    // 사후 블라인드로 원문과 emojis가 모두 비어도 NORMAL 때 검증·보관한 원문 이모티콘을 복구한다.
+    cachedProps.chatMessage = {
+        ...cachedProps.chatMessage,
+        status: "HIDDEN",
+        originalContent: BLIND_NOTICE,
+        extras: {},
+    };
+    rowOf(dom, "cached").querySelector("._text_1vemp_1").textContent = BLIND_NOTICE;
+
+    // 사후 블라인드에서 원문은 그대로 남고 extras.emojis만 빠져도 같은 원문의 검증된 URL을 보존한다.
+    keptTextProps.chatMessage = {
+        ...keptTextProps.chatMessage,
+        status: "HIDDEN",
+        originalContent: "원문유지 {:c_57:}",
+        extras: {},
+    };
+    rowOf(dom, "kept-text").querySelector("._text_1vemp_1").textContent = BLIND_NOTICE;
+
+    // 대조: 원문 문자열이 달라지면 이전 캐시의 이모티콘 URL을 빌려 쓰지 않는다.
+    changedTextProps.chatMessage = {
+        ...changedTextProps.chatMessage,
+        status: "HIDDEN",
+        originalContent: "바뀐원문 {:c_57:}",
+        extras: {},
+    };
+    rowOf(dom, "changed-text").querySelector("._text_1vemp_1").textContent = BLIND_NOTICE;
+
+    await waitForCondition(
+        () => revealOf(dom, "cached") && revealOf(dom, "kept-text") && revealOf(dom, "changed-text")
+    );
+    const cachedImgs = Array.from(revealOf(dom, "cached").querySelectorAll("img.bcct-blind-reveal__emoticon"));
+    assert.equal(cachedImgs.length, 1);
+    assert.equal(cachedImgs[0].getAttribute("src"), gliveSrc);
+    assert.equal(cachedImgs[0].getAttribute("alt"), "{:c_57:}");
+
+    const keptImgs = Array.from(revealOf(dom, "kept-text").querySelectorAll("img.bcct-blind-reveal__emoticon"));
+    assert.equal(keptImgs.length, 1);
+    assert.equal(keptImgs[0].getAttribute("src"), gliveSrc);
+    assert.equal(keptImgs[0].getAttribute("alt"), "{:c_57:}");
+
+    const changedReveal = revealOf(dom, "changed-text");
+    assert.equal(changedReveal.querySelector("img"), null);
+    assert.equal(changedReveal.textContent, "바뀐원문 {:c_57:}");
 });

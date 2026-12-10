@@ -346,8 +346,18 @@
         );
     }
 
+    function isContextInvalidatedError(error) {
+        return (
+            /Extension context invalidated/i.test(String(error?.message || error || "")) ||
+            (Boolean(globalThis.chrome?.runtime) &&
+                Object.hasOwn(globalThis.chrome.runtime, "id") &&
+                !globalThis.chrome.runtime.id)
+        );
+    }
+
     function categoryErrorText(error) {
         if (!error) return "";
+        if (error.code === "context-invalidated") return "확장이 새로고침되어 페이지 새로고침이 필요해요.";
         if (error.code === "limit-reached") return "카테고리는 최대 100개까지 제외 가능. 기존 항목 해제 후 재선택.";
         if (error.code === "invalid-stored-state" || error.code === "unsupported-version")
             return "제외 목록 확인 실패(기존 목록 보존됨, 다시 불러오기 가능).";
@@ -361,10 +371,16 @@
                     reject(new Error("storage-unavailable"));
                     return;
                 }
+                if (Object.hasOwn(globalThis.chrome.runtime, "id") && !globalThis.chrome.runtime.id) {
+                    reject(new Error("context-invalidated"));
+                    return;
+                }
                 chrome.runtime.sendMessage({ type: CATEGORY_MESSAGE_TYPE, version: 1, operation }, (response) => {
                     const error = chrome.runtime.lastError;
                     if (error || response == null) {
-                        reject(new Error("message-unavailable"));
+                        reject(
+                            new Error(isContextInvalidatedError(error) ? "context-invalidated" : "message-unavailable")
+                        );
                         return;
                     }
                     const state = response?.ok === true ? normalizeCategoryState(response.state) : null;
@@ -380,8 +396,8 @@
                     }
                     resolve(state);
                 });
-            } catch (_) {
-                reject(new Error("message-unavailable"));
+            } catch (error) {
+                reject(new Error(isContextInvalidatedError(error) ? "context-invalidated" : "message-unavailable"));
             }
         });
     }
@@ -926,9 +942,13 @@
                     categoryAddView.input.focus();
                 }
             });
-            root.querySelector("[data-category-store-retry]").addEventListener("click", () => {
-                if (isCategoryExclusionRoute() && categorySummaryView?.root === root && root.isConnected)
-                    readCategoryState();
+            root.querySelector("[data-category-store-retry]").addEventListener("click", (event) => {
+                if (!isCategoryExclusionRoute() || categorySummaryView?.root !== root || !root.isConnected) return;
+                if (categoryStoreError?.code === "context-invalidated") {
+                    if (event.isTrusted) location.reload();
+                    return;
+                }
+                readCategoryState();
             });
         }
         const view = categorySummaryView;
@@ -955,6 +975,10 @@
         const retry = view.root.querySelector("[data-category-store-retry]");
         retry.hidden = !categoryStoreError;
         retry.disabled = categoryStoreLoading;
+        setText(
+            retry,
+            categoryStoreError?.code === "context-invalidated" ? "페이지 새로고침" : "제외 목록 다시 불러오기"
+        );
     }
 
     function syncCategoryAdd() {
@@ -1538,7 +1562,7 @@
 #${BAR_ID} .bcgt-filter:focus-visible{outline-offset:-2px;}
 #${SEARCH_HINT_ID}{
   /* 툴바가 든 탭 줄의 상위 요소가 넘친 부분을 잘라내므로 메뉴처럼 문서에 고정 위치로 띄운다. */
-  position:fixed;top:0;left:0;z-index:2147483644;
+  position:fixed;top:0;left:0;z-index:var(--bct-z-popover);
   display:none;width:max-content;max-width:min(320px, calc(100vw - 16px));padding:6px 10px;
   border:1px solid var(--bct-border);border-radius:var(--bct-radius-md);
   background:var(--bct-surface);box-shadow:var(--bct-shadow);color:var(--bct-text-body);
@@ -1592,8 +1616,9 @@
 @keyframes bcgt-spin{to{transform:rotate(360deg);}}
 @media (prefers-reduced-motion:reduce){#${BAR_ID} .bcgt-spinner{animation:none;}}
 #${BAR_ID} .bcgt-filter-wrap{position:relative;display:inline-flex;margin-left:auto;}
-/* 접힘은 아래(▾), 메뉴가 열리면 위(▴)를 가리킨다. */
-#${BAR_ID} .bcgt-filter-caret{display:inline-block;transition:transform 120ms ease;}
+/* 접힘은 아래, 메뉴가 열리면 위를 가리킨다. */
+#${BAR_ID} .bcgt-filter-caret{display:inline-flex;align-items:center;justify-content:center;transition:transform 120ms ease;}
+#${BAR_ID} .bcgt-filter-caret svg{display:block;width:14px;height:14px;}
 #${BAR_ID}[data-menu-open="1"] .bcgt-filter-caret{transform:rotate(180deg);}
 @media (prefers-reduced-motion:reduce){#${BAR_ID} .bcgt-filter-caret{transition:none;}}
 #${BAR_ID} .bcgt-filter{
@@ -1650,7 +1675,7 @@
   overflow-y:auto;
   transform-origin:bottom right;
   box-sizing:border-box;
-  z-index:2147483644;
+  z-index:var(--bct-z-popover);
 }
 #${MENU_ID}[data-open="1"], #${CATEGORY_ADD_ID}[data-open="1"]{display:block;}
 /* 카테고리 제외의 추가 메뉴와 선택 목록은 패키지에 포함한 공통 글꼴을 쓴다. */
@@ -4752,7 +4777,7 @@
 <span class="bcgt-filter-wrap">
   <button type="button" class="bcgt-filter" aria-expanded="false" aria-controls="${MENU_ID}">
     <span class="bcgt-filter-label">필터</span>
-    <span class="bcgt-filter-caret" aria-hidden="true">▾</span>
+    <span class="bcgt-filter-caret" aria-hidden="true"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" focusable="false"><path d="M6 9l6 6 6-6"/></svg></span>
   </button>
 </span>
 `;
@@ -4798,8 +4823,9 @@
             if (!isExplicitSearch()) applyInputValue();
         });
         input.addEventListener("keydown", (e) => {
+            const composing = isComposing || e.isComposing || e.keyCode === 229;
             if (isExplicitSearch() && e.key === "Enter") {
-                if (isComposing || e.isComposing || e.keyCode === 229) {
+                if (composing) {
                     compositionEnter = true;
                     return;
                 }
@@ -4807,10 +4833,16 @@
                 e.stopPropagation();
                 if (!e.repeat && !compositionEnter) applyInputValue();
             }
-            if (e.key === "Escape" && !isComposing) {
-                input.value = isExplicitSearch() ? currentQuery : "";
-                if (isExplicitSearch()) syncDraft();
-                else applyInputValue();
+            if (e.key === "Escape" && !composing) {
+                if (isExplicitSearch()) {
+                    // Chrome clears a search input after keydown unless its default action is canceled.
+                    e.preventDefault();
+                    input.value = currentQuery;
+                    syncDraft();
+                } else {
+                    input.value = "";
+                    applyInputValue();
+                }
             }
         });
         input.addEventListener("keyup", (e) => {

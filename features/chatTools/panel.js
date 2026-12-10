@@ -1,6 +1,6 @@
 /** 운영자 패널의 DOM, 닉네임 필터, 선택·스크롤과 노출 기반 읽음 판정을 소유한다.
  * isolated world. 의존: chatTools.parser, utils.normSpace / injectStyleOnce / ensureUiTheme(선택, 공통 --bct-* 테마).
- * createPanel은 수집 기록을 render로 받고 onRead / onNavigate로 사용자 동작을 전달한다.
+ * createPanel은 수집 기록을 render로 받고 onRead로 사용자 읽음을 전달한다.
  * 원본 채팅 binding과 수집 상태를 수정하지 않으며 remove에서 observer·RAF·listener를 해제한다.
  */
 (() => {
@@ -21,6 +21,7 @@
         getVisibleText,
         roleLabel,
         resolveMutationElement,
+        renderBodyParts,
     } = namespace.parser;
     const STYLE_ID = "cheese-spanner-chat-tools-style";
 
@@ -59,6 +60,14 @@
 .bcct-blind-reveal:hover{
   opacity:1;
   text-decoration:none;
+}
+.bcct-blind-reveal__emoticon{
+  display:inline-block;
+  width:24px;
+  height:24px;
+  margin:0 1px;
+  vertical-align:middle;
+  object-fit:contain;
 }
 .bcct-moderator-panel-host{
   position:relative!important;
@@ -364,7 +373,6 @@
   box-shadow:inset 3px 0 var(--bct-brand-text);
 }
 .bcct-moderator-box__close:focus-visible,
-.bcct-moderator-row:focus-visible,
 .bcct-moderator-author:focus-visible,
 .bcct-moderator-bottom:focus-visible{
   outline:2px solid var(--bct-focus-ring);
@@ -406,6 +414,14 @@
   white-space:normal;
   word-break:break-word;
 }
+.bcct-moderator-row__emoticon{
+  display:inline-block;
+  width:22px;
+  height:22px;
+  margin:0 1px;
+  vertical-align:middle;
+  object-fit:contain;
+}
 .bcct-moderator-box__empty{
   padding:18px 12px;
   color:var(--bct-text-muted);
@@ -421,7 +437,7 @@
 }
 `;
 
-    namespace.createPanel = function createPanel({ onNavigate, onRead, onRequestSync }) {
+    namespace.createPanel = function createPanel({ onRead, onRequestSync }) {
         let chatRoot = null;
         let moderatorMessages = [];
         let showChatTimestamp = false;
@@ -450,23 +466,27 @@
         let moderatorAnchorDirty = false;
         let moderatorPanelOpen = false;
 
-        function getModeratorRenderKey(message) {
+        function getModeratorBodyKey(message) {
+            const bodyPartsKey = (Array.isArray(message.bodyParts) ? message.bodyParts : [])
+                .map((part) => (part?.type === "image" ? `i:${part.src}|${part.alt}` : `t:${part?.value}`))
+                .join("\u001e");
+            return `${String(message.text || "")}\u001f${bodyPartsKey}`;
+        }
+
+        function getModeratorRenderKey(message, bodyKey = getModeratorBodyKey(message)) {
             const badgeKey = (Array.isArray(message.badges) ? message.badges : [])
                 .map((badge) => `${badge?.src}|${badge?.alt}`)
                 .join(",");
             const timestamp = isChatTimestampEnabled() ? message.timestamp : "";
-            return [message.id, message.role, message.author, message.text, badgeKey, message.authorColor, timestamp]
+            return [message.id, message.role, message.author, bodyKey, badgeKey, message.authorColor, timestamp]
                 .map((value) => String(value || ""))
                 .join("\u001f");
         }
 
-        function buildModeratorRow(message) {
+        function buildModeratorRow(message, { includeBody = true } = {}) {
             const row = document.createElement("div");
-            row.setAttribute("role", "button");
-            row.tabIndex = 0;
             row.className = "bcct-moderator-row";
             row.setAttribute(MODERATOR_ROW_ATTR, message.id);
-            row.title = "클릭하면 원본 채팅으로 이동 · 드래그해서 복사";
 
             const meta = document.createElement("span");
             meta.className = "bcct-moderator-row__meta";
@@ -503,7 +523,7 @@
 
             const text = document.createElement("span");
             text.className = "bcct-moderator-row__text";
-            text.textContent = message.text;
+            if (includeBody) renderBodyParts(text, message.text, message.bodyParts, "bcct-moderator-row__emoticon");
 
             if (isChatTimestampEnabled() && CHAT_TIMESTAMP_VALUE_RE.test(message.timestamp || "")) {
                 const timestamp = document.createElement("span");
@@ -512,14 +532,6 @@
                 row.appendChild(timestamp);
             }
             row.append(meta, " ", text);
-            row.addEventListener("click", () => {
-                if (!hasModeratorTextSelection()) onNavigate(message.id, message.recordId);
-            });
-            row.addEventListener("keydown", (event) => {
-                if (event.key !== "Enter" && event.key !== " ") return;
-                event.preventDefault();
-                onNavigate(message.id, message.recordId);
-            });
             return row;
         }
 
@@ -673,9 +685,10 @@
             if (moderatorBottomButton.hidden !== hidden) moderatorBottomButton.hidden = hidden;
         }
 
-        function updateModeratorRowAppearance(row, message) {
-            // 백필은 본문/닉네임 텍스트 노드를 교체하지 않아 드래그 선택을 유지한다.
-            const fresh = buildModeratorRow(message);
+        function updateModeratorRowAppearance(row, message, { bodyChanged = false } = {}) {
+            // 외형만 바뀐 백필은 본문/닉네임 노드를 교체하지 않아 드래그 선택을 유지하고,
+            // 본문 정보(예: 늦게 확인된 이모티콘 bodyParts)가 바뀐 경우에만 본문을 갱신한다.
+            const fresh = buildModeratorRow(message, { includeBody: bodyChanged });
             const author = row.querySelector(".bcct-moderator-row__author");
             if (author && message.authorColor) author.style.color = message.authorColor;
             const meta = row.querySelector(".bcct-moderator-row__meta");
@@ -688,6 +701,11 @@
                         if (!node.matches?.(".bcct-moderator-row__author")) meta.insertBefore(node, author);
                     }
                 }
+            }
+            if (bodyChanged) {
+                const text = row.querySelector(".bcct-moderator-row__text");
+                const freshText = fresh.querySelector(".bcct-moderator-row__text");
+                if (text && freshText) text.replaceChildren(...freshText.childNodes);
             }
             const nextTime = fresh.querySelector(".bcct-moderator-row__time");
             const time = row.querySelector(".bcct-moderator-row__time");
@@ -740,14 +758,16 @@
                 nextNode = node.nextElementSibling;
             }
             for (const message of moderatorMessages) {
-                const key = getModeratorRenderKey(message);
+                const bodyKey = getModeratorBodyKey(message);
+                const key = getModeratorRenderKey(message, bodyKey);
                 let entry = moderatorRenderedRows.get(message.id);
                 if (!entry) {
-                    entry = { row: buildModeratorRow(message), message, key };
+                    entry = { row: buildModeratorRow(message), message, key, bodyKey };
                     moderatorRenderedRows.set(message.id, entry);
                 } else if (entry.key !== key) {
-                    updateModeratorRowAppearance(entry.row, message);
+                    updateModeratorRowAppearance(entry.row, message, { bodyChanged: entry.bodyKey !== bodyKey });
                     entry.key = key;
+                    entry.bodyKey = bodyKey;
                 }
                 entry.message = message;
                 if (message.recordId === unreadStartRecordId) placeInOrder(moderatorUnreadDivider);
@@ -1242,7 +1262,6 @@
             const list = document.createElement("div");
             list.className = "bcct-moderator-box__list";
             list.addEventListener("scroll", scheduleModeratorReadCheck, { passive: true });
-            list.addEventListener("focusin", scheduleModeratorReadCheck);
 
             moderatorUnreadDivider = document.createElement("div");
             moderatorUnreadDivider.className = "bcct-moderator-unread-divider";

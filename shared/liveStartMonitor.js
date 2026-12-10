@@ -6,6 +6,8 @@
         STATE_KEY,
         STATUS_KEY,
         FAST_WAIT_KEY,
+        FAST_MIN_CHROME_MAJOR,
+        supportsFastWait,
         API_HOST_PERMISSION,
         normalizeChannels,
         parseSnapshot,
@@ -19,11 +21,6 @@
     const FAST_ALARM = "betterchzzk:live-start-fast";
     const FAST_PERIOD = 5 / 60;
     const FAST_MAX_MS = 60 * 60 * 1000;
-    // Chrome 153 lowered the minimum repeat interval for packaged MV3 extensions.
-    // Earlier versions can report the requested scheduledTime even when they throttle delivery.
-    const FAST_MIN_CHROME_MAJOR = 153;
-    const chromeMajor = Number(globalThis.navigator?.userAgent?.match(/\b(?:Headless)?Chrome\/(\d+)\./)?.[1]);
-    const supportsFastWait = chromeMajor >= FAST_MIN_CHROME_MAJOR;
     const FAST_UNSUPPORTED =
         `5초 빠른 대기는 Chrome ${FAST_MIN_CHROME_MAJOR} 이상에서 사용할 수 있어요. 브라우저를 업데이트해 주세요. ` +
         "기본 방송 확인은 약 1분마다 계속돼요.";
@@ -185,8 +182,8 @@
         }
         const config = await readConfig();
         if (config.apiAccessMissing) throw userError(API_ACCESS_ERROR);
-        if (!config.channels.some((channel) => channel.channelId === id))
-            throw userError("이 채널의 데스크톱 알림 또는 자동 입장을 먼저 켜 주세요.");
+        if (!config.channels.some((channel) => channel.channelId === id && channel.autoOpen))
+            throw userError("이 채널의 자동 입장을 먼저 켜 주세요.");
         const wait = { channelId: id, expiresAt: Date.now() + FAST_MAX_MS, retryAt: 0 };
         await chrome.alarms.create(FAST_ALARM, {
             delayInMinutes: FAST_PERIOD,
@@ -214,8 +211,9 @@
         let failed = false;
         let index = 0;
         const wait = fastWait;
-        const regular = config.channels.filter((channel) => channel.channelId !== wait?.channelId);
-        const fastChannel = wait && config.channels.find((channel) => channel.channelId === wait.channelId);
+        const fastChannel =
+            wait && config.channels.find((channel) => channel.channelId === wait.channelId && channel.autoOpen);
+        const regular = config.channels.filter((channel) => channel.channelId !== fastChannel?.channelId);
         const fastCurrent = () => fastWait === wait && !fastCancelled && Date.now() < wait.expiresAt;
         async function check(channel, fast) {
             try {
@@ -364,7 +362,7 @@
             fastWait &&
             (resetAll ||
                 fastWait.expiresAt <= Date.now() ||
-                !config.channels.some((c) => c.channelId === fastWait.channelId))
+                !config.channels.some((c) => c.channelId === fastWait.channelId && c.autoOpen))
         )
             await clearFastWait();
         if (token !== generation) return;

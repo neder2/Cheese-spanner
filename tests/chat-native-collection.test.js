@@ -386,7 +386,7 @@ test("a normal native snapshot never attributes an old body to a newly rendered 
     ]);
 });
 
-test("remounting an earlier native message after row reuse preserves records, read state and navigation", (t) => {
+test("remounting an earlier native message after row reuse preserves records, read state and row binding", (t) => {
     const h = createModules(t);
     const original = h.root.firstElementChild;
     const firstSource = message();
@@ -418,10 +418,11 @@ test("remounting an earlier native message after row reuse preserves records, re
         Array.from(h.snapshot(), (item) => item.unread),
         [false, true]
     );
-    let scrolls = 0;
-    returned.scrollIntoView = () => scrolls++;
-    h.store.navigate(first.id, first.recordId);
-    assert.equal(scrolls, 1, "the existing record follows the newly mounted native row");
+    assert.equal(
+        h.store.boundRecordId(returned),
+        first.recordId,
+        "the existing record binds to the newly mounted native row"
+    );
     assert.doesNotMatch(JSON.stringify(h.snapshot()), /native-1|native-2|cccccccccccccccccccccccccccccccc/);
 });
 

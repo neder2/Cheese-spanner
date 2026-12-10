@@ -2288,3 +2288,41 @@ test("hiding the tab ends an injected list preview and its enlargement", async (
     assert.equal(hlsState.destroyed.length, 1);
     assert.equal(card.hasAttribute("data-bcfp-active"), false);
 });
+
+test("injected list cards keep their active marker without sidebar green border highlight", async (t) => {
+    const injected = createInjectedListPreviewDom();
+    t.after(() => injected.dom.window.close());
+    injected.dom.window.fetch = async () => ({
+        ok: true,
+        json: async () => ({ content: { livePlaybackJson: JSON.stringify({ media: [] }) } }),
+    });
+    evalFollowingPreviewTooltipScripts(injected.dom);
+    injected.document.dispatchEvent(new injected.dom.window.Event("DOMContentLoaded", { bubbles: true }));
+    await waitForAsyncCallbacks();
+
+    injected.thumb.dispatchEvent(new injected.dom.window.Event("pointerover", { bubbles: true }));
+    await waitForAsyncCallbacks();
+    assert.equal(injected.card.getAttribute("data-bcfp-active"), "1");
+    assert.equal(injected.card.matches('[data-bcfp-active="1"]:not([data-bcgt-injected="1"])'), false);
+    const injectedStyle = injected.dom.window.getComputedStyle(injected.card);
+    assert.notEqual(injectedStyle.boxShadow, "0 0 0 1px var(--bct-brand-border)");
+    assert.match(
+        injected.document.getElementById("cheese-spanner-following-preview-style")?.textContent || "",
+        /\[data-bcfp-active="1"\]:not\(\[data-bcgt-injected="1"\]\)/
+    );
+
+    const sidebar = createFollowingPreviewDom();
+    t.after(() => sidebar.dom.window.close());
+    sidebar.dom.window.fetch = async () => ({
+        ok: true,
+        json: async () => ({ content: { liveTitle: "테스트", channel: { channelName: "채널" } } }),
+    });
+    evalFollowingPreviewTooltipScripts(sidebar.dom);
+    sidebar.document.dispatchEvent(new sidebar.dom.window.Event("DOMContentLoaded", { bubbles: true }));
+    await waitForAsyncCallbacks();
+
+    sidebar.link.dispatchEvent(new sidebar.dom.window.Event("pointerover", { bubbles: true }));
+    await waitForAsyncCallbacks();
+    assert.equal(sidebar.item.getAttribute("data-bcfp-active"), "1");
+    assert.equal(sidebar.item.matches('[data-bcfp-active="1"]:not([data-bcgt-injected="1"])'), true);
+});

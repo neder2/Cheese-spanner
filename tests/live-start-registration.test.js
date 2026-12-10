@@ -25,9 +25,16 @@ const channel = (id = CHANNEL) => ({
 const searchResponse = (...items) => ({ code: 200, content: { data: items.map((channel) => ({ channel })) } });
 const header = () =>
     '<header id="header"><div class="_menu_logo_qz74s_1"></div><div class="_container_mzph5_1"><div class="_section_mzph5_8"><div class="_box_mzph5_15"><button>네이티브 버튼</button></div></div></div></header>';
-function fixture(t, { channels = [], enabled = true, visible = true, withHeader = true } = {}) {
+function fixture(
+    t,
+    { channels = [], enabled = true, autoOpenEnabled, visible = true, withHeader = true, chromeMajor = 153 } = {}
+) {
     const chrome = createFakeChrome({
-        sync: { liveStartNotificationsEnabled: enabled, liveStartButtonEnabled: visible },
+        sync: {
+            liveStartNotificationsEnabled: enabled,
+            ...(autoOpenEnabled !== undefined ? { liveStartAutoOpenEnabled: autoOpenEnabled } : {}),
+            liveStartButtonEnabled: visible,
+        },
         local: { [KEY]: channels },
     });
     const dom = new JSDOM(
@@ -40,6 +47,7 @@ function fixture(t, { channels = [], enabled = true, visible = true, withHeader 
         }
     );
     const w = dom.window;
+    Object.defineProperty(w.navigator, "userAgent", { value: `Mozilla/5.0 Chrome/${chromeMajor}.0.0.0` });
     const clickListeners = new WeakMap();
     const addListener = w.EventTarget.prototype.addEventListener;
     w.EventTarget.prototype.addEventListener = function (type, callback, ...rest) {
@@ -164,9 +172,10 @@ function fixture(t, { channels = [], enabled = true, visible = true, withHeader 
         },
     };
 }
-test("fast wait uses a trusted click on an enabled registered channel and follows worker state", async (t) => {
+test("fast wait uses a trusted click on an auto-open registered channel and follows worker state", async (t) => {
     const f = fixture(t, {
-        channels: [CHANNEL, SECOND].map((id) => ({ ...channel(id), notify: true, autoOpen: false })),
+        autoOpenEnabled: true,
+        channels: [CHANNEL, SECOND].map((id) => ({ ...channel(id), notify: true, autoOpen: true })),
     });
     await f.open();
     const key = "betterchzzk:live-start-fast-wait";
@@ -199,34 +208,60 @@ test("fast wait uses a trusted click on an enabled registered channel and follow
     assert.deepEqual(f.sent[0].channel, { channelId: CHANNEL });
     assert.equal(wait.querySelector("svg"), bolt);
     assert.match(wait.getAttribute("aria-label"), /해제/);
+    assert.equal(wait.querySelector(".bcls-fast-tip").textContent, "5초 주기 대기 해제");
+    assert.equal(otherWait.querySelector(".bcls-fast-tip").textContent, "다른 채널 5초 대기 중");
     f.trustedClick(otherWait);
     assert.equal(f.sent.length, 1);
     f.trustedClick(wait);
     await waitForCondition(() => wait.getAttribute("aria-pressed") === "false");
+    assert.equal(wait.querySelector(".bcls-fast-tip").textContent, "5초 주기 대기");
+    assert.equal(otherWait.querySelector(".bcls-fast-tip").textContent, "5초 주기 대기");
     assert.deepEqual(
         f.sent.map((msg) => msg.kind),
         ["start-wait", "stop-wait"]
     );
 });
 
-test("the fast-wait icon follows each channel's effective actions even before a stopped wait clears", async (t) => {
+test("Chrome 152 keeps channel actions available without offering a five-second wait", async (t) => {
+    const f = fixture(t, {
+        chromeMajor: 152,
+        autoOpenEnabled: true,
+        channels: [{ ...channel(), notify: true, autoOpen: true }],
+    });
+    await f.open();
+    const wait = f.action(CHANNEL, "fastWait");
+    assert.equal(wait.hidden, true);
+    f.trustedClick(wait);
+    assert.equal(f.sent.length, 0);
+    assert.equal(f.action().getAttribute("aria-pressed"), "true");
+    f.change({ "betterchzzk:live-start-fast-wait": { channelId: CHANNEL, expiresAt: Date.now() + 60000 } });
+    assert.doesNotMatch(f.panel().querySelector(".bcls-hint").textContent, /빠른 대기 중/);
+    f.trustedClick(f.action());
+    await waitForCondition(() => f.action().getAttribute("aria-pressed") === "false");
+});
+
+test("the fast-wait icon follows each channel's effective auto-open action even before a stopped wait clears", async (t) => {
     const registered = (notify, autoOpen) => ({ ...channel(), notify, autoOpen });
     const f = fixture(t, { channels: [registered(false, false)] });
     await f.open();
     const wait = f.action(CHANNEL, "fastWait");
     assert.equal(wait.hidden, true);
     f.change({ [KEY]: [registered(true, false)] });
+    assert.equal(wait.hidden, true, "desktop notification alone never offers fast wait");
+    f.change({ [KEY]: [registered(true, true)] });
+    assert.equal(wait.hidden, true, "auto-open is still disabled in the global options");
+    f.change({ liveStartAutoOpenEnabled: true }, "sync");
     assert.equal(wait.hidden, false);
     f.change({ "betterchzzk:live-start-fast-wait": { channelId: CHANNEL, expiresAt: Date.now() + 60000, retryAt: 0 } });
     wait.focus();
-    f.change({ [KEY]: [registered(false, true)] });
-    assert.equal(wait.hidden, true, "auto-open is still disabled in the global options");
+    f.change({ [KEY]: [registered(true, false)] });
+    assert.equal(wait.hidden, true, "turning off auto-open hides fast wait even while notify stays on");
     assert.equal(f.w.document.activeElement, f.action());
     f.trustedClick(wait);
     assert.equal(f.sent.length, 0);
-    f.change({ liveStartAutoOpenEnabled: true }, "sync");
+    f.change({ [KEY]: [registered(false, true)] });
     assert.equal(wait.hidden, false);
-    f.change({ [KEY]: [registered(false, false)] });
+    f.change({ liveStartAutoOpenEnabled: false }, "sync");
     assert.equal(wait.hidden, true);
     await f.search();
     assert.equal(f.action(SECOND, "fastWait").hidden, true, "an unregistered search result has no bolt");
@@ -828,14 +863,14 @@ test("the header entry and panel use the shared theme and the shared bundled Pre
     assert.match(selectedTabRule.declarations, /border-color:var\(--bct-brand-text\)/);
     assert.equal(pressed.getAttribute("aria-pressed"), "true");
     for (const [label, mark, expected] of [
-        ["default dark", () => {}, ["#1c1d1f", "#ffffff", "#c9cedc", "#ffffff", "#00ffa326", "#ffffff", "#202224"]],
+        ["default dark", () => {}, ["#1c1d1f", "#ffffff", "#c9cedc", "#00ffa3", "#00ffa326", "#9da5b6", "#202224"]],
         [
             "light",
             () => {
                 root.className = "light";
                 root.setAttribute("data-theme", "light");
             },
-            ["#ffffff", "#0e0f10", "#2e3033", "#0e0f10", "#1bb37326", "#0e0f10", "#f0f1f2"],
+            ["#ffffff", "#0e0f10", "#2e3033", "#23815a", "#1bb37326", "#4d4d4d", "#f0f1f2"],
         ],
     ]) {
         mark();
@@ -870,6 +905,53 @@ test("the open panel stacks above the native in-page PiP instead of under it", a
     // A stacking-context ancestor would cap the value, so the panel stays a direct child of <body>.
     assert.equal(f.panel().parentElement, document.body);
 });
+test("header entry renders an accessible broadcast icon button that reflects fast-wait state and compact rules", async (t) => {
+    const f = fixture(t, { channels: [{ ...channel(), notify: true, autoOpen: false }] });
+    await waitForCondition(() => f.trigger());
+    const trigger = f.trigger();
+    const svg = trigger.querySelector('svg[aria-hidden="true"]');
+    const tip = trigger.querySelector('.bcls-entry-tip[aria-hidden="true"]');
+    assert.ok(svg, "renders decorative icon svg");
+    assert.ok(svg.querySelector("circle") && svg.querySelectorAll("path").length === 4, "uses broadcast waves icon");
+    assert.ok(tip, "renders hover/focus tooltip");
+    assert.equal(trigger.getAttribute("aria-label"), "방송 알림");
+    assert.equal(tip.textContent, "방송 알림");
+    assert.equal(trigger.hasAttribute("data-fast-wait"), false);
+
+    // Fast-wait state reflects on the header button even while the panel is closed.
+    const fastKey = "betterchzzk:live-start-fast-wait";
+    f.change({ [fastKey]: { channelId: CHANNEL, expiresAt: Date.now() + 60000, retryAt: 0 } });
+    assert.equal(trigger.hasAttribute("data-fast-wait"), true);
+    assert.equal(trigger.getAttribute("aria-label"), "방송 알림 · 5초 빠른 대기 중");
+    assert.equal(tip.textContent, "방송 알림 · 5초 빠른 대기 중");
+
+    f.change({ [fastKey]: null });
+    assert.equal(trigger.hasAttribute("data-fast-wait"), false);
+    assert.equal(trigger.getAttribute("aria-label"), "방송 알림");
+    assert.equal(tip.textContent, "방송 알림");
+
+    const css = f.w.document.getElementById(ID + "-style").textContent;
+    assert.match(css, /button>svg\{width:26px;height:26px/);
+    assert.match(css, /@media\(max-width:1320px\)\{[\s\S]*width:34px;height:34px[\s\S]*width:22px;height:22px/);
+    assert.match(
+        css,
+        /\.bcls-entry-tip\{[^}]*font-family:-apple-system,BlinkMacSystemFont,"Malgun Gothic","맑은 고딕",Helvetica,Arial,sans-serif;font-size:12px;font-weight:400;line-height:17px/
+    );
+
+    await f.open();
+    const notifyToggle = f.action(CHANNEL, "notify");
+    const autoOpenToggle = f.action(CHANNEL, "autoOpen");
+    const removeButton = f.action(CHANNEL, "remove");
+    assert.ok(notifyToggle.querySelector('svg.bcls-fill[aria-hidden="true"]'));
+    assert.ok(autoOpenToggle.querySelector('svg[aria-hidden="true"]:not(.bcls-fill)'));
+    assert.ok(removeButton.querySelector('svg[aria-hidden="true"]'));
+    assert.equal(notifyToggle.querySelector('.bcls-tip[aria-hidden="true"]').textContent, "데스크톱 알림");
+    assert.equal(autoOpenToggle.querySelector('.bcls-tip[aria-hidden="true"]').textContent, "자동 입장");
+    assert.equal(removeButton.querySelector('.bcls-tip[aria-hidden="true"]').textContent, "등록 해제");
+    assert.equal(notifyToggle.querySelector(".bcls-switch"), null);
+    assert.equal(autoOpenToggle.querySelector(".bcls-switch"), null);
+});
+
 test("leaving a page after the extension reloaded cleans up without the storage API", async (t) => {
     const f = fixture(t, { channels: [{ ...channel(), notify: true }] });
     await f.open();

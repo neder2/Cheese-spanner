@@ -215,22 +215,25 @@
         )
             return null;
         const original = ownValue(message, "originalContent");
+        const normalizedOriginal = normalizeOriginal(original);
         const normalText =
             (status === NORMAL_MESSAGE_STATUS || status === "CBOTBLIND") &&
             typeof original === "string" &&
             original.length <= MAX_ORIGINAL_LENGTH
                 ? original
                 : null;
+        const normalEmojis = readNormalEmojis(message, normalText);
         return {
             key,
             user,
             time,
             status,
             nickname,
-            original: normalizeOriginal(original),
+            original: normalizedOriginal,
             ...readRoleMetadata(profile),
             normalText,
-            normalEmojis: readNormalEmojis(message, normalText),
+            normalEmojis,
+            originalEmojis: normalText !== null ? normalEmojis : readNormalEmojis(message, normalizedOriginal),
         };
     }
 
@@ -262,25 +265,80 @@
         return visible && snapshot.nickname.trim().replace(/\s+/g, " ") === visible[0];
     }
 
+    function filterEmojisForText(text, emojis) {
+        if (!text || !emojis || typeof emojis !== "object") return null;
+        const result = Object.create(null);
+        let count = 0;
+        for (const match of text.matchAll(/\{:\w+:\}/g)) {
+            const token = match[0];
+            if (!Object.prototype.hasOwnProperty.call(emojis, token) || token in result) continue;
+            result[token] = emojis[token];
+            count += 1;
+        }
+        return count ? result : null;
+    }
+
+    function matchesVisibleNormalBody(snapshot, visibleText) {
+        if (!snapshot.original) return false;
+        if (snapshot.original.replace(/\s+/g, " ") === visibleText) return true;
+        const emojis = snapshot.normalEmojis;
+        if (!emojis) return false;
+        let replaced = false;
+        const stripped = snapshot.original
+            .replace(/\{:\w+:\}/g, (token) => {
+                if (!Object.prototype.hasOwnProperty.call(emojis, token)) return token;
+                replaced = true;
+                return " ";
+            })
+            .trim()
+            .replace(/\s+/g, " ");
+        return replaced && Boolean(stripped) && stripped === visibleText;
+    }
+
+    function mergeEmojisForText(text, current, previous) {
+        const primary = filterEmojisForText(text, current);
+        if (!previous) return primary;
+        const fallback = filterEmojisForText(text, previous);
+        if (!fallback) return primary;
+        if (!primary) return fallback;
+        return Object.assign(Object.create(null), fallback, primary);
+    }
+
     function originalForReply(snapshot, path, visible) {
         if (!snapshot) return null;
         const blinded = snapshot.status !== NORMAL_MESSAGE_STATUS;
         const original = blinded ? snapshot.original : null;
-        if (!matchesVisibleAuthor(snapshot, visible) || visible[2] === false) return original;
+        if (!matchesVisibleAuthor(snapshot, visible) || visible[2] === false) {
+            return original ? { text: original, emojis: filterEmojisForText(original, snapshot.originalEmojis) } : null;
+        }
 
         if (cachedOriginalsPath !== path) {
             clearBlindOriginals();
             cachedOriginalsPath = path;
         }
         const identity = JSON.stringify([snapshot.key, snapshot.user, snapshot.time]);
+        const previous = cachedOriginals.get(identity);
         // When props lead the DOM during row reuse, the visible body may still belong to the previous message.
-        if (snapshot.original && (blinded || snapshot.original.replace(/\s+/g, " ") === visible[1])) {
+        if (snapshot.original && (blinded || matchesVisibleNormalBody(snapshot, visible[1]))) {
+            const emojis =
+                previous?.text === snapshot.original
+                    ? mergeEmojisForText(snapshot.original, snapshot.originalEmojis, previous.emojis)
+                    : filterEmojisForText(snapshot.original, snapshot.originalEmojis);
             cachedOriginals.delete(identity);
-            cachedOriginals.set(identity, snapshot.original);
+            cachedOriginals.set(identity, { text: snapshot.original, emojis });
             if (cachedOriginals.size > MAX_CACHED_ORIGINALS)
                 cachedOriginals.delete(cachedOriginals.keys().next().value);
         }
-        return blinded ? original || cachedOriginals.get(identity) || null : null;
+        if (!blinded) return null;
+        const cached = cachedOriginals.get(identity);
+        const text = original || cached?.text || null;
+        if (!text) return null;
+        const emojis = original
+            ? cached?.text === original
+                ? cached.emojis
+                : filterEmojisForText(original, snapshot.originalEmojis)
+            : filterEmojisForText(text, cached?.emojis);
+        return { text, emojis };
     }
 
     function getReactMessageValue(element, read) {
@@ -441,7 +499,8 @@
             location.pathname !== path
         )
             snapshot = null;
-        writeSource(messageContainer, SOURCE_ORIGINAL_ATTR, isLive ? originalForReply(snapshot, path, visible) : null);
+        const reply = isLive ? originalForReply(snapshot, path, visible) : null;
+        writeSource(messageContainer, SOURCE_ORIGINAL_ATTR, reply?.text || null);
         // 클린봇을 끈 행은 본문을 표시한다. 안내 화면에서는 기존 원문 복구 경계만 사용한다.
         const compareBody = snapshot?.status !== "CBOTBLIND" || (visible && !NATIVE_BLIND_NOTICES.has(visible[1]));
         const identity = snapshot && {
@@ -458,10 +517,12 @@
             normalText: compareBody ? snapshot.normalText : null,
             normalEmojis: compareBody ? snapshot.normalEmojis : null,
         };
+        if (identity && reply?.emojis) identity.originalEmojis = reply.emojis;
         if (identity && latest && visible?.[3] === true) identity.liveChannelId = channelId;
         if (identity && JSON.stringify(identity).length > MAX_SOURCE_LENGTH) {
             identity.normalText = null;
             identity.normalEmojis = null;
+            delete identity.originalEmojis;
         }
         // Even an invalid page message answers explicitly, preventing fallback to unrelated DOM text.
         writeSource(messageContainer, SOURCE_MESSAGE_ATTR, JSON.stringify(identity));

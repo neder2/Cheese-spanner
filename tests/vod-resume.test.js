@@ -3,7 +3,12 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
-const { createFakeChrome, evalRepoScript, waitForAsyncCallbacks } = require("./helpers/extension-page-fixture.js");
+const {
+    createFakeChrome,
+    dispatchTrusted,
+    evalRepoScript,
+    waitForAsyncCallbacks,
+} = require("./helpers/extension-page-fixture.js");
 
 const readFeature = (name) => fs.readFileSync(path.join(__dirname, "../features", name), "utf8");
 const RESUME_KEY = "betterchzzk:vod-chat-resume";
@@ -594,6 +599,44 @@ for (const route of ["video/123", "live/fallback"]) {
         assert.equal(f.media.switches, 2);
     });
 }
+
+test("the read-only VOD entry hint waits for the decoded track, then leaves later manual choices alone", async (t) => {
+    const f = restoreFixture(t);
+    let decoded = 720;
+    Object.defineProperty(f.video, "videoHeight", { get: () => decoded });
+    const attr = "data-cheese-spanner-vod-entry-quality";
+    const read = () => {
+        f.video.removeAttribute(attr);
+        f.video.dispatchEvent(new f.w.Event("cheese-spanner:vod-entry-quality:read", { bubbles: true }));
+        return f.video.getAttribute(attr);
+    };
+    f.chooseManually(1080);
+    assert.equal(f.request().status, "already");
+    assert.equal(read(), "switching", "a selected 1080p SDK track is still displaying the old 720p frame");
+    decoded = 1080;
+    dispatchTrusted(f.video, new f.w.Event("resize"));
+    assert.equal(read(), "1080");
+    f.chooseManually(720);
+    decoded = 720;
+    dispatchTrusted(f.video, new f.w.Event("resize"));
+    assert.equal(read(), "idle");
+    assert.equal(f.media.switches, 0);
+    f.setQualityState(false);
+    assert.equal(read(), null);
+});
+
+test("a VOD with no SDK track list eventually allows an ordinary record-button press", async (t) => {
+    const f = restoreFixture(t);
+    f.video.closest(".pzp-pc")._corePlayer.videoTracks = [];
+    const read = () => {
+        f.video.dispatchEvent(new f.w.Event("cheese-spanner:vod-entry-quality:read", { bubbles: true }));
+        return f.video.getAttribute("data-cheese-spanner-vod-entry-quality");
+    };
+    assert.equal(read(), "pending");
+    await f.advance(12000);
+    assert.equal(read(), "idle");
+    assert.equal(f.media.switches, 0);
+});
 
 test("the VOD entry apply still runs once after the startup readiness wait", async (t) => {
     const f = restoreFixture(t, { time: 0, played: 0 });

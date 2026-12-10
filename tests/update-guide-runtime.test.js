@@ -162,6 +162,7 @@ function fixture(
             );
         return response;
     }
+    const exitMs = win.CheeseSpannerUpdateGuideView.EXIT_DURATION_MS;
     return {
         win,
         doc,
@@ -175,6 +176,7 @@ function fixture(
         advance,
         flush,
         replay,
+        exitMs,
         options: (value) => {
             options = value;
             optionsListener?.(value);
@@ -288,8 +290,12 @@ test("countdown starts after approval and manual replay starts its own full coun
     assert.ok(f.doc.querySelector("[data-bcug-view]"));
     assert.equal(replayAnimation.currentTime, 19999);
     await f.advance(1);
-    assert.equal(f.doc.querySelector("[data-bcug-view]"), null);
+    const closingView = f.doc.querySelector("[data-bcug-view]");
+    assert.ok(closingView?.hasAttribute("data-bcug-closing"));
+    assert.match(f.win.getComputedStyle(closingView).animation, /\bbcug-out\b/);
     assert.equal(replayAnimation.playState, "idle");
+    await f.advance(f.exitMs);
+    assert.equal(f.doc.querySelector("[data-bcug-view]"), null);
     assert.equal(f.timers.size, 0);
 });
 
@@ -319,8 +325,10 @@ test("replay countdown starts when popup focus returns without focusing its own 
     assert.equal(animation.currentTime, 19999);
     assert.equal(f.doc.querySelector("[data-bcug-view]"), root);
     await f.advance(1);
-    assert.equal(f.doc.querySelector("[data-bcug-view]"), null);
+    assert.ok(f.doc.querySelector("[data-bcug-view]")?.hasAttribute("data-bcug-closing"));
     assert.equal(animation.playState, "idle");
+    await f.advance(f.exitMs);
+    assert.equal(f.doc.querySelector("[data-bcug-view]"), null);
     assert.equal(f.timers.size, 0);
     assert.equal(f.messages.length, 0);
 });
@@ -343,6 +351,8 @@ test("a late automatic claim cannot cancel the manual replay countdown", async (
     assert.equal(animation.currentTime, 5000);
     assert.equal(animation.playState, "running");
     await f.advance(15000);
+    assert.ok(f.doc.querySelector("[data-bcug-view]")?.hasAttribute("data-bcug-closing"));
+    await f.advance(f.exitMs);
     assert.equal(f.doc.querySelector("[data-bcug-view]"), null);
     assert.equal(f.timers.size, 0);
 });
@@ -358,6 +368,8 @@ test("animation setup failure cannot prevent automatic or replay expiry", async 
         await f.advance(19999);
         assert.ok(f.doc.querySelector(selector));
         await f.advance(1);
+        assert.ok(f.doc.querySelector(selector)?.hasAttribute("data-bcug-closing"));
+        await f.advance(f.exitMs);
         assert.equal(f.doc.querySelector(selector), null);
         assert.equal(f.timers.size, 0);
     }
@@ -416,8 +428,10 @@ test("20 seconds are accumulated only outside hover and keyboard focus, with no 
     assert.ok(f.toast());
     assert.equal(animation.currentTime, 19999);
     await f.advance(1);
-    assert.equal(f.toast(), null);
+    assert.ok(f.toast()?.hasAttribute("data-bcug-closing"));
     assert.equal(animation.playState, "idle");
+    await f.advance(f.exitMs);
+    assert.equal(f.toast(), null);
     f.focus(false);
     f.focus(true);
     await f.advance(30000);
@@ -448,8 +462,10 @@ test("switching windows preserves the notice and pauses only its remaining displ
     assert.equal(f.toast(), toast);
     assert.equal(animation.currentTime, 19999);
     await f.advance(1);
-    assert.equal(f.toast(), null);
+    assert.ok(f.toast()?.hasAttribute("data-bcug-closing"));
     assert.equal(animation.playState, "idle");
+    await f.advance(f.exitMs);
+    assert.equal(f.toast(), null);
     f.focus(false);
     f.focus(true);
     await f.advance(30000);
@@ -473,6 +489,8 @@ test("temporary tab hiding preserves the notice without counting hidden time", a
     await f.advance(12999);
     assert.equal(f.toast(), toast);
     await f.advance(1);
+    assert.ok(f.toast()?.hasAttribute("data-bcug-closing"));
+    await f.advance(f.exitMs);
     assert.equal(f.toast(), null);
 });
 
@@ -638,6 +656,9 @@ test("manual replay stays open across window and tab switches until explicitly c
     f.focus(true);
     assert.equal(f.doc.querySelector("[data-bcug-view]"), view);
     view.querySelector("button").click();
+    assert.ok(view.hasAttribute("data-bcug-closing"));
+    assert.match(f.win.getComputedStyle(view).animation, /\bbcug-out\b/);
+    await f.advance(f.exitMs);
     assert.equal(f.doc.querySelector("[data-bcug-view]"), null);
 });
 
@@ -714,7 +735,7 @@ test("OFF while claim is pending releases its reservation and manual replay stil
     await f.advance(19999);
     assert.ok(f.doc.querySelector("[data-bcug-view]"));
     await f.advance(1);
-    assert.equal(f.doc.querySelector("[data-bcug-view]"), null);
+    assert.ok(f.doc.querySelector("[data-bcug-view]")?.hasAttribute("data-bcug-closing"));
     f.route();
     assert.equal(f.doc.querySelector("[data-bcug-view]"), null);
     assert.equal(f.timers.size, 0);
@@ -788,6 +809,8 @@ test("real worker protocol consumes an upgrade once and a second document cannot
     await first.advance(19999);
     assert.ok(first.toast());
     await first.advance(1);
+    assert.ok(first.toast()?.hasAttribute("data-bcug-closing"));
+    await first.advance(first.exitMs);
     assert.equal(first.toast(), null);
 });
 
@@ -910,6 +933,8 @@ test("automatic and replayed notices request the shared CHZZK theme before inser
     assert.equal(requests.at(-1).styles, 0, "the replay requests the theme before inserting its own style");
     assert.equal(guideStyles(), 1);
     await f.advance(20000);
+    assert.ok(f.doc.querySelector("[data-bcug-view]")?.hasAttribute("data-bcug-closing"));
+    await f.advance(f.exitMs);
     assert.equal(f.doc.querySelector("[data-bcug-view]"), null);
     assert.equal(guideStyles(), 0);
 });
@@ -950,6 +975,8 @@ test("a floating mini player or PiP parks the notice without consuming it or cou
     await f.advance(14999);
     assert.equal(f.toast(), toast);
     await f.advance(1);
+    assert.ok(f.toast()?.hasAttribute("data-bcug-closing"));
+    await f.advance(f.exitMs);
     assert.equal(f.toast(), null);
     assert.deepEqual(
         f.messages.map((message) => message.action),
@@ -1019,5 +1046,36 @@ test("a floating mini player or PiP parks the notice without consuming it or cou
     await committing.advance(19999);
     assert.equal(committing.toast(), staged);
     await committing.advance(1);
+    assert.ok(committing.toast()?.hasAttribute("data-bcug-closing"));
+    await committing.advance(committing.exitMs);
     assert.equal(committing.toast(), null);
+});
+
+test("forced teardown sweeps away a closing toast immediately without leaving styles or timers", async (t) => {
+    for (const trigger of ["fullscreen", "route", "off", "replay", "miniplayer"]) {
+        await t.test(trigger, async (t) => {
+            const f = fixture(t);
+            const live = f.doc.createElement("div");
+            live.className = "chzzk_player type_live";
+            f.doc.body.append(live);
+            await f.advance(2000);
+            const toast = f.toast();
+            toast.querySelector("button").click();
+            assert.ok(toast.hasAttribute("data-bcug-closing"));
+            assert.equal(f.timers.size, 1);
+
+            if (trigger === "fullscreen") f.fullscreen(true);
+            else if (trigger === "route") f.route();
+            else if (trigger === "off") f.options({ updateGuideEnabled: false });
+            else if (trigger === "replay") assert.equal(f.replay()?.ok, true);
+            else if (trigger === "miniplayer") {
+                live.classList.add("miniplayer");
+                await f.flush();
+            }
+
+            assert.equal(f.toast(), null);
+            if (trigger === "replay") assert.ok(f.doc.querySelector("[data-bcug-view]"));
+            else assert.equal(f.timers.size, 0);
+        });
+    }
 });

@@ -142,7 +142,11 @@ function fixture(
         video.captureStream = () => {
             const tracks = [new FakeTrack("video"), new FakeTrack("audio")];
             captures.push(tracks);
-            return { getTracks: () => tracks, getVideoTracks: () => tracks.filter((track) => track.kind === "video") };
+            return {
+                getTracks: () => tracks,
+                getVideoTracks: () => tracks.filter((track) => track.kind === "video"),
+                getAudioTracks: () => tracks.filter((track) => track.kind === "audio"),
+            };
         };
     }
     prepareVideo(doc.querySelector("video"));
@@ -896,8 +900,162 @@ test("the record button streams MP4 to the download folder during recording and 
     assert.deepEqual(download.suggestions, []);
 });
 
+function captureFrames(h) {
+    const w = h.w,
+        writes = [],
+        draws = [],
+        fills = [];
+    const state = { writes, draws, fills, canceled: 0, stopped: 0 };
+    const video = h.doc.querySelector("video");
+    Object.defineProperty(video, "videoWidth", { value: 1280 });
+    Object.defineProperty(video, "videoHeight", { value: 720 });
+    w.MediaStream = class {
+        constructor(tracks) {
+            this.getTracks = () => tracks;
+        }
+    };
+    w.MediaStreamTrackProcessor = class {
+        constructor({ track, maxBufferSize }) {
+            assert.equal(track, h.captures[0][0]);
+            assert.equal(maxBufferSize, 1);
+            this.readable = new ReadableStream({
+                start(controller) {
+                    state.input = controller;
+                },
+                cancel() {
+                    state.canceled++;
+                },
+            });
+        }
+    };
+    w.MediaStreamTrackGenerator = class extends w.EventTarget {
+        constructor() {
+            super();
+            this.writable = new WritableStream({
+                write: (frame) => {
+                    writes.push(frame);
+                },
+            });
+        }
+        stop() {
+            state.stopped++;
+        }
+    };
+    w.OffscreenCanvas = class {
+        constructor(width, height) {
+            assert.deepEqual([width, height], [1280, 720]);
+        }
+        getContext() {
+            return {
+                drawImage(...args) {
+                    draws.push(args);
+                },
+                fillRect(...args) {
+                    fills.push(args);
+                },
+            };
+        }
+    };
+    w.VideoFrame = class {
+        constructor(_, timing) {
+            Object.assign(this, timing);
+            this.closed = 0;
+        }
+        close() {
+            this.closed++;
+        }
+    };
+    state.push = (width, height, timestamp) => {
+        const frame = {
+            codedWidth: width,
+            displayWidth: width,
+            codedHeight: height,
+            displayHeight: height,
+            timestamp,
+            duration: 16667,
+            closed: 0,
+            close() {
+                this.closed++;
+            },
+        };
+        state.input.enqueue(frame);
+        return frame;
+    };
+    return state;
+}
+
+test("a main VOD with entry quality off keeps one AVC1 frame size and the original audio", async (t) => {
+    const h = fixture(t, { path: "/video/123", sync: { autoQualityEnabled: false } });
+    await ready(h);
+    const frames = captureFrames(h);
+    await h.start();
+    assert.equal(h.recorders[0].options.mimeType, MP4);
+    assert.equal(h.recorders[0].stream.getTracks()[1], h.captures[0][1]);
+    const first = frames.push(1280, 720, 100);
+    await waitForCondition(() => frames.writes.length === 1);
+    assert.equal(frames.writes[0], first);
+    assert.equal(frames.draws.length, 0);
+    const square = frames.push(1080, 1080, 200);
+    await waitForCondition(() => frames.writes.length === 2);
+    assert.deepEqual(frames.fills[0], [0, 0, 1280, 720]);
+    assert.deepEqual(frames.draws[0], [square, 280, 0, 720, 720]);
+    assert.equal(frames.writes[1].timestamp, 200);
+    assert.equal(frames.writes[1].duration, 16667);
+    await waitForCondition(() => square.closed === 1 && first.closed === 1 && frames.writes[1].closed === 1);
+    h.captures[0][0].dispatchEvent(new h.w.Event("ended"));
+    await waitForCondition(() => h.downloads[0]?.done);
+    assert.equal(frames.canceled, 1);
+    assert.equal(frames.stopped, 1);
+    assert.ok(h.captures[0].every((track) => track.stopped));
+});
+
+test("fixed-size capture releases the input and generator on cancellation, failure and navigation", async (t) => {
+    for (const action of ["cancel", "encoder", "read failure", "pagehide", "route", "off"]) {
+        await t.test(action, async (t) => {
+            const h = fixture(t, { path: "/video/123", sync: { autoQualityEnabled: false } });
+            await ready(h);
+            const frames = captureFrames(h);
+            if (action === "encoder") {
+                h.w.MediaRecorder = class extends h.w.MediaRecorder {
+                    constructor() {
+                        super();
+                        throw new Error("encoder");
+                    }
+                };
+                h.click();
+            } else if (action === "cancel") {
+                h.click();
+                h.click();
+            } else {
+                await h.start();
+                if (action === "read failure") frames.input.error(new Error("track failed"));
+                if (action === "pagehide") h.w.dispatchEvent(new h.w.Event("pagehide"));
+                if (action === "route") {
+                    h.w.history.pushState({}, "", "/video/456");
+                    h.w.dispatchEvent(new h.w.Event("popstate"));
+                }
+                if (action === "off") await h.setOptions({ videoRecorderEnabled: false });
+                await waitForCondition(() => h.downloads[0]?.done);
+            }
+            await waitForCondition(() => frames.stopped === 1);
+            assert.ok(h.captures[0].every((track) => track.stopped));
+        });
+    }
+});
+
+test("unavailable adaptation APIs keep native recording and explain the fixed-quality fallback", async (t) => {
+    const h = fixture(t, { path: "/video/123", sync: { autoQualityEnabled: false } });
+    await ready(h);
+    await h.start();
+    assert.equal(h.recorders[0].options.mimeType, MP4);
+    assert.equal(h.recorders[0].stream.getTracks()[0], h.captures[0][0]);
+    assert.match(h.status().textContent, /화질을 고정/);
+    h.click();
+    await waitForCondition(() => h.downloads[0]?.done);
+});
+
 test("recording a VOD multiview tile captures and names only its own video", async (t) => {
-    const h = fixture(t, { path: "/video/123" });
+    const h = fixture(t, { path: "/video/123", sync: { autoQualityEnabled: false }, supported: [MP4] });
     await ready(h);
     let mainCaptures = 0;
     h.doc.querySelector("video").captureStream = () => {
@@ -919,6 +1077,7 @@ test("recording a VOD multiview tile captures and names only its own video", asy
     assert.equal(h.recorders.length, 0);
     h.click(button);
     await waitForCondition(() => h.recorders[0]?.state === "recording");
+    assert.equal(h.recorders[0].options.mimeType, MP4);
     assert.equal(mainCaptures, 0);
     assert.equal(h.button().disabled, true);
     assert.equal(button.getAttribute("aria-pressed"), "true");
@@ -1086,6 +1245,7 @@ test("route, source, video replacement and option off each drain and finish the 
     h.doc.querySelector("video").dispatchEvent(new h.w.Event("emptied"));
     await waitForCondition(() => h.downloads[1].done);
     assert.equal(h.text(1), "sourcetail");
+    assert.match(h.status().textContent, /영상 소스가 바뀌었어요.*중단 시점까지.*다시 눌러/);
     await h.start();
     h.recorders[2].emit("removed");
     const replacement = h.doc.createElement("video");
@@ -1105,6 +1265,175 @@ test("route, source, video replacement and option off each drain and finish the 
     assert.equal(h.doc.getElementById("cheese-spanner-video-recorder-folder-row"), null);
     assert.equal(h.doc.getElementById("cheese-spanner-video-recorder-style"), null);
     for (const tracks of h.captures) assert.ok(tracks.every((track) => track.stopped));
+});
+
+test("one trusted press waits for the VOD entry quality and verifies the new source", async (t) => {
+    for (const expected of [true, false]) {
+        await t.test(expected ? "current VOD" : "wrong VOD", async (t) => {
+            const h = fixture(t, {
+                path: "/video/111",
+                fetchMetadata: async () => ({
+                    ok: true,
+                    json: async () => ({ code: 200, content: { videoNo: 123, videoId: "current-vod" } }),
+                }),
+            });
+            await ready(h);
+            const { video, select } = reusedNativePlayer(h, "previous-vod");
+            nativeLoad(h, video, BLOB);
+            h.w.history.pushState({}, "", "/video/123");
+            h.w.dispatchEvent(new h.w.Event("popstate"));
+            select("current-vod");
+            nativeLoad(h, video, NEXT_BLOB);
+            let entry = "pending";
+            video.addEventListener("cheese-spanner:vod-entry-quality:read", () =>
+                video.setAttribute("data-cheese-spanner-vod-entry-quality", entry)
+            );
+            h.button().click();
+            assert.equal(h.captures.length, 0);
+            h.click();
+            await waitForCondition(() => h.recorderMessages().filter((m) => m.op === "source-proof").length >= 2);
+            assert.match(h.badge().textContent, /입장 화질/);
+            assert.equal(h.captures.length, 0);
+            assert.equal(h.downloads.length, 0);
+            select(expected ? "current-vod" : "different-vod");
+            nativeLoad(h, video, "blob:https://chzzk.naver.com/12345678-1234-1234-1234-123456789abc");
+            entry = "1080";
+            if (!expected) {
+                await waitForCondition(() => h.status()?.textContent.includes("현재 방송"));
+                assert.equal(h.captures.length, 0);
+                return;
+            }
+            await waitForCondition(() => h.recorders[0]?.state === "recording");
+            h.recorders[0].emit("stable");
+            h.click();
+            await waitForCondition(() => h.downloads[0]?.done);
+            assert.equal(h.captures.length, 1);
+            assert.equal(h.text(0), "stabletail");
+        });
+    }
+});
+
+test("a zero-frame click needs a recent owned VOD frame, a real entry switch and a matching replacement", async (t) => {
+    for (const scenario of [
+        "same VOD",
+        "first load",
+        "ordinary reload",
+        "ad",
+        "changed VOD",
+        "conflicting owners",
+        "wrong source",
+    ]) {
+        await t.test(scenario, async (t) => {
+            const h = fixture(t, {
+                path: "/video/123",
+                fetchMetadata: async () => ({
+                    ok: true,
+                    json: async () => ({ code: 200, content: { videoNo: 123, videoId: "authorized" } }),
+                }),
+            });
+            await ready(h);
+            const { video, select } = reusedNativePlayer(h, "authorized");
+            let entry = scenario === "ordinary reload" ? "pending" : "switching";
+            video.addEventListener("cheese-spanner:vod-entry-quality:read", () =>
+                video.setAttribute("data-cheese-spanner-vod-entry-quality", entry)
+            );
+            nativeLoad(h, video, BLOB);
+            if (scenario !== "first load") dispatchTrusted(video, new h.w.Event("playing"));
+            if (scenario === "changed VOD") {
+                h.w.history.pushState({}, "", "/video/456");
+                h.w.dispatchEvent(new h.w.Event("popstate"));
+            }
+            if (scenario === "ad") video.closest(".pzp-pc").classList.add("pzp-pc--adbreak");
+            video.testReadyState = 0;
+            dispatchTrusted(video, new h.w.Event("emptied"));
+            h.click();
+            assert.equal(h.captures.length, 0);
+            if (!["same VOD", "wrong source", "conflicting owners"].includes(scenario)) {
+                assert.match(h.status().textContent, /재생 후 녹화 버튼/);
+                assert.equal(h.w.CheeseSpanner.videoRecorder.isRecording(), false);
+                return;
+            }
+            assert.match(h.badge().textContent, /입장 화질/);
+            if (scenario === "wrong source") select("another");
+            if (scenario === "conflicting owners") {
+                const other = h.doc.createElement("video");
+                other.className = "webplayer-internal-video";
+                Object.defineProperty(other, "currentSrc", { value: NEXT_BLOB });
+                video.parentElement.append(other);
+            }
+            video.testReadyState = 4;
+            nativeLoad(h, video, NEXT_BLOB);
+            entry = "1080";
+            if (scenario !== "same VOD") {
+                await waitForCondition(() => h.status()?.textContent.includes("현재 방송"));
+                assert.equal(h.captures.length, 0);
+                return;
+            }
+            await waitForCondition(() => h.recorders[0]?.state === "recording");
+            assert.ok(h.recorderMessages().filter((message) => message.op === "source-proof").length >= 2);
+            h.click();
+            await waitForCondition(() => h.downloads[0]?.done);
+            assert.equal(h.captures.length, 1);
+        });
+    }
+});
+
+test("pending VOD capture can be canceled and an unchanged idle source can start", async (t) => {
+    for (const action of [
+        "cancel",
+        "quality choice",
+        "auto off",
+        "record off",
+        "preference",
+        "route",
+        "pagehide",
+        "timeout",
+        "idle",
+    ]) {
+        await t.test(action, async (t) => {
+            const h = fixture(t, { path: "/video/123" });
+            await ready(h);
+            const video = h.doc.querySelector("video");
+            nativeLoad(h, video, BLOB);
+            let entry = "pending";
+            video.addEventListener("cheese-spanner:vod-entry-quality:read", () =>
+                video.setAttribute("data-cheese-spanner-vod-entry-quality", entry)
+            );
+            h.click();
+            assert.equal(h.captures.length, 0);
+            if (action === "cancel") h.click();
+            if (action === "quality choice") {
+                const choice = h.doc.createElement("button");
+                choice.className = "pzp-ui-setting-quality-item";
+                video.parentElement.append(choice);
+                h.click(choice);
+            }
+            if (action === "auto off") await h.setOptions({ autoQualityEnabled: false });
+            if (action === "record off") await h.setOptions({ videoRecorderEnabled: false });
+            if (action === "preference") await h.setOptions({ autoQualityPreferred: "720p" });
+            if (action === "route") {
+                h.w.history.pushState({}, "", "/video/456");
+                h.w.dispatchEvent(new h.w.Event("popstate"));
+            }
+            if (action === "pagehide") h.w.dispatchEvent(new h.w.Event("pagehide"));
+            if (action === "timeout") {
+                const late = h.w.performance.now() + 30_000;
+                Object.defineProperty(h.w.performance, "now", { value: () => late, configurable: true });
+                await waitForCondition(() => h.status()?.textContent.includes("확인하지 못했어요"));
+            }
+            if (action === "idle") {
+                entry = "idle";
+                await waitForCondition(() => h.recorders[0]?.state === "recording");
+                h.click();
+                await waitForCondition(() => h.downloads[0]?.done);
+            } else {
+                entry = "1080";
+                await waitForCondition(() => !h.w.CheeseSpanner.videoRecorder.isRecording());
+                assert.equal(h.captures.length, 0);
+                assert.equal(h.downloads.length, 0);
+            }
+        });
+    }
 });
 
 test("leaving while recording asks for confirmation, and stopping finishes without another download", async (t) => {

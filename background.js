@@ -33,6 +33,8 @@ importScripts(
 );
 importScripts("shared/liveStart.js", "shared/liveStartMonitor.js");
 importScripts("shared/followingTitleHistory.js", "shared/followingTitleCollector.js");
+importScripts("shared/followingSort.js");
+globalThis.CheeseSpannerFollowingSort.install(chrome);
 importScripts("shared/followingFolders.js", "shared/chatMultiview.js");
 importScripts("shared/liveMultiviewPreset.js");
 importScripts("shared/followingFoldersRecovery.js");
@@ -54,6 +56,7 @@ const COMPRESSOR_TABS_KEY = "betterchzzk:audio-compressor-tabs";
 const COMPRESSOR_PREFERENCE_KEY = "betterchzzk:audio-compressor-preference";
 const COMPRESSOR_CLEANUP_KEY = "betterchzzk:audio-compressor-cleanup-pending";
 const MAX_COMPRESSOR_TABS = 128;
+const MAX_COMPRESSOR_VOLUME = (CheeseSpannerSettings.AUDIO_COMPRESSOR_MAX_VOLUME_MAX || 300) / 100;
 let compressorStateQueue = Promise.resolve();
 let compressorStartupPending = false;
 let compressorSessionGeneration = 0;
@@ -237,7 +240,10 @@ async function prepareCompressorSession() {
 
 function isCompressorState(state) {
     return (
-        typeof state?.active === "boolean" && Number.isFinite(state.volume) && state.volume >= 0 && state.volume <= 1
+        typeof state?.active === "boolean" &&
+        Number.isFinite(state.volume) &&
+        state.volume >= 0 &&
+        state.volume <= MAX_COMPRESSOR_VOLUME
     );
 }
 

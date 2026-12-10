@@ -23,7 +23,7 @@
  *   일시정지 의도를 재개 가드에 전달한다.
  * DOM 마커: id="cheese-spanner-skip-pill", id="cheese-spanner-live-fast-forward",
  *   id="cheese-spanner-skip-style"(주입 스타일), data-bctm-text-patched(라이브 엣지 버튼 패치 표시),
- *   data-bc-placement(pill 배치 모드), data-cheese-spanner-live-fast-forward.
+ *   data-bc-placement(pill 배치 모드).
  * 구조:
  *   - 상수/상태 선언, isSkipEnabled/isPillEnabled 등 기능 on/off 판정 함수.
  *   - 라이브 엣지·재생 토글·시크 제스처 버튼을 텍스트/신호로 식별하는 looksLike*, containsAnyTerm 계열.

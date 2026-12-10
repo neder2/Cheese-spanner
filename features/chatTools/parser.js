@@ -125,6 +125,7 @@
     const BODY_IMAGE_TOKEN_PREFIX = "이모티콘";
     const BODY_IMAGE_LABEL_MAX_LENGTH = 40;
     const BODY_IMAGE_FILE_STEM_RE = /^[\w-]{1,64}$/;
+    const BODY_IMAGE_MAX_COUNT = 64;
 
     const HIDDEN_NON_MESSAGE_UI_RE =
         /profile|popover|tooltip|menu|toolbar|control|action|button|dialog|nickname|author|avatar|프로필|메뉴|도구|버튼/i;
@@ -369,14 +370,120 @@
         };
     }
 
+    function normalizeBodyParts(parts) {
+        const normalized = [];
+        let hasImage = false;
+        for (const part of parts) {
+            if (part.type === "image") {
+                hasImage = true;
+                normalized.push(part);
+                continue;
+            }
+            const value = String(part.value || "").replace(/\s+/g, " ");
+            if (!value) continue;
+            const prev = normalized[normalized.length - 1];
+            if (prev?.type === "text") prev.value = `${prev.value}${value}`.replace(/\s+/g, " ");
+            else normalized.push({ type: "text", value });
+        }
+        if (!hasImage) return [];
+        while (normalized[0]?.type === "text") {
+            normalized[0].value = normalized[0].value.replace(/^\s+/, "");
+            if (normalized[0].value) break;
+            normalized.shift();
+        }
+        while (normalized[normalized.length - 1]?.type === "text") {
+            const last = normalized[normalized.length - 1];
+            last.value = last.value.replace(/\s+$/, "");
+            if (last.value) break;
+            normalized.pop();
+        }
+        return normalized;
+    }
+
+    function buildOriginalBodyParts(text, emojis) {
+        if (typeof text !== "string" || !text || !emojis || typeof emojis !== "object" || Array.isArray(emojis))
+            return [];
+        const parts = [];
+        let start = 0;
+        let imageCount = 0;
+        for (const match of text.matchAll(/\{:\w+:\}/g)) {
+            if (match.index > start) parts.push({ type: "text", value: text.slice(start, match.index) });
+            const token = match[0];
+            const src =
+                imageCount < BODY_IMAGE_MAX_COUNT && Object.hasOwn(emojis, token)
+                    ? getNativeEmojiUrl(emojis[token], true)
+                    : "";
+            if (src) {
+                parts.push({ type: "image", src, alt: token });
+                imageCount += 1;
+            } else {
+                parts.push({ type: "text", value: token });
+            }
+            start = match.index + token.length;
+        }
+        if (start < text.length) parts.push({ type: "text", value: text.slice(start) });
+        return normalizeBodyParts(parts);
+    }
+
+    function renderBodyParts(container, text, bodyParts, imgClass) {
+        const validParts = Array.isArray(bodyParts) ? bodyParts : [];
+        const hasImage = validParts.some((part) => part?.type === "image" && Boolean(getNativeEmojiUrl(part.src)));
+        if (!hasImage) {
+            if (
+                container.childNodes.length !== 1 ||
+                container.firstChild?.nodeType !== Node.TEXT_NODE ||
+                container.textContent !== text
+            ) {
+                container.textContent = text;
+            }
+            return false;
+        }
+        const doc = container.ownerDocument;
+        const fragment = doc.createDocumentFragment();
+        for (const part of validParts) {
+            if (part?.type === "image") {
+                const src = getNativeEmojiUrl(part.src);
+                const alt = normSpace(part.alt || "") || `[${BODY_IMAGE_TOKEN_PREFIX}]`;
+                if (src) {
+                    const img = doc.createElement("img");
+                    img.className = imgClass;
+                    img.referrerPolicy = "no-referrer";
+                    img.src = src;
+                    img.alt = alt;
+                    img.draggable = false;
+                    img.addEventListener(
+                        "error",
+                        () => {
+                            if (img.isConnected) img.replaceWith(doc.createTextNode(alt));
+                        },
+                        { once: true }
+                    );
+                    fragment.appendChild(img);
+                    continue;
+                }
+                fragment.appendChild(doc.createTextNode(alt));
+                continue;
+            }
+            if (part?.type === "text" && part.value) {
+                fragment.appendChild(doc.createTextNode(part.value));
+            }
+        }
+        container.replaceChildren(fragment);
+        return true;
+    }
+
     function collectText(
         node,
         out,
         { includeHidden = false, boundary = null, context = null, images = false, imageSink = null } = {}
     ) {
         if (node.nodeType === Node.TEXT_NODE) {
-            out.push(node.nodeValue || "");
-            imageSink?.keys.push(node.nodeValue || "");
+            const value = node.nodeValue || "";
+            out.push(value);
+            if (imageSink) {
+                imageSink.keys.push(value);
+                imageSink.parts.push({ type: "text", value });
+            }
             return;
         }
         if (node.nodeType !== Node.ELEMENT_NODE) return;
@@ -391,6 +498,14 @@
                 if (imageSink) {
                     imageSink.keys.push(` ${token.key} `);
                     if (token.pending) imageSink.pending = true;
+                    const src =
+                        imageSink.imageCount < BODY_IMAGE_MAX_COUNT ? getNativeEmojiUrl(getAttr(el, "src")) : "";
+                    if (src) {
+                        imageSink.parts.push({ type: "image", src, alt: token.text });
+                        imageSink.imageCount += 1;
+                    } else {
+                        imageSink.parts.push({ type: "text", value: ` ${token.text} ` });
+                    }
                 }
             }
             return;
@@ -402,17 +517,18 @@
 
     // 본문 후보 전용: 보이는 텍스트와 본문 이미지 토큰을 DOM 순서대로 합친다.
     // 닉네임·역할·숨은 원문 판정은 이미지가 섞이지 않는 getVisibleText를 계속 쓴다.
-    // 이미지가 없으면 key는 text와 같다.
+    // 이미지가 없으면 key는 text와 같고 bodyParts는 빈 배열이다.
     function getMessageText(el, context = null) {
-        if (!(el instanceof Element)) return { text: "", key: "", pendingImage: false };
+        if (!(el instanceof Element)) return { text: "", key: "", pendingImage: false, bodyParts: [] };
         if (context?.messageTextCache?.has(el)) return context.messageTextCache.get(el);
         const chunks = [];
-        const imageSink = { keys: [], pending: false };
+        const imageSink = { keys: [], parts: [], imageCount: 0, pending: false };
         collectText(el, chunks, { boundary: el, context, images: true, imageSink });
         const result = {
             text: normSpace(chunks.join(" ")),
             key: normSpace(imageSink.keys.join(" ")),
             pendingImage: imageSink.pending,
+            bodyParts: normalizeBodyParts(imageSink.parts),
         };
         context?.messageTextCache?.set(el, result);
         return result;
@@ -459,7 +575,7 @@
             return !isHiddenWithin(el, row, context);
         });
         let bestEl = null;
-        let best = { text: "", key: "", pendingImage: false };
+        let best = { text: "", key: "", pendingImage: false, bodyParts: [] };
 
         for (const el of candidates) {
             const message = getMessageText(el, context);
@@ -469,7 +585,13 @@
             }
         }
 
-        return { el: bestEl, text: best.text, textKey: best.key, pendingImage: best.pendingImage };
+        return {
+            el: bestEl,
+            text: best.text,
+            textKey: best.key,
+            pendingImage: best.pendingImage,
+            bodyParts: best.bodyParts,
+        };
     }
 
     function pickAuthorTarget(row, context = null) {
@@ -797,6 +919,16 @@
             : url.href;
     }
 
+    function isValidEmojiMap(emojis) {
+        if (emojis === undefined || emojis === null) return true;
+        if (typeof emojis !== "object" || Array.isArray(emojis)) return false;
+        const entries = Object.entries(emojis);
+        return (
+            entries.length <= BODY_IMAGE_MAX_COUNT &&
+            entries.every(([token, src]) => /^\{:\w+:\}$/.test(token) && Boolean(getNativeEmojiUrl(src)))
+        );
+    }
+
     function isValidPageMetadata(message) {
         for (const field of ["roleState", "verifiedState"]) {
             if (message[field] !== undefined && !PAGE_METADATA_STATES.has(message[field])) return false;
@@ -818,14 +950,7 @@
             (typeof message.normalText !== "string" || message.normalText.length > 2000)
         )
             return false;
-        const emojis = message.normalEmojis;
-        if (emojis === undefined || emojis === null) return true;
-        if (typeof emojis !== "object" || Array.isArray(emojis)) return false;
-        const entries = Object.entries(emojis);
-        return (
-            entries.length <= 64 &&
-            entries.every(([token, src]) => /^\{:\w+:\}$/.test(token) && Boolean(getNativeEmojiUrl(src)))
-        );
+        return isValidEmojiMap(message.normalEmojis) && isValidEmojiMap(message.originalEmojis);
     }
 
     function hasNativeMessageStructure(container) {
@@ -909,7 +1034,12 @@
             )
                 return { message: null };
             const original = normSpace((container.getAttribute(PAGE_ORIGINAL_ATTR) || "").slice(0, 2000));
-            return { message, original: isBlindNoticeText(original) ? "" : original };
+            const cleanOriginal = isBlindNoticeText(original) ? "" : original;
+            return {
+                message,
+                original: cleanOriginal,
+                originalEmojis: cleanOriginal && message.originalEmojis ? message.originalEmojis : null,
+            };
         } catch (_) {
             return { message: null };
         } finally {
@@ -1229,6 +1359,7 @@
             verifiedMarkType,
             text,
             textKey,
+            bodyParts: textTarget.text ? textTarget.bodyParts : [],
             hasPendingBodyImage: Boolean(textTarget.text && textTarget.pendingImage),
             isBlind,
             hiddenText,
@@ -1271,6 +1402,8 @@
         roleLabel,
         resolveMutationElement,
         getTopLevelMutationElements,
+        buildOriginalBodyParts,
+        renderBodyParts,
         parseChatRow,
     });
 })();

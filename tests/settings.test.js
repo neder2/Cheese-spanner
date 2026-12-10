@@ -31,6 +31,8 @@ const expectedDefaults = {
     playerZoomShortcutKey: "alt",
     ambientEnabled: false,
     ambientIntensity: 60,
+    videoBrightnessEnabled: false,
+    videoBrightnessLevel: 100,
     hideLiveBadgeEnabled: false,
     playerClipHidden: false,
     playerPipHidden: false,
@@ -40,6 +42,7 @@ const expectedDefaults = {
     videoRecorderFolder: "",
     liveStartTimeEnabled: false,
     offlineLiveReloadEnabled: true,
+    playbackErrorReloadEnabled: true,
     audioCompressorEnabled: false,
     audioCompressorThreshold: -24,
     audioCompressorKnee: 30,
@@ -47,6 +50,7 @@ const expectedDefaults = {
     audioCompressorAttack: 0.003,
     audioCompressorRelease: 0.25,
     audioCompressorMakeupGain: 1,
+    audioCompressorMaxVolume: 100,
     vodBroadcastClockEnabled: true,
     timeMachineLagLabelEnabled: true,
     streamInfoEnabled: true,
@@ -80,6 +84,7 @@ const expectedDefaults = {
     chatDonationMessagesHidden: false,
     chatNicknameHidden: false,
     chatWelcomeMessageRemovalEnabled: false,
+    chatInputAutoHideEnabled: false,
     chatKeywordFilterEnabled: true,
     chatKeywordFilterWords: "",
     chatKeywordFilterApplyMode: "all",
@@ -218,6 +223,7 @@ test("feature count keys are derived from feature toggles only", () => {
         "volumeTooltipEnabled",
         "playerZoomEnabled",
         "ambientEnabled",
+        "videoBrightnessEnabled",
         "hideLiveBadgeEnabled",
         "playerClipHidden",
         "playerPipHidden",
@@ -225,6 +231,7 @@ test("feature count keys are derived from feature toggles only", () => {
         "videoRecorderEnabled",
         "liveStartTimeEnabled",
         "offlineLiveReloadEnabled",
+        "playbackErrorReloadEnabled",
         "audioCompressorEnabled",
         "vodBroadcastClockEnabled",
         "timeMachineLagLabelEnabled",
@@ -250,6 +257,7 @@ test("feature count keys are derived from feature toggles only", () => {
         "chatDonationMessagesHidden",
         "chatNicknameHidden",
         "chatWelcomeMessageRemovalEnabled",
+        "chatInputAutoHideEnabled",
         "chatKeywordFilterEnabled",
         "chatToolsShowBlindEnabled",
         "chatToolsModeratorBoxEnabled",
@@ -756,4 +764,27 @@ test("chat phrases normalize literal lines without broadening oversized input", 
     assert.equal(settings.normalizeOptions({ chatKeywordFilterWords: largest }).chatKeywordFilterWords, largest);
     assert.ok(Buffer.byteLength(JSON.stringify({ chatKeywordFilterWords: largest }), "utf8") < 8192);
     assert.equal(settings.normalizeOptions({ chatKeywordFilterWords: " \n\r\n" }).chatKeywordFilterWords, "");
+});
+
+test("video brightness, compressor max volume and chat input auto-hide normalize declared ranges", () => {
+    assert.equal(settings.normalizeOptions().videoBrightnessEnabled, false);
+    assert.equal(settings.normalizeOptions().videoBrightnessLevel, 100);
+    assert.equal(settings.normalizeOptions({ videoBrightnessLevel: "135" }).videoBrightnessLevel, 135);
+    assert.equal(settings.normalizeOptions({ videoBrightnessLevel: 20 }).videoBrightnessLevel, 50);
+    assert.equal(settings.normalizeOptions({ videoBrightnessLevel: 999 }).videoBrightnessLevel, 200);
+    assert.equal(settings.normalizeOptions({ videoBrightnessLevel: "bad" }).videoBrightnessLevel, 100);
+
+    assert.equal(settings.normalizeOptions().audioCompressorMaxVolume, 100);
+    for (const valid of [100, 150, 200, 250, 300, "200"]) {
+        assert.equal(
+            settings.normalizeOptions({ audioCompressorMaxVolume: valid }).audioCompressorMaxVolume,
+            Number(valid)
+        );
+    }
+    assert.equal(settings.normalizeOptions({ audioCompressorMaxVolume: 50 }).audioCompressorMaxVolume, 100);
+    assert.equal(settings.normalizeOptions({ audioCompressorMaxVolume: 500 }).audioCompressorMaxVolume, 300);
+    assert.equal(settings.normalizeOptions({ audioCompressorMaxVolume: 130 }).audioCompressorMaxVolume, 150);
+
+    assert.equal(settings.normalizeOptions().chatInputAutoHideEnabled, false);
+    assert.equal(settings.normalizeOptions({ chatInputAutoHideEnabled: true }).chatInputAutoHideEnabled, true);
 });

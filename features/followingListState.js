@@ -55,6 +55,7 @@
     // The folder module uses the same native button. A remembered collapse wins on entry;
     // explicitly opening a folder can reveal its rows for this view without saving a new native choice.
     CheeseSpanner.followingListState = Object.freeze({
+        nativeListReadPhase,
         canExpandForFolder(retry) {
             if (!loaded || nativeReads?.busy()) {
                 retryFolderExpansion = retry;

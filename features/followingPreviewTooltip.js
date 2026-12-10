@@ -453,7 +453,7 @@
 #${TOOLTIP_ID}[data-state="error"] .bcfp-title{
   color:var(--bct-text-muted);
 }
-[${ACTIVE_ATTR}="1"]{
+[${ACTIVE_ATTR}="1"]:not([${CATEGORY_INJECTED_ATTR}="1"]){
   background-color:var(--bct-brand-weak) !important;
   border-radius:var(--bct-radius-sm);
   box-shadow:0 0 0 1px var(--bct-brand-border);

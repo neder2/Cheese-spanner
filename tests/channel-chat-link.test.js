@@ -131,6 +131,18 @@ test("SPA channel changes reject stale clicks and wait for the matching native c
     assert.equal(document.getElementById(LINK_ID).getAttribute("href"), `/live/${CHANNEL_B}`);
 });
 
+test("channel chat link lets the copied native tab class control text color instead of overriding it", async (t) => {
+    const { dom, document } = createPage(t);
+    const nativeStyle = document.createElement("style");
+    nativeStyle.textContent = ".native-tab { color: rgb(105, 113, 131); }";
+    document.head.appendChild(nativeStyle);
+    await waitFor(() => document.getElementById(LINK_ID));
+    const link = document.getElementById(LINK_ID);
+    const about = document.getElementById("about");
+    assert.equal(dom.window.getComputedStyle(link).color, dom.window.getComputedStyle(about).color);
+    assert.equal(dom.window.getComputedStyle(link).color, "rgb(105, 113, 131)");
+});
+
 test("live/chat and unrelated routes never receive a channel link even with matching markup", async (t) => {
     for (const route of ["/following", `/live/${CHANNEL_A}`, `/live/${CHANNEL_A}/chat`, "/video/123", "/%zz/about"]) {
         const { document } = createPage(t, { route });

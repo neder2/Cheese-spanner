@@ -489,6 +489,31 @@ test("fast wait expires, cancels on browser restart or loss of rules, and ignore
     assert.equal(m.alarms.size, 0);
 });
 
+test("fast wait requires active auto-open and clears when auto-open turns off while notifications stay active", async () => {
+    const m = monitor({ local: { [CHANNELS]: [{ ...rule(), notify: true, autoOpen: false }] } });
+    await flush();
+    const rejected = await m.send("start-wait", { channelId: CHANNEL });
+    assert.equal(rejected.ok, false);
+    assert.match(rejected.error, /자동 입장/);
+    assert.equal(m.alarms.has(FAST_ALARM), false);
+
+    await m.rules([{ ...rule(), notify: true, autoOpen: true }]);
+    assert.equal((await m.send("start-wait", { channelId: CHANNEL })).ok, true);
+    assert.equal(m.alarms.has(FAST_ALARM), true);
+
+    await m.rules([{ ...rule(), notify: true, autoOpen: false }]);
+    assert.equal(m.local[FAST_WAIT], null);
+    assert.equal(m.alarms.has(FAST_ALARM), false);
+    assert.equal(m.alarms.get(ALARM).periodInMinutes, 1);
+
+    await m.rules([{ ...rule(), notify: true, autoOpen: true }]);
+    assert.equal((await m.send("start-wait", { channelId: CHANNEL })).ok, true);
+    await m.options({ liveStartAutoOpenEnabled: false });
+    assert.equal(m.local[FAST_WAIT], null);
+    assert.equal(m.alarms.has(FAST_ALARM), false);
+    assert.equal(m.alarms.get(ALARM).periodInMinutes, 1);
+});
+
 test("fast wait on an already processed broadcast ends quietly", async () => {
     const m = monitor();
     m.setResponse(snapshot(11, true));

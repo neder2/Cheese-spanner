@@ -31,6 +31,12 @@
     const PANEL_ID = ID + "-panel";
     const STYLE_ID = ID + "-style";
     const LIVE_START_ENTRY_ID = "cheese-spanner-live-start-registration";
+    const ENTRY_LABEL = "채팅 멀티뷰";
+    const ENTRY_ICON_PATHS = Object.freeze([
+        "M9.5 8.5V6.2a2.2 2.2 0 0 1 2.2-2.2h6.8a2.2 2.2 0 0 1 2.2 2.2v5.1a2.2 2.2 0 0 1-2.2 2.2h-.9v2.3l-2.6-2.3h-.5",
+        "M5.2 8.8h7.6a2.2 2.2 0 0 1 2.2 2.2v4.6a2.2 2.2 0 0 1-2.2 2.2H8.8L5.6 20.2v-2.4h-.4A2.2 2.2 0 0 1 3 15.6V11a2.2 2.2 0 0 1 2.2-2.2Z",
+        "M6.4 13.3h5.2",
+    ]);
     const KEY = model.STORAGE_KEY;
     // features/chatTools.js가 독립 채팅 경로(2026-09-08 확인)에서도 첫 채팅 루트 후보로 쓰는 네이티브 로그 역할이에요.
     const NATIVE_CHAT_SELECTOR = '[role="log"]';
@@ -209,6 +215,19 @@
             const path = document.createElementNS(SVG_NS, "path");
             path.setAttribute("d", d);
             if (filled) path.setAttribute("class", "bccmv-icon-fill");
+            svg.append(path);
+        }
+        return svg;
+    }
+    function entryIcon() {
+        const svg = document.createElementNS(SVG_NS, "svg");
+        svg.setAttribute("viewBox", "0 0 24 24");
+        svg.setAttribute("aria-hidden", "true");
+        svg.setAttribute("focusable", "false");
+        svg.setAttribute("class", "bccmv-entry-icon");
+        for (const d of ENTRY_ICON_PATHS) {
+            const path = document.createElementNS(SVG_NS, "path");
+            path.setAttribute("d", d);
             svg.append(path);
         }
         return svg;
@@ -427,6 +446,17 @@
         if (!event.isTrusted) return;
         openPanel();
     }
+    function syncEntryState() {
+        if (!entry?.button) return;
+        const open = !!panel;
+        const total = open && ready ? config.channels.length : 0;
+        entry.button.setAttribute("aria-expanded", String(open));
+        if (total > 0) entry.button.setAttribute("data-count", String(total));
+        else entry.button.removeAttribute("data-count");
+        const label = total > 0 ? `${ENTRY_LABEL} (${total}/${model.MAX_CHANNELS})` : ENTRY_LABEL;
+        if (entry.button.getAttribute("aria-label") !== label) entry.button.setAttribute("aria-label", label);
+        if (entry.tip && entry.tip.textContent !== label) entry.tip.textContent = label;
+    }
     function syncEntry() {
         syncFrame = 0;
         if (!active) return;
@@ -438,15 +468,19 @@
         if (entry?.control !== control) {
             removeEntry();
             const node = el("span"),
-                trigger = button("채팅 멀티뷰");
+                trigger = button("", ENTRY_LABEL),
+                tip = el("span", "bccmv-entry-tip", ENTRY_LABEL);
+            tip.setAttribute("aria-hidden", "true");
             node.id = ID;
             trigger.setAttribute("aria-expanded", String(!!panel));
             trigger.setAttribute("aria-controls", PANEL_ID);
+            trigger.append(entryIcon(), tip);
             trigger.addEventListener("click", onEntryClick);
             trigger.addEventListener("keydown", onPanelKeydown);
             node.append(trigger);
-            entry = { node, button: trigger, control };
+            entry = { node, button: trigger, tip, control };
         }
+        syncEntryState();
         if (entry.node.parentElement !== control) {
             // 방송 알림 버튼이 있으면 그 뒤에 두어 두 확장 버튼의 순서를 로드 순서와 무관하게 유지해요.
             const liveStart = Array.from(control.children).find((child) => child.id === LIVE_START_ENTRY_ID);
@@ -1756,11 +1790,11 @@
         window.removeEventListener("dragend", onDocumentDragEnd, true);
         window.removeEventListener("drop", onDocumentDragEnd);
         window.removeEventListener("pointerdown", onDocumentDragEnd, true);
-        entry?.button.setAttribute("aria-expanded", "false");
+        syncEntryState();
         if (restoreFocus && entry?.button.isConnected) entry.button.focus();
     }
     function render() {
-        entry?.button.setAttribute("aria-expanded", String(!!panel));
+        syncEntryState();
         const target = panel;
         if (!target) return;
         const total = config.channels.length;
@@ -1892,11 +1926,23 @@
     function css() {
         return `
 #${ID},#${PANEL_ID}{--bccmv-surface:var(--bct-surface);--bccmv-weak:var(--bct-surface-weak);--bccmv-base:var(--bct-surface-base);--bccmv-bg:var(--bct-bg);--bccmv-text:var(--bct-text);--bccmv-strong:var(--bct-text-body);--bccmv-muted:var(--bct-text-muted);--bccmv-faint:var(--bct-text-dim);--bccmv-brand:var(--bct-brand-text);--bccmv-brand-fill:var(--bct-brand);--bccmv-brand-soft:var(--bct-brand-weak);--bccmv-on-brand:var(--bct-on-brand);--bccmv-brand-hover:var(--bct-brand-hover);--bccmv-line:var(--bct-border-alpha-weaker);--bccmv-line-strong:var(--bct-border-alpha);--bccmv-hover:var(--bct-hover);--bccmv-shadow:var(--bct-shadow);--bccmv-live:var(--bct-status-live);--bccmv-border:var(--bct-border-strong)}
-#${ID}{display:inline-flex;align-self:center;flex:none;margin-right:8px;font-family:inherit;font-size:14px;line-height:1.4}
-#${ID}>button{box-sizing:border-box;min-height:34px;margin:0;padding:6px 12px;border:1px solid var(--bccmv-border);border-radius:var(--bct-radius-full);background:var(--bccmv-weak);color:var(--bccmv-text);font:inherit;font-size:14px;font-weight:650;line-height:1.4;white-space:nowrap;cursor:pointer}
-#${ID}>button:hover{border-color:currentColor}
+#${ID}{display:inline-flex;align-items:center;align-self:center;flex:none;font-family:inherit;font-size:14px;line-height:1.4}
+#${ID}:has(+ *)::after{content:"";display:block;width:1px;height:18px;margin-left:6px;background:var(--bccmv-line-strong);flex:none}
+#${ID}>button{position:relative;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;width:40px;height:40px;margin:0;padding:0;border:1px solid transparent;border-radius:var(--bct-radius-sm);background:transparent;color:var(--bct-text-cool-stronger);font:inherit;cursor:pointer}
+#${ID} .bccmv-entry-icon{width:26px;height:26px;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linecap:round;stroke-linejoin:round;flex:none;pointer-events:none}
+#${ID}>button:hover{background:var(--bccmv-hover);color:var(--bccmv-text)}
 #${ID}>button:focus-visible{outline:2px solid var(--bct-focus-ring);outline-offset:2px}
-#${ID}>button[aria-expanded="true"]{background:var(--bccmv-brand-soft);border-color:var(--bct-brand-border);color:var(--bct-text)}
+#${ID}>button[aria-expanded="true"]{background:var(--bccmv-brand-soft);border-color:var(--bct-brand-border);color:var(--bccmv-brand)}
+#${ID}>button[data-count]::after{content:attr(data-count);position:absolute;top:2px;right:1px;box-sizing:border-box;min-width:16px;height:16px;padding:0 3px;border:1.5px solid var(--bccmv-bg);border-radius:var(--bct-radius-full);background:var(--bccmv-brand-fill);color:var(--bccmv-on-brand);font-size:10px;font-weight:800;line-height:13px;text-align:center;font-variant-numeric:tabular-nums;pointer-events:none}
+#${ID} .bccmv-entry-tip{position:absolute;top:calc(100% + 2px);left:50%;transform:translateX(-50%);z-index:var(--bct-z-popover);display:inline-flex;justify-content:center;align-items:center;height:27px;padding:0 9px;border-radius:var(--bct-radius-sm);background:var(--bccmv-base);color:var(--bct-text-cool-stronger);box-shadow:var(--bccmv-shadow),0 0 0 1px var(--bccmv-line);font-family:-apple-system,BlinkMacSystemFont,"Malgun Gothic","맑은 고딕",Helvetica,Arial,sans-serif;font-size:12px;font-weight:400;line-height:17px;letter-spacing:-.3px;white-space:nowrap;pointer-events:none;opacity:0;visibility:hidden}
+#${ID}>button:is(:hover,:focus-visible):not([aria-expanded="true"]) .bccmv-entry-tip{opacity:1;visibility:visible}
+@media(max-width:1320px){
+#${ID}{margin-right:-8px}
+#${ID}::after{display:none}
+#${ID}>button{width:34px;height:34px}
+#${ID} .bccmv-entry-icon{width:22px;height:22px}
+#${ID}>button[data-count]::after{top:0;right:0;min-width:14px;height:14px;font-size:9px;line-height:11px}
+}
 #${PANEL_ID}{position:fixed;left:${PANEL_MARGIN}px;top:${PANEL_MARGIN + BAR_SPACE}px;z-index:var(--bct-z-popover);box-sizing:border-box;display:flex;flex-direction:column;gap:4px;max-width:calc(100vw - ${PANEL_MARGIN * 2}px);max-height:calc(100vh - ${PANEL_MARGIN * 2 + BAR_SPACE}px);padding:4px;border:0;border-radius:var(--bct-radius-lg);box-shadow:var(--bccmv-shadow),0 0 0 1px var(--bccmv-line);background:var(--bccmv-surface);color:var(--bccmv-text);font:13px/1.5 var(--bct-font);text-align:left;--bccmv-warn:var(--bct-warning)}
 #${PANEL_ID} *{box-sizing:border-box}
 #${PANEL_ID} :is(h2,p,ol,ul){margin:0}

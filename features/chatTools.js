@@ -42,6 +42,7 @@
         clearPageOriginalCache,
         resolveMutationElement,
         getTopLevelMutationElements,
+        renderBodyParts,
     } = namespace.parser;
     const WELCOME_MESSAGE_STYLE_ID = "cheese-spanner-chat-welcome-message-style";
 
@@ -169,9 +170,6 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
 
     const scheduleSync = createThrottledDomSync(syncChatTools, CHAT_SYNC_THROTTLE_MS);
     const panel = namespace.createPanel({
-        onNavigate: (id, recordId) => {
-            if (isCurrentChatRoot(chatRoot) && routePath === location.pathname) store.navigate(id, recordId);
-        },
         onRead: (ids) => store.markRead(ids),
         onRequestSync: scheduleSync,
     });
@@ -186,7 +184,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         collect: collectModeratorMessage,
         cacheOriginal: cacheOriginalMessageText,
         pageMessageIdentity,
-        originalText: lookupCachedOriginalText,
+        originalContent: lookupCachedOriginalContent,
         removeHighlight: removeModeratorHighlight,
         collectedRow: getCollectedModeratorRow,
         noteMutation: bumpRowMutationRevision,
@@ -266,7 +264,8 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     function syncKeywordFilter(row, parsed) {
         // A fallback row-wide text includes nicknames and controls; only a recognized body is filterable.
         const body = parsed.textEl instanceof Element && parsed.textEl !== row ? parsed.textEl : null;
-        const revealed = isBlindRevealEnabled() ? row.querySelector(".bcct-blind-reveal")?.textContent : "";
+        const revealEl = isBlindRevealEnabled() ? row.querySelector(".bcct-blind-reveal") : null;
+        const revealed = revealEl ? revealEl.getAttribute("data-bcct-reveal-text") || revealEl.textContent : "";
         // Use the current collection role, not a stale collected marker or whether the panel is enabled.
         const hidden =
             parsed.nativeCoherent !== false && !parsed.role && !!body && matchesKeyword(revealed || parsed.text);
@@ -490,9 +489,13 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         if (!sameNotice && pending) forgetBlindNotice(row);
 
         // A present page message must validate; it cannot borrow an unrelated DOM original.
-        const original = source
-            ? lookupCachedOriginalText(row, parsed, source)
-            : parsed.hiddenText || lookupCachedOriginalText(row, parsed);
+        const resolved = source
+            ? lookupCachedOriginalContent(row, parsed, source)
+            : parsed.hiddenText
+              ? { text: parsed.hiddenText, bodyParts: [] }
+              : lookupCachedOriginalContent(row, parsed);
+        const original = resolved.text;
+        const originalParts = resolved.bodyParts;
         if (!original) {
             // 원문을 모르면 치지직의 블라인드 문구를 그대로 둔다.
             removeBlindReveal(row);
@@ -520,7 +523,15 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
             reveal.className = "bcct-blind-reveal";
             reveal.title = "블라인드 메시지 원문";
         }
-        if (reveal.textContent !== original) reveal.textContent = original;
+        const revealKey = `${original}\u001f${originalParts
+            .map((part) => (part.type === "image" ? `i:${part.src}|${part.alt}` : `t:${part.value}`))
+            .join("\u001e")}`;
+        if (reveal.getAttribute("data-bcct-reveal-key") !== revealKey) {
+            const hasImages = renderBodyParts(reveal, original, originalParts, "bcct-blind-reveal__emoticon");
+            reveal.setAttribute("data-bcct-reveal-key", revealKey);
+            if (hasImages) reveal.setAttribute("data-bcct-reveal-text", original);
+            else reveal.removeAttribute("data-bcct-reveal-text");
+        }
 
         // React 가 className 을 재설정해도 data 속성은 살아남는다 (재렌더 깜빡임 방지).
         target.setAttribute(BLIND_MASKED_ATTR, "1");

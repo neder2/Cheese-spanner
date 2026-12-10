@@ -446,8 +446,626 @@ function evalSidebarScripts(dom) {
     evalRepoScript(dom, "shared", "selectors.js");
     evalRepoScript(dom, "content.js");
     evalRepoScript(dom, "shared", "uiTheme.js");
+    evalRepoScript(dom, "shared", "followingSort.js");
+    evalRepoScript(dom, "features", "followingSort.js");
     evalRepoScript(dom, "features", "sidebarCustomization.js");
 }
+
+function installSortHarness(dom, initial = {}) {
+    const chrome = dom.window.chrome;
+    const local = createStorageArea(initial, chrome.runtime);
+    const session = createStorageArea({}, chrome.runtime);
+    chrome.storage.local = local;
+    chrome.storage.session = session;
+    const writeLocal = local.set.bind(local);
+    local.set = (values, callback) =>
+        writeLocal(values, () => {
+            if (chrome.runtime.lastError) {
+                callback?.();
+                return;
+            }
+            const changes = Object.fromEntries(Object.entries(values).map(([key, newValue]) => [key, { newValue }]));
+            for (const listener of chrome.testState.storageChangeListeners) listener(changes, "local");
+            callback?.();
+        });
+    const sender = { id: "sort-test", frameId: 0, tab: { id: 1 }, url: "https://chzzk.naver.com/lives" };
+    let handler;
+    chrome.runtime.id = sender.id;
+    chrome.runtime.onMessage = {
+        addListener(fn) {
+            handler = fn;
+        },
+    };
+    chrome.runtime.sendMessage = (message, from = sender) => new Promise((resolve) => handler(message, from, resolve));
+    evalSidebarScripts(dom);
+    dom.window.CheeseSpannerFollowingSort.install(chrome);
+    return { local, session, send: chrome.runtime.sendMessage };
+}
+
+function sortChoice(document, label) {
+    return Array.from(document.querySelectorAll('#cheese-spanner-following-sort-menu [role="menuitemradio"]')).find(
+        (button) => button.textContent === label
+    );
+}
+
+function sortIncludeLiveToggle(document) {
+    return document.querySelector('#cheese-spanner-following-sort-menu [role="menuitemcheckbox"]');
+}
+
+test("most watched ranks offline channels by local unique time, updates on deletion, and keeps live, pin and tie order", async (t) => {
+    const ids = "abcdef12".split("").map((c) => c.repeat(32));
+    const dom = createSidebarDom(createFakeChrome({ [STORAGE_KEY]: [ids[2]], liveWatchHistoryEnabled: false }));
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const list = document.getElementById("followingList");
+    list.innerHTML = ids
+        .map((id, i) => `<li><a href="/${i < 2 ? "live/" : ""}${id}"><span class="name_text">동명 채널</span></a></li>`)
+        .join("");
+    const historyKey = "betterChzzkLiveWatchHistory";
+    const modeKey = "cheese-spanner:following-sort";
+    const start = Date.UTC(2026, 0, 1);
+    function session(from, to) {
+        const enteredAt = start + from * 1000,
+            leftAt = start + to * 1000;
+        return { enteredAt, leftAt, watchedSeconds: to - from, watchedRanges: [{ startAt: enteredAt, endAt: leftAt }] };
+    }
+    const history = {
+        entries: {
+            live: { id: "live:1", channelId: ids[1], watchedSeconds: 9999 },
+            d1: {
+                id: "live:2",
+                channelId: ids[3],
+                watchedSeconds: 260,
+                sessionDetails: [session(0, 120), session(60, 180)],
+            },
+            d2: { id: "live:3", channelId: ids[3], watchedSeconds: 120, sessionDetails: [session(120, 240)] },
+            e: { id: "live:4", channelId: ids[4], watchedSeconds: 270 },
+            f: { id: "live:5", channelId: ids[5], watchedSeconds: 260 },
+            unknown: { id: "live:6", channelName: "동명 채널", watchedSeconds: 9999 },
+        },
+    };
+    const { local } = installSortHarness(dom, { [historyKey]: history });
+    const reads = [];
+    const get = local.get.bind(local);
+    local.get = (keys, callback) => {
+        reads.push(...[keys].flat());
+        get(keys, callback);
+    };
+    const requests = [];
+    dom.window.fetch = async (url) => {
+        requests.push(url);
+        throw Error("unexpected request");
+    };
+    const title = document.querySelector("#followingSection strong");
+    const ranks = () =>
+        Array.from(list.children)
+            .sort(
+                (a, b) =>
+                    Number(a.style.getPropertyValue("--bcsf-sort-rank")) -
+                    Number(b.style.getPropertyValue("--bcsf-sort-rank"))
+            )
+            .map((row) => row.querySelector("a").getAttribute("href").split("/").at(-1));
+    await waitForCondition(() => title.hasAttribute("data-bcsf-sort-title"));
+    dispatchClick(dom, title);
+    assert.ok(!reads.includes(historyKey));
+    dispatchClick(dom, sortChoice(document, "내가 많이 본 순"));
+    await waitForCondition(() => ranks()[3] === ids[4]);
+    assert.equal(list.getAttribute("data-bcsf-sort"), "watched");
+    assert.deepEqual(ranks(), [ids[0], ids[1], ids[2], ids[4], ids[3], ids[5], ids[6], ids[7]]);
+    assert.equal(dom.window.CheeseSpanner.utils.getChannelWatchSecondsById(history).get(ids[3]), 260);
+    assert.equal(reads.filter((key) => key === historyKey).length, 1);
+    assert.deepEqual(local.data[historyKey], history);
+    const updated = { entries: [{ id: "live:new", channelId: ids[7], watchedSeconds: 500 }] };
+    await new Promise((resolve) => local.set({ [historyKey]: updated }, resolve));
+    await waitForCondition(() => ranks()[3] === ids[7]);
+    await new Promise((resolve) => local.set({ [historyKey]: undefined }, resolve));
+    await waitForCondition(() => ranks().join() === ids.join());
+    assert.deepEqual(requests, []);
+    assert.deepEqual(Object.keys(local.data).sort(), [historyKey, modeKey].sort());
+    assert.ok(!reads.includes("cheese-spanner:following-close-dates"));
+});
+
+test("restoring most watched ignores an older history read that completes after a newer record change", async (t) => {
+    const dom = createSidebarDom(createFakeChrome({ followingPinEnabled: false }));
+    t.after(() => dom.window.close());
+    const ids = ["a", "b", "c"].map((c) => c.repeat(32));
+    const list = dom.window.document.getElementById("followingList");
+    list.innerHTML = ids.map((id) => `<li><a href="/${id}">채널</a></li>`).join("");
+    const key = "betterChzzkLiveWatchHistory";
+    const { local } = installSortHarness(dom, { "cheese-spanner:following-sort": "watched" });
+    let finishOldRead;
+    const get = local.get.bind(local);
+    local.get = (keys, callback) => {
+        if (keys === key)
+            finishOldRead = () =>
+                callback({ [key]: { entries: [{ id: "live:old", channelId: ids[1], watchedSeconds: 1000 }] } });
+        else get(keys, callback);
+    };
+    const rank = (i) => list.children[i].style.getPropertyValue("--bcsf-sort-rank");
+    await waitForCondition(() => finishOldRead);
+    await new Promise((resolve) =>
+        local.set({ [key]: { entries: [{ id: "live:new", channelId: ids[2], watchedSeconds: 90 }] } }, resolve)
+    );
+    await waitForCondition(() => rank(2) === "0");
+    finishOldRead();
+    await waitForSync();
+    assert.equal(rank(2), "0");
+    assert.equal(rank(1), "2");
+});
+
+test("sidebar title selects recent ends on demand and restores the native order with pins disabled", async (t) => {
+    const dom = createSidebarDom(createFakeChrome({ followingPinEnabled: false }));
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const list = document.getElementById("followingList");
+    const ids = ["a", "b", "c", "d"].map((c) => c.repeat(32));
+    list.innerHTML = ids
+        .map((id, i) => `<li><a href="/${i === 0 ? "live/" : ""}${id}"><span class="name_text">${i}</span></a></li>`)
+        .join("");
+    const requested = [];
+    dom.window.fetch = async (url, init) => {
+        const id = new URL(url).pathname.split("/")[4];
+        requested.push(id);
+        assert.equal(init.credentials, "omit");
+        return {
+            ok: true,
+            json: async () => ({
+                code: 200,
+                content: {
+                    channel: { channelId: id },
+                    status: "CLOSE",
+                    closeDate: id === ids[3] ? null : `2026-01-0${ids.indexOf(id) + 1} 12:00:00`,
+                },
+            }),
+        };
+    };
+    const { local } = installSortHarness(dom);
+    const title = document.querySelector("#followingSection strong");
+    const menu = () => document.getElementById("cheese-spanner-following-sort-menu");
+    await waitForCondition(() => title.getAttribute("role") === "button");
+    assert.equal(title.tabIndex, 0);
+    dispatchClick(dom, title);
+    assert.equal(menu().querySelector('[aria-checked="true"]').textContent, "치지직 기본순");
+    untrustedClick(dom, sortChoice(document, "최근 방송 종료순"));
+    assert.deepEqual(requested, []);
+    assert.equal(local.data["cheese-spanner:following-sort"], undefined);
+    local.state.failNextSet = true;
+    dispatchClick(dom, sortChoice(document, "최근 방송 종료순"));
+    await waitForCondition(() => menu()?.querySelector('[role="status"]'));
+    assert.deepEqual(requested, []);
+    assert.equal(local.data["cheese-spanner:following-sort"], undefined);
+    dispatchClick(dom, sortChoice(document, "최근 방송 종료순"));
+    await waitForCondition(() => Number(list.children[2].style.getPropertyValue("--bcsf-sort-rank")) === 1);
+    assert.deepEqual(requested.sort(), ids.slice(1));
+    assert.equal(list.children[3].style.getPropertyValue("--bcsf-sort-rank"), "3");
+    assert.equal(list.children[0].style.getPropertyValue("--bcsf-sort-rank"), "0");
+    assert.deepEqual(
+        Array.from(list.children, (r) => r.querySelector("a").getAttribute("href")),
+        ids.map((id, i) => "/" + (i === 0 ? "live/" : "") + id)
+    );
+    dispatchClick(dom, title);
+    dispatchClick(dom, menu().querySelector("button"));
+    await waitForCondition(() => !list.hasAttribute("data-bcsf-sort") && !list.querySelector("[data-bcsf-row]"));
+    assert.equal(requested.length, 3);
+    dispatchTrusted(title, new dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    assert.equal(document.activeElement.textContent, "치지직 기본순");
+    document.activeElement.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    assert.equal(menu(), null);
+    assert.equal(document.activeElement, title);
+});
+
+test("closed-date cache coalesces tabs, revalidates live transitions and session gaps, and rejects unrelated responses", async (t) => {
+    const dom = createSidebarDom(createFakeChrome());
+    t.after(() => dom.window.close());
+    const a = "a".repeat(32),
+        b = "b".repeat(32);
+    const { local, session, send } = installSortHarness(dom);
+    const { TYPE, MODE_KEY, CACHE_KEY } = dom.window.CheeseSpannerFollowingSort;
+    const at = Date.now() - 600_000;
+    const req = (sampledAt, live = false, id = a) => ({ type: TYPE, channels: [{ id, live }], sampledAt });
+    const reads = [];
+    dom.window.fetch = async (url) => {
+        reads.push(url);
+        return {
+            ok: true,
+            json: async () => ({
+                code: 200,
+                content: { channel: { channelId: a }, status: "CLOSE", closeDate: "2026-01-05 12:00:00" },
+            }),
+        };
+    };
+    await send(req(at));
+    assert.equal(reads.length, 0);
+    await new Promise((resolve) => local.set({ [MODE_KEY]: "recent" }, resolve));
+    await Promise.all([send(req(at)), send(req(at + 1))]);
+    assert.equal(reads.length, 1);
+    assert.equal(local.data[CACHE_KEY][a], Date.parse("2026-01-05T12:00:00+09:00"));
+    await send(req(at + 2, true));
+    await send(req(at + 3));
+    assert.equal(reads.length, 2);
+    await send(req(at + 4, false, b));
+    assert.equal(local.data[CACHE_KEY][b], undefined);
+    await send(req(at + 240_000));
+    assert.equal(reads.length, 4);
+    for (const key of Object.keys(session.data)) delete session.data[key];
+    await send(req(at + 240_001));
+    assert.equal(reads.length, 5);
+    assert.equal(
+        (await send(req(at + 240_002), { id: "other", frameId: 0, tab: { id: 1 }, url: "https://chzzk.naver.com/" }))
+            .ok,
+        false
+    );
+    assert.equal(reads.length, 5);
+});
+
+test("recent and most-watched sorting fill the native five from the whole membership and respect pinned offline priority", async (t) => {
+    const ids = "abcdef12".split("").map((c) => c.repeat(32));
+    const dom = createSidebarDom(createFakeChrome({ [STORAGE_KEY]: [ids[3]] }));
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const list = document.getElementById("followingList");
+    list.replaceChildren(
+        ...ids.slice(0, 5).map((id, i) => {
+            const row = createNativePartyRow(document, id);
+            if (i > 0) row.querySelector("a").href = "/" + id;
+            return row;
+        })
+    );
+    list.insertAdjacentHTML("afterend", '<button aria-label="더보기">더보기</button>');
+    const source = ids.map((id, i) => ({
+        channelId: id,
+        channel: { channelId: id, channelName: "채널 " + i },
+        streamer: { openLive: i === 0 },
+    }));
+    const calls = [];
+    dom.window.fetch = async (url) => {
+        const p = new URL(url).pathname;
+        let content;
+        if (p.endsWith("/followings/live")) content = { followingList: [source[0]] };
+        else if (p.endsWith("/followings")) content = { followingList: source, totalCount: source.length };
+        else if (p.endsWith("/assets")) content = { data: [] };
+        else {
+            const id = p.split("/")[4];
+            calls.push(id);
+            content = {
+                channel: { channelId: id },
+                status: "CLOSE",
+                closeDate: `2026-01-0${ids.indexOf(id) + 1} 00:00:00`,
+            };
+        }
+        return { ok: true, json: async () => ({ code: 200, content }) };
+    };
+    installSortHarness(dom, {
+        betterChzzkLiveWatchHistory: {
+            entries: [1, 6, 4].map((i, rank) => ({
+                id: `live:${i}`,
+                channelId: ids[i],
+                watchedSeconds: 300 - rank * 60,
+            })),
+        },
+    });
+    const title = document.querySelector("#followingSection strong");
+    await waitForCondition(() => title.hasAttribute("data-bcsf-sort-title"));
+    dispatchClick(dom, title);
+    dispatchClick(dom, sortChoice(document, "최근 방송 종료순"));
+    const shown = () =>
+        Array.from(list.querySelectorAll("li:not([data-bcsf-source-hidden])"))
+            .sort(
+                (a, b) =>
+                    Number(a.style.getPropertyValue("--bcsf-sort-rank")) -
+                    Number(b.style.getPropertyValue("--bcsf-sort-rank"))
+            )
+            .map((r) => r.getAttribute("data-bcsf-channel-id"));
+    await waitForCondition(() => shown().includes(ids[7]));
+    assert.deepEqual(shown(), [ids[0], ids[3], ids[7], ids[6], ids[5]]);
+    assert.deepEqual(calls.sort(), ids.slice(1).sort());
+    dispatchClick(dom, title);
+    dispatchClick(dom, sortChoice(document, "내가 많이 본 순"));
+    await waitForCondition(() => shown().join() === [ids[0], ids[3], ids[1], ids[6], ids[4]].join());
+    assert.deepEqual(calls.sort(), ids.slice(1).sort());
+    dispatchClick(dom, title);
+    dispatchClick(dom, document.querySelector("#cheese-spanner-following-sort-menu button"));
+    await waitForCondition(() => !list.querySelector("[data-bcsf-source-row]"));
+    assert.equal(list.querySelector("[data-bcsf-source-hidden]"), null);
+    assert.equal(list.querySelectorAll("li").length, 5);
+});
+
+test("returning to native aborts outstanding end lookups and prevents queued or late cache writes", async (t) => {
+    const dom = createSidebarDom(createFakeChrome());
+    t.after(() => dom.window.close());
+    const { local, send } = installSortHarness(dom);
+    const { TYPE, MODE_KEY, CACHE_KEY } = dom.window.CheeseSpannerFollowingSort;
+    await new Promise((resolve) => local.set({ [MODE_KEY]: "recent" }, resolve));
+    const requests = [];
+    dom.window.fetch = (url, { signal }) =>
+        new Promise((resolve) => {
+            const id = new URL(url).pathname.split("/")[4];
+            requests.push({
+                signal,
+                finish: () =>
+                    resolve({
+                        ok: true,
+                        json: async () => ({
+                            code: 200,
+                            content: { channel: { channelId: id }, status: "CLOSE", closeDate: "2026-01-01 00:00:00" },
+                        }),
+                    }),
+            });
+        });
+    const snapshot = {
+        type: TYPE,
+        sampledAt: Date.now(),
+        channels: "abcde".split("").map((c) => ({ id: c.repeat(32), live: false })),
+    };
+    const current = send(snapshot),
+        queued = send(snapshot);
+    await waitForCondition(() => requests.length === 3);
+    await new Promise((resolve) => local.set({ [MODE_KEY]: "native" }, resolve));
+    assert.ok(requests.every((r) => r.signal.aborted));
+    requests.forEach((r) => r.finish());
+    await Promise.all([current, queued]);
+    assert.equal(requests.length, 3);
+    assert.equal(local.data[CACHE_KEY], undefined);
+});
+
+test("following sort button overrides native flex-1 expansion and renders a compact 14px SVG icon", async (t) => {
+    const dom = createSidebarDom(createFakeChrome());
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const header = document.querySelector("#followingSection header");
+    const title = header.querySelector("strong");
+    header.className = "native-header";
+    title.className = "native-title";
+    const nativeStyle = document.createElement("style");
+    nativeStyle.textContent =
+        ".native-header{display:flex;align-items:center}.native-header .native-title{display:flex;flex:1;align-items:center;gap:4px}";
+    document.head.append(nativeStyle);
+
+    installSortHarness(dom);
+    await waitForCondition(() => title.hasAttribute("data-bcsf-sort-title"));
+
+    const computed = dom.window.getComputedStyle(title);
+    assert.equal(computed.display, "inline-flex");
+    assert.equal(computed.alignItems, "center");
+    assert.equal(computed.flexGrow, "0");
+    assert.equal(computed.flexShrink, "1");
+    assert.equal(computed.flexBasis, "auto");
+    assert.equal(title.textContent.trim(), "팔로잉 채널");
+    assert.equal(title.children.length, 0);
+    assert.equal(title.getAttribute("data-bcsf-sort-title"), "1");
+    assert.equal(title.matches("[data-bcsf-sort-title]:not(:last-child)"), true);
+
+    const sortStyle = document.getElementById("cheese-spanner-following-sort-style")?.textContent || "";
+    assert.match(sortStyle, /\[data-bcsf-sort-title\]:not\(:last-child\)\{margin-inline-end:auto\}/);
+    assert.match(
+        sortStyle,
+        /\[data-bcsf-sort-title\]::after\{content:"";position:relative;flex:none;width:14px;height:14px;margin-inline:5px;background-color:var\(--bct-text-muted\);-webkit-mask:url\("data:image\/svg\+xml,/
+    );
+    assert.match(
+        sortStyle,
+        /\[data-bcsf-sort-title\]:hover::before\{content:"";position:absolute;inset-inline-end:0;top:50%;width:24px;height:24px;transform:translateY\(-50%\);border-radius:var\(--bct-radius-sm\);background-color:var\(--bct-overlay-hover\);pointer-events:none\}/
+    );
+    assert.doesNotMatch(sortStyle, /\[data-bcsf-sort-title\][^{]*\{[^}]*var\(--bct-brand-text\)/);
+    assert.doesNotMatch(sortStyle, /\[data-bcsf-sort-title\][^{]*aria-expanded/);
+    assert.doesNotMatch(sortStyle, /\[data-bcsf-sort-title\][^{]*\{color:/);
+    assert.match(sortStyle, /#cheese-spanner-following-sort-menu\{position:fixed;z-index:var\(--bct-z-popover\);/);
+    assert.match(
+        document.getElementById("cheese-spanner-sidebar-customization-style")?.textContent || "",
+        /#cheese-spanner-following-pin-mode:focus-visible\{\s*outline:2px solid var\(--bct-focus-ring\);\s*outline-offset:1px;\s*\}/
+    );
+    assert.match(
+        sortStyle,
+        /#cheese-spanner-following-sort-menu button\[aria-checked="true"\]::after\{content:"";flex:none;width:14px;height:14px;background-color:var\(--bct-brand-text\);-webkit-mask:url\("data:image\/svg\+xml,/
+    );
+    assert.equal(sortStyle.includes("✓"), false);
+    assert.equal(sortStyle.includes("↑↓"), false);
+    assert.equal(sortStyle.includes("margin-inline-start:3px"), false);
+
+    dispatchClick(dom, title);
+    dispatchClick(dom, sortChoice(document, "내가 많이 본 순"));
+    await waitForCondition(() => title.getAttribute("aria-label") === "팔로잉 채널 정렬, 내가 많이 본 순");
+    assert.equal(title.getAttribute("data-bcsf-sort-title"), "1");
+
+    while (title.nextSibling) title.nextSibling.remove();
+    assert.equal(title.matches("[data-bcsf-sort-title]:not(:last-child)"), false);
+});
+
+test("most watched optionally includes live channels via sort menu toggle, respects pin and offline hiding, and handles errors", async (t) => {
+    const ids = "abcdef12".split("").map((c) => c.repeat(32));
+    // ids[0..1]: pinned live, ids[2..4]: normal live, ids[5]: pinned offline, ids[6..7]: normal offline
+    const chrome = createFakeChrome({ [STORAGE_KEY]: [ids[0], ids[1], ids[5]], liveWatchHistoryEnabled: false });
+    const dom = createSidebarDom(chrome);
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const list = document.getElementById("followingList");
+    list.innerHTML = ids
+        .map((id, i) => `<li><a href="/${i < 5 ? "live/" : ""}${id}"><span class="name_text">채널 ${i}</span></a></li>`)
+        .join("");
+    const historyKey = "betterChzzkLiveWatchHistory";
+    const liveKey = "cheese-spanner:following-sort-include-live";
+    const history = {
+        entries: [
+            { id: "live:0", channelId: ids[0], watchedSeconds: 100 },
+            { id: "live:1", channelId: ids[1], watchedSeconds: 600 },
+            { id: "live:2", channelId: ids[2], watchedSeconds: 50 },
+            { id: "live:3", channelId: ids[3], watchedSeconds: 400 },
+            { id: "live:4", channelId: ids[4], watchedSeconds: 900 },
+            { id: "live:6", channelId: ids[6], watchedSeconds: 200 },
+            { id: "live:7", channelId: ids[7], watchedSeconds: 800 },
+        ],
+    };
+    const requestedClose = [];
+    dom.window.fetch = async (url) => {
+        const id = new URL(url).pathname.split("/")[4];
+        requestedClose.push(id);
+        return {
+            ok: true,
+            json: async () => ({
+                code: 200,
+                content: {
+                    channel: { channelId: id },
+                    status: "CLOSE",
+                    closeDate: `2026-01-0${ids.indexOf(id) + 1} 12:00:00`,
+                },
+            }),
+        };
+    };
+    const { local } = installSortHarness(dom, { [historyKey]: history });
+    const title = document.querySelector("#followingSection strong");
+    const menu = () => document.getElementById("cheese-spanner-following-sort-menu");
+    const ranks = () =>
+        Array.from(list.children)
+            .sort(
+                (a, b) =>
+                    Number(a.style.getPropertyValue("--bcsf-sort-rank")) -
+                    Number(b.style.getPropertyValue("--bcsf-sort-rank"))
+            )
+            .map((row) => row.querySelector("a").getAttribute("href").split("/").at(-1));
+    await waitForCondition(() => title.hasAttribute("data-bcsf-sort-title"));
+
+    const sortStyle = document.getElementById("cheese-spanner-following-sort-style")?.textContent || "";
+    assert.deepEqual(colorLiterals(sortStyle), [], "sort menu styles must use shared theme tokens only");
+
+    dispatchClick(dom, title);
+    const liveToggle = sortIncludeLiveToggle(document);
+    assert.ok(liveToggle);
+    assert.equal(liveToggle.getAttribute("aria-checked"), "false");
+    untrustedClick(dom, liveToggle);
+    assert.equal(local.data[liveKey], undefined);
+
+    local.state.failNextSet = true;
+    dispatchClick(dom, liveToggle);
+    await waitForCondition(() => menu()?.querySelector('[role="status"]'));
+    assert.equal(liveToggle.getAttribute("aria-checked"), "false");
+    assert.equal(local.data[liveKey], undefined);
+
+    // Toggle online inclusion ON (menu stays open so mode can be selected right after).
+    dispatchClick(dom, liveToggle);
+    await waitForCondition(() => liveToggle.getAttribute("aria-checked") === "true");
+    assert.ok(menu(), "toggling online inclusion keeps the sort menu open");
+    assert.equal(local.data[liveKey], true);
+    assert.equal(menu().querySelector('[role="status"]'), null);
+
+    dispatchClick(dom, sortChoice(document, "내가 많이 본 순"));
+    await waitForCondition(() => ranks()[0] === ids[1] && ranks()[2] === ids[4]);
+    assert.equal(title.getAttribute("aria-label"), "팔로잉 채널 정렬, 내가 많이 본 순, 온라인 포함");
+    assert.deepEqual(ranks(), [ids[1], ids[0], ids[4], ids[3], ids[2], ids[5], ids[7], ids[6]]);
+
+    // Even with offline channels hidden, online channels stay sorted by watch time.
+    chrome.testState.emitSync({ followingOfflineHidden: { newValue: true } });
+    await waitForCondition(() => list.children[5].getAttribute("data-bcsf-offline-hidden") === "1");
+    assert.equal(list.getAttribute("data-bcsf-sort"), "watched");
+    const liveRanks = () =>
+        Array.from(list.children)
+            .slice(0, 5)
+            .sort(
+                (a, b) =>
+                    Number(a.style.getPropertyValue("--bcsf-sort-rank")) -
+                    Number(b.style.getPropertyValue("--bcsf-sort-rank"))
+            )
+            .map((row) => row.querySelector("a").getAttribute("href").split("/").at(-1));
+    assert.deepEqual(liveRanks(), [ids[1], ids[0], ids[4], ids[3], ids[2]]);
+
+    // Turning online inclusion OFF while offline is hidden disables sorting cleanly.
+    dispatchClick(dom, title);
+    dispatchClick(dom, sortIncludeLiveToggle(document));
+    await waitForCondition(() => !list.hasAttribute("data-bcsf-sort"));
+    assert.equal(local.data[liveKey], false);
+    assert.equal(title.getAttribute("aria-label"), "팔로잉 채널 정렬, 내가 많이 본 순");
+    assert.ok(menu(), "menu remains open after toggling online inclusion off");
+    dispatchKey(dom, document.activeElement, "Escape");
+    assert.equal(menu(), null);
+    assert.equal(document.activeElement, title);
+
+    // Restoring offline visibility sorts offline channels only while live stays native.
+    chrome.testState.emitSync({ followingOfflineHidden: { newValue: false } });
+    await waitForCondition(() => list.getAttribute("data-bcsf-sort") === "watched" && ranks()[6] === ids[7]);
+    assert.deepEqual(ranks(), [ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[7], ids[6]]);
+
+    // Re-enabling online inclusion in recent mode does not sort or fetch live channels.
+    await new Promise((resolve) => local.set({ [liveKey]: true }, resolve));
+    await waitForCondition(() => ranks()[0] === ids[1]);
+    dispatchClick(dom, title);
+    dispatchClick(dom, sortChoice(document, "최근 방송 종료순"));
+    await waitForCondition(
+        () => list.getAttribute("data-bcsf-sort") === "recent" && requestedClose.length === 3 && ranks()[6] === ids[7]
+    );
+    assert.equal(title.getAttribute("aria-label"), "팔로잉 채널 정렬, 최근 방송 종료순");
+    assert.deepEqual(requestedClose.sort(), ids.slice(5).sort());
+    assert.deepEqual(ranks(), [ids[0], ids[1], ids[2], ids[3], ids[4], ids[5], ids[7], ids[6]]);
+});
+
+test("most watched with online inclusion fills collapsed list from live followings and preserves live info", async (t) => {
+    const ids = "abcdef12".split("").map((c) => c.repeat(32));
+    const dom = createSidebarDom(createFakeChrome({ followingPinEnabled: false }));
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const list = document.getElementById("followingList");
+    list.replaceChildren(
+        ...ids.slice(0, 5).map((id) => {
+            const row = createNativePartyRow(document, id);
+            row.querySelector("a").href = "/live/" + id;
+            return row;
+        })
+    );
+    list.insertAdjacentHTML("afterend", '<button aria-label="더보기">더보기</button>');
+    // All 7 first channels are live; ids[7] is offline. /followings omits liveInfo, /followings/live provides it.
+    const followingRows = ids.map((id, i) => ({
+        channelId: id,
+        channel: { channelId: id, channelName: "채널 " + i },
+        streamer: { openLive: i < 7 },
+    }));
+    const liveRows = ids.slice(0, 7).map((id, i) => ({
+        channelId: id,
+        channel: { channelId: id, channelName: "채널 " + i },
+        liveInfo: {
+            liveCategoryValue: `카테고리 ${i}`,
+            concurrentUserCount: 1000 + i * 111,
+            cvExposure: true,
+        },
+    }));
+    dom.window.fetch = async (url) => {
+        const p = new URL(url).pathname;
+        let content;
+        if (p.endsWith("/followings/live")) content = { followingList: liveRows };
+        else if (p.endsWith("/followings"))
+            content = { followingList: followingRows, totalCount: followingRows.length };
+        else content = { data: [] };
+        return { ok: true, json: async () => ({ code: 200, content }) };
+    };
+    installSortHarness(dom, {
+        "cheese-spanner:following-sort": "watched",
+        "cheese-spanner:following-sort-include-live": true,
+        betterChzzkLiveWatchHistory: {
+            entries: [
+                { id: "live:6", channelId: ids[6], watchedSeconds: 900 },
+                { id: "live:5", channelId: ids[5], watchedSeconds: 600 },
+                { id: "live:2", channelId: ids[2], watchedSeconds: 300 },
+            ],
+        },
+    });
+    const shown = () =>
+        Array.from(list.querySelectorAll("li:not([data-bcsf-source-hidden])"))
+            .sort(
+                (a, b) =>
+                    Number(a.style.getPropertyValue("--bcsf-sort-rank")) -
+                    Number(b.style.getPropertyValue("--bcsf-sort-rank"))
+            )
+            .map((r) => r.getAttribute("data-bcsf-channel-id"));
+    await waitForCondition(() => shown().includes(ids[6]) && shown().includes(ids[5]));
+    assert.deepEqual(shown(), [ids[6], ids[5], ids[2], ids[0], ids[1]]);
+    const supplemented = list.querySelector(`li[data-bcsf-source-row][data-bcsf-channel-id="${ids[6]}"]`);
+    assert.ok(supplemented);
+    assert.equal(supplemented.querySelector("[class*='description']").textContent, "카테고리 6");
+    assert.equal(supplemented.querySelector("em").textContent, "1,666");
+
+    // Toggling online inclusion OFF restores the native 5 live rows and cleans supplemented rows.
+    const title = document.querySelector("#followingSection strong");
+    dispatchClick(dom, title);
+    dispatchClick(dom, sortIncludeLiveToggle(document));
+    await waitForCondition(() => !list.querySelector("[data-bcsf-source-row]"));
+    assert.deepEqual(shown(), ids.slice(0, 5));
+});
 
 test("stable following metadata does not rewrite row or list attributes", async (t) => {
     const chrome = createFakeChrome({ followingPinEnabled: true, [STORAGE_KEY]: [] });

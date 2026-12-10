@@ -394,11 +394,12 @@
   border-radius:50%;
   background-color:var(--bct-surface-weak);
   color:var(--bct-text);
-  font-family:inherit;
-  font-size:18px;
-  font-weight:900;
-  line-height:1;
   cursor:pointer;
+}
+#${WIDGET_ID} .bcmb-nav svg{
+  display:block;
+  width:14px;
+  height:14px;
 }
 #${WIDGET_ID} .bcmb-nav:hover:not(:disabled){
   border-color:var(--bct-border-strong);
@@ -680,12 +681,12 @@ ${CALENDAR_LEVELS.map(
 </span>
 <span class="bcmb-calendar" aria-hidden="true">
   <span class="bcmb-calendar-head">
-    <button type="button" class="bcmb-nav" data-bcmb-nav="-1" aria-label="이전 달">‹</button>
+    <button type="button" class="bcmb-nav" data-bcmb-nav="-1" aria-label="이전 달"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M15 18l-6-6 6-6"/></svg></button>
     <span class="bcmb-calendar-title">
       <span class="bcmb-calendar-month"></span>
       <span class="bcmb-calendar-count"></span>
     </span>
-    <button type="button" class="bcmb-nav" data-bcmb-nav="1" aria-label="다음 달">›</button>
+    <button type="button" class="bcmb-nav" data-bcmb-nav="1" aria-label="다음 달"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M9 18l6-6-6-6"/></svg></button>
   </span>
   <span class="bcmb-calendar-limit" hidden>조회 상한 도달로 일부만 표시.</span>
   <span class="bcmb-weekdays" aria-hidden="true"></span>

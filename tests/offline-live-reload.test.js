@@ -7,22 +7,35 @@ const { JSDOM } = require("jsdom");
 
 const A = "6c837d7222ccc4431ca7835a4340be8e";
 const B = "b".repeat(32);
+const FAST_WAIT_KEY = "betterchzzk:live-start-fast-wait";
 // 2026-09-06, /live/6c837d7222ccc4431ca7835a4340be8e: measured end-screen structure.
 const END = '<div class="_player_1tswz_23"><div><p>다음 라이브를 기대해주세요!</p></div></div>';
 const flush = async () => {
     for (let i = 0; i < 8; i++) await Promise.resolve();
 };
-function setup(t, { markup = END, route = `/live/${A}`, enabled = true } = {}) {
+function setup(
+    t,
+    { markup = END, route = `/live/${A}`, enabled = true, fastWait = null, supportsFastWait = true } = {}
+) {
     const dom = new JSDOM(`<main id="layout-body">${markup}</main>`);
     t.after(() => dom.window.close());
     const timers = new Map();
     const requests = [];
+    const storageListeners = new Set();
     let timerId = 0;
     let apply;
     let routeListener;
     let syncDom;
     let disconnected = false;
     let reloads = 0;
+    let storedFastWait = fastWait;
+    let clock = 1000000;
+    const RealDate = Date;
+    class FakeDate extends RealDate {
+        static now() {
+            return clock;
+        }
+    }
     dom.window.setTimeout = (fn, delay) => {
         timers.set(++timerId, { fn, delay });
         return timerId;
@@ -30,11 +43,14 @@ function setup(t, { markup = END, route = `/live/${A}`, enabled = true } = {}) {
     dom.window.clearTimeout = (id) => timers.delete(id);
     const location = { pathname: route, reload: () => reloads++ };
     vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../features/offlineLiveReload.js"), "utf8"), {
+        Date: FakeDate,
         window: dom.window,
         document: dom.window.document,
         Element: dom.window.Element,
         location,
         AbortController,
+        chrome: { storage: { local: {} } },
+        CheeseSpannerLiveStart: { FAST_WAIT_KEY, supportsFastWait },
         CheeseSpanner: {
             utils: {
                 bindFeatureOptions(fn) {
@@ -62,6 +78,13 @@ function setup(t, { markup = END, route = `/live/${A}`, enabled = true } = {}) {
                         routeListener = null;
                     };
                 },
+                startStorageChangeListener(listener) {
+                    storageListeners.add(listener);
+                    return () => storageListeners.delete(listener);
+                },
+                async storageGet(_area, key) {
+                    return { [key]: storedFastWait };
+                },
                 fetchJson(url, options) {
                     return new Promise((resolve, reject) => requests.push({ url, options, resolve, reject }));
                 },
@@ -72,11 +95,22 @@ function setup(t, { markup = END, route = `/live/${A}`, enabled = true } = {}) {
         dom,
         timers,
         requests,
+        storageListeners,
         get reloads() {
             return reloads;
         },
+        advance(ms) {
+            clock += ms;
+        },
         setEnabled(value) {
             apply({ offlineLiveReloadEnabled: value });
+        },
+        setFastWait(next) {
+            const oldValue = storedFastWait;
+            storedFastWait = next;
+            for (const listener of [...storageListeners]) {
+                listener({ [FAST_WAIT_KEY]: { oldValue, newValue: next } }, "local");
+            }
         },
         navigate(route) {
             location.pathname = route;
@@ -90,10 +124,11 @@ function setup(t, { markup = END, route = `/live/${A}`, enabled = true } = {}) {
             requests[index].resolve({ code: 200, content: { status, channel: { channelId: id } } });
             await flush();
         },
-        tick() {
+        tick(expectedDelay = 30000) {
             assert.equal(timers.size, 1);
             const [id, timer] = timers.entries().next().value;
-            assert.equal(timer.delay, 30000);
+            assert.equal(timer.delay, expectedDelay);
+            clock += timer.delay;
             timers.delete(id);
             timer.fn();
         },
@@ -213,4 +248,59 @@ test("removing the entire player aborts its request through the DOM observer", a
     await h.reply("OPEN");
     assert.equal(h.reloads, 0);
     assert.equal(h.timers.size, 0);
+});
+
+test("fast wait accelerates offline polling to 5s for the matching channel and re-checks immediately on clear", async (t) => {
+    const h = setup(t, { fastWait: { channelId: A, expiresAt: 2000000, retryAt: 0 } });
+    await flush();
+    await h.reply("CLOSE");
+    h.tick(5000);
+    assert.equal(h.requests.length, 2);
+    await h.reply("CLOSE");
+
+    // When the worker clears fast wait (e.g. after spotting OPEN), re-check immediately instead of waiting 30s.
+    h.setFastWait(null);
+    assert.equal(h.requests.length, 3);
+    await h.reply("CLOSE");
+    h.tick(30000);
+    assert.equal(h.requests.length, 4);
+    await h.reply("CLOSE");
+
+    // Enabling fast wait mid-timer trims the remaining 30s wait to 5s from the last check.
+    h.advance(2000);
+    h.setFastWait({ channelId: A, expiresAt: 2000000, retryAt: 0 });
+    h.tick(3000);
+    assert.equal(h.requests.length, 5);
+    await h.reply("OPEN");
+    assert.equal(h.reloads, 1);
+    assert.equal(h.timers.size, 0);
+});
+
+test("fast wait ignores other channels, expired waits and unsupported browsers, and respects backoff", async (t) => {
+    const other = setup(t, { fastWait: { channelId: B, expiresAt: 2000000, retryAt: 0 } });
+    await flush();
+    await other.reply("CLOSE");
+    other.tick(30000);
+    other.setEnabled(false);
+    assert.equal(other.storageListeners.size, 0);
+
+    const unsupported = setup(t, {
+        supportsFastWait: false,
+        fastWait: { channelId: A, expiresAt: 2000000, retryAt: 0 },
+    });
+    await flush();
+    await unsupported.reply("CLOSE");
+    unsupported.tick(30000);
+
+    const backedOff = setup(t, { fastWait: { channelId: A, expiresAt: 2000000, retryAt: 1090000 } });
+    await flush();
+    await backedOff.reply("CLOSE");
+    backedOff.tick(90000);
+    backedOff.requests.at(-1).reject(Object.assign(new Error("HTTP 429"), { retryAfter: "120" }));
+    await flush();
+    backedOff.tick(120000);
+    await backedOff.reply("CLOSE");
+    backedOff.tick(5000);
+    await backedOff.reply("OPEN");
+    assert.equal(backedOff.reloads, 1);
 });

@@ -599,13 +599,16 @@ test("capacity trimming removes expired authors and alerts, retaining selection 
     assert.equal(divider.nextElementSibling, moderatorRows(document)[0]);
 });
 
-test("copy selection survives appearance updates and never navigates to a recycled original", async (t) => {
+test("copy selection survives appearance updates and clicking collected rows never scrolls original chat", async (t) => {
     const { dom } = createPageDom(activityChat("copy", "복사할 사용자", "드래그할 안내"));
     t.after(() => closeChatToolsDom(dom));
     const document = dom.window.document;
     loadChatTools(dom);
     await waitForCondition(() => moderatorRows(document).length === 1);
     const collected = moderatorRows(document)[0];
+    assert.equal(collected.getAttribute("role"), null);
+    assert.equal(collected.hasAttribute("tabindex"), false);
+    assert.equal(collected.title, "");
     const source = document.querySelector('[data-chat-id="copy"]');
     let scrolls = 0;
     source.scrollIntoView = () => scrolls++;
@@ -619,12 +622,10 @@ test("copy selection survives appearance updates and never navigates to a recycl
     assert.equal(dom.window.getSelection().toString(), "드래그할 안내");
     assert.equal(dom.window.getComputedStyle(collected).userSelect, "text");
     dom.window.getSelection().removeAllRanges();
+    collected.click();
     for (const key of ["Enter", " "])
         collected.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key, bubbles: true }));
-    assert.equal(scrolls, 2);
-    source.querySelector("[class*='_text_']").textContent = "다른 메시지";
-    collected.click();
-    assert.equal(scrolls, 2);
+    assert.equal(scrolls, 0);
 });
 
 test("late badge attributes and profile closure refresh identified authors", async (t) => {
@@ -2554,36 +2555,63 @@ test("changing only a message ID cannot seed the next identity with the old orig
 });
 
 // 2026-10-30 실측: 이모티콘만 보낸 본문은 span > button > img(alt="", title 없음)뿐이에요.
-test("an emoticon-only moderator chat reaches the panel with its emoticon tokens", async (t) => {
+function renderedBodySummary(textEl) {
+    return Array.from(textEl.childNodes, (node) =>
+        node.nodeType === 1 && node.tagName === "IMG"
+            ? { src: node.getAttribute("src"), alt: node.getAttribute("alt"), referrer: node.referrerPolicy }
+            : node.nodeValue
+    );
+}
+
+test("an emoticon-only moderator chat reaches the panel with inline emoticon images and safe fallbacks", async (t) => {
+    const icon = "https://ssl.pstatic.net/static/nng/glive/icon";
     const emoticon = (file) =>
-        `<button type="button" class="_button_w9pvh_18"><img alt="" width="24" height="24" src="https://ssl.pstatic.net/static/nng/glive/icon/${file}.png"></button>`;
+        `<button type="button" class="_button_w9pvh_18"><img alt="" width="24" height="24" src="${icon}/${file}.png"></button>`;
+    const untrusted =
+        '<button type="button" class="_button_w9pvh_18"><img alt="외부" width="24" height="24" src="https://evil.example/a.png"></button>';
     const { dom } = createPageDom(
         [
             activityChat("emo-1", "안내 담당", emoticon("c_57").repeat(2)),
             activityChat("emo-2", "안내 담당", `반가워요 ${emoticon("f_32")}`),
+            activityChat("emo-3", "안내 담당", `확인 ${untrusted}`),
         ].join("")
     );
     t.after(() => closeChatToolsDom(dom));
 
     loadChatTools(dom);
-    await waitForCondition(() => moderatorRows(dom.window.document).length === 2);
+    await waitForCondition(() => moderatorRows(dom.window.document).length === 3);
 
     openModeratorPanel(dom.window.document);
+    const rows = moderatorRows(dom.window.document);
     assert.deepEqual(
-        moderatorRows(dom.window.document).map((row) => [
+        rows.map((row) => [
             row.querySelector(".bcct-moderator-row__author").textContent,
-            row.querySelector(".bcct-moderator-row__text").textContent,
+            renderedBodySummary(row.querySelector(".bcct-moderator-row__text")),
         ]),
         [
-            ["안내 담당", "[이모티콘:c_57] [이모티콘:c_57]"],
-            ["안내 담당", "반가워요 [이모티콘:f_32]"],
+            [
+                "안내 담당",
+                [
+                    { src: `${icon}/c_57.png`, alt: "[이모티콘:c_57]", referrer: "no-referrer" },
+                    { src: `${icon}/c_57.png`, alt: "[이모티콘:c_57]", referrer: "no-referrer" },
+                ],
+            ],
+            ["안내 담당", ["반가워요 ", { src: `${icon}/f_32.png`, alt: "[이모티콘:f_32]", referrer: "no-referrer" }]],
+            ["안내 담당", ["확인 [이모티콘:외부]"]],
         ]
     );
+
+    // 이미지 로딩 실패 시 alt 토큰 텍스트로 안전하게 폴백한다.
+    const failedImg = rows[1].querySelector("img.bcct-moderator-row__emoticon");
+    failedImg.dispatchEvent(new dom.window.Event("error"));
+    assert.equal(rows[1].querySelector("img.bcct-moderator-row__emoticon"), null);
+    assert.equal(rows[1].querySelector(".bcct-moderator-row__text").textContent, "반가워요 [이모티콘:f_32]");
 });
 
 // 이름도 src도 없던 본문 이미지에 src가 늦게 붙으면, 첫 파싱의 빈 토큰과 채워진 토큰을 두 메시지로 기록하지 않아요.
 // src 속성은 현재 observer 감시 대상이 아니므로 안정화 확인의 재파싱이 마지막 상태를 읽어야 해요.
-test("a moderator emoticon whose src arrives late reaches the panel once with its final token", async (t) => {
+test("a moderator emoticon whose src arrives late reaches the panel once with its final image", async (t) => {
+    const iconSrc = "https://ssl.pstatic.net/static/nng/glive/icon/c_57.png";
     const { dom } = createPageDom(
         realChzzkChatRow({
             nickname: "안내 담당",
@@ -2599,10 +2627,7 @@ test("a moderator emoticon whose src arrives late reaches the panel once with it
             if (filled) return;
             filled = true;
             dom.window.setTimeout(() => {
-                row.querySelector("._text_1vemp_1 img").setAttribute(
-                    "src",
-                    "https://ssl.pstatic.net/static/nng/glive/icon/c_57.png"
-                );
+                row.querySelector("._text_1vemp_1 img").setAttribute("src", iconSrc);
             }, 0);
         },
     });
@@ -2611,9 +2636,44 @@ test("a moderator emoticon whose src arrives late reaches the panel once with it
 
     openModeratorPanel(dom.window.document);
     assert.deepEqual(
-        moderatorRows(dom.window.document).map((row) => row.querySelector(".bcct-moderator-row__text").textContent),
-        ["[이모티콘:c_57]"]
+        moderatorRows(dom.window.document).map((row) =>
+            renderedBodySummary(row.querySelector(".bcct-moderator-row__text"))
+        ),
+        [[{ src: iconSrc, alt: "[이모티콘:c_57]", referrer: "no-referrer" }]]
     );
+});
+
+test("a moderator emoticon initially collected with alt only updates its panel row when a valid src arrives on remount", async (t) => {
+    const iconSrc = "https://ssl.pstatic.net/static/nng/glive/icon/face.png";
+    const rowHtml = (src) =>
+        realChzzkChatRow({
+            chatId: "late-emoticon-remount",
+            nickname: "안내 담당",
+            text: `공지 <button type="button" class="_button_w9pvh_18"><img alt="face" width="24" height="24"${src ? ` src="${src}"` : ""}></button>`,
+            badgeImg: '<img src="https://nng-phinf.pstatic.net/manager.png" alt="채팅 운영자">',
+            nicknameColor: "",
+        });
+    const { dom } = createPageDom(rowHtml(""));
+    t.after(() => closeChatToolsDom(dom));
+    const document = dom.window.document;
+    loadChatTools(dom);
+    await waitForCondition(() => moderatorRows(document).length === 1);
+    const panelRow = moderatorRows(document)[0];
+    assert.deepEqual(renderedBodySummary(panelRow.querySelector(".bcct-moderator-row__text")), [
+        "공지 [이모티콘:face]",
+    ]);
+
+    const list = document.querySelector(".chat-list");
+    list.innerHTML = rowHtml(iconSrc);
+    await waitForCondition(() =>
+        Boolean(moderatorRows(document)[0]?.querySelector("img.bcct-moderator-row__emoticon"))
+    );
+    assert.equal(moderatorRows(document).length, 1);
+    assert.equal(moderatorRows(document)[0], panelRow);
+    assert.deepEqual(renderedBodySummary(panelRow.querySelector(".bcct-moderator-row__text")), [
+        "공지 ",
+        { src: iconSrc, alt: "[이모티콘:face]", referrer: "no-referrer" },
+    ]);
 });
 
 // 행·img 노드를 그대로 두고 본문 이모티콘 src만 바꾸는 재사용도 실제 observer가 그 행을 다시 처리해야 해요.
@@ -2634,15 +2694,17 @@ test("a src-only body emoticon change is reparsed through the chat observer, unl
     t.after(() => closeChatToolsDom(dom));
     loadChatTools(dom);
     const document = dom.window.document;
-    const panelTexts = () =>
-        moderatorRows(document).map((row) => row.querySelector(".bcct-moderator-row__text").textContent);
+    const panelEmoticons = () =>
+        moderatorRows(document).map((row) =>
+            Array.from(row.querySelectorAll(".bcct-moderator-row__text img"), (img) => img.getAttribute("src"))
+        );
     await waitForCondition(() => moderatorRows(document).length === 1);
     const row = document.querySelector("._item_sg7hy_7");
     const bodyImg = row.querySelector("._text_1vemp_1 img");
 
     row.querySelector("img[src*='cheatkey']").setAttribute("src", `${icon}/badge/cheatkey_36m.png`);
     await new Promise((resolve) => setTimeout(resolve, 400));
-    assert.deepEqual(panelTexts(), ["[이모티콘:c_57]"], "a nickname badge src change is the same message");
+    assert.deepEqual(panelEmoticons(), [[`${icon}/icon/c_57.png`]], "a nickname badge src change is the same message");
 
     // 같은 파일 이름의 다른 경로: 표시는 같아도 다른 이미지예요.
     bodyImg.setAttribute("src", `${icon}/other/c_57.png`);
@@ -2652,7 +2714,11 @@ test("a src-only body emoticon change is reparsed through the chat observer, unl
     await new Promise((resolve) => setTimeout(resolve, 300));
 
     openModeratorPanel(document);
-    assert.deepEqual(panelTexts(), ["[이모티콘:c_57]", "[이모티콘:c_57]", "[이모티콘:f_32]"]);
+    assert.deepEqual(panelEmoticons(), [
+        [`${icon}/icon/c_57.png`],
+        [`${icon}/other/c_57.png`],
+        [`${icon}/icon/f_32.png`],
+    ]);
 });
 
 // 목록 root가 통째로 다시 그려질 때 ID 없는 운영자 메시지의 본문 이미지가 이름·src 없이 먼저 붙으면 안정화를
@@ -2703,6 +2769,7 @@ test("redrawn identical id-less moderator rows keep their own originals when the
     const imageRow = (src) =>
         realChzzkChatRow({
             nickname: "안내 담당",
+            nicknameColor: "",
             text: `<button type="button" class="_button_w9pvh_18"><img alt="" width="24" height="24"${src ? ` src="${src}"` : ""}></button>`,
             badgeImg: '<img src="https://nng-phinf.pstatic.net/manager.png" alt="채팅 운영자">',
         });
@@ -2724,18 +2791,25 @@ test("redrawn identical id-less moderator rows keep their own originals when the
     await new Promise((resolve) => setTimeout(resolve, 700));
     assert.equal(moderatorRows(document).length, 2, "the redrawn rows are the existing records");
 
-    const scrolled = [];
-    first.scrollIntoView = () => scrolled.push("first");
-    second.scrollIntoView = () => scrolled.push("second");
-    openModeratorPanel(document);
-    for (const item of moderatorRows(document)) item.click();
-    assert.deepEqual(scrolled, ["first", "second"], "each record moves to its own redrawn row");
+    first.querySelector("._nickname_o04z9_57").style.color = "rgb(11, 22, 33)";
+    second.querySelector("._nickname_o04z9_57").style.color = "rgb(44, 55, 66)";
+    await waitForCondition(
+        () =>
+            moderatorRows(document)[0].querySelector(".bcct-moderator-row__author").style.color === "rgb(11, 22, 33)" &&
+            moderatorRows(document)[1].querySelector(".bcct-moderator-row__author").style.color === "rgb(44, 55, 66)"
+    );
 });
 
 test("an id-less list emptied row by row in one observer batch does not merge a repeated notice", async (t) => {
     // 행을 하나씩 지우면 한 observer 배치에 제거 레코드가 여러 개 와요. 다시 받은 백로그가 "나"부터 시작하면
     // 그 뒤의 "가"는 빠진 앞 기록이 아니라 같은 문구의 새 공지예요.
-    const notice = (text) => managerChat("같은 관리자", text);
+    const notice = (text) =>
+        realChzzkChatRow({
+            nickname: "같은 관리자",
+            nicknameColor: "",
+            text,
+            badgeImg: '<img src="https://nng-phinf.pstatic.net/manager.png" alt="채팅 운영자">',
+        });
     const { dom } = createPageDom(notice("공지 가") + notice("공지 나"));
     t.after(() => closeChatToolsDom(dom));
     const document = dom.window.document;
@@ -2753,12 +2827,14 @@ test("an id-less list emptied row by row in one observer batch does not merge a 
     assert.equal(unreadCount(document), 3);
 
     const [redrawn, repeated] = list.children;
-    const scrolled = [];
-    redrawn.scrollIntoView = () => scrolled.push("redrawn");
-    repeated.scrollIntoView = () => scrolled.push("repeated");
-    openModeratorPanel(document);
-    for (const item of moderatorRows(document)) item.click();
-    assert.deepEqual(scrolled, ["redrawn", "repeated"], "the missing record has no row; the others keep their own");
+    redrawn.querySelector("._nickname_o04z9_57").style.color = "rgb(11, 22, 33)";
+    repeated.querySelector("._nickname_o04z9_57").style.color = "rgb(44, 55, 66)";
+    await waitForCondition(
+        () =>
+            moderatorRows(document)[1].querySelector(".bcct-moderator-row__author").style.color === "rgb(11, 22, 33)" &&
+            moderatorRows(document)[2].querySelector(".bcct-moderator-row__author").style.color === "rgb(44, 55, 66)"
+    );
+    assert.equal(moderatorRows(document)[0].querySelector(".bcct-moderator-row__author").style.color, "");
 });
 
 test("an id-less list emptied row by row keeps one record per message when refilled in the same order", async (t) => {

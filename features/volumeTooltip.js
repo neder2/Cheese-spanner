@@ -16,7 +16,8 @@
  *   mutationMatchesSelector, onReady, startPageChangeDetection, runtimeSendMessage, shared/uiTheme.js의 ensureUiTheme),
  *   브라우저 Web Audio API(AudioContext).
  * 옵션 키: volumeTooltipEnabled, audioCompressorEnabled, audioCompressorThreshold, audioCompressorKnee,
- *   audioCompressorRatio, audioCompressorAttack, audioCompressorRelease, audioCompressorMakeupGain.
+ *   audioCompressorRatio, audioCompressorAttack, audioCompressorRelease, audioCompressorMakeupGain,
+ *   audioCompressorMaxVolume.
  * DOM 마커: #cheese-spanner-volume-tooltip, #cheese-spanner-volume-tooltip-style, #cheese-spanner-audio-compressor,
  *   #cheese-spanner-audio-compressor-control, #cheese-spanner-audio-compressor-volume,
  *   #cheese-spanner-audio-compressor-style, data-cheese-spanner-audio-compressor, data-cheese-spanner-ready.
@@ -428,8 +429,14 @@
         }
     }
 
+    function maxCompressorVolume() {
+        const percent = Number(featureOptions.audioCompressorMaxVolume);
+        if (!Number.isFinite(percent)) return 1;
+        return Math.min(3, Math.max(1, Math.round(percent) / 100));
+    }
+
     function normalizeCompressorVolume(value) {
-        return Math.round(Math.min(1, Math.max(0, value)) * 100) / 100;
+        return Math.round(Math.min(maxCompressorVolume(), Math.max(0, value)) * 100) / 100;
     }
 
     function setCompressorVolume(value) {
@@ -498,12 +505,13 @@
 
     function applyGraphOptions(graph) {
         if (!graph?.compressor || !graph?.gain) return;
+        const effectiveVolume = normalizeCompressorVolume(compressorVolume);
         setParam(graph.compressor.threshold, featureOptions.audioCompressorThreshold, graph.context);
         setParam(graph.compressor.knee, featureOptions.audioCompressorKnee, graph.context);
         setParam(graph.compressor.ratio, featureOptions.audioCompressorRatio, graph.context);
         setParam(graph.compressor.attack, featureOptions.audioCompressorAttack, graph.context);
         setParam(graph.compressor.release, featureOptions.audioCompressorRelease, graph.context);
-        setParam(graph.gain.gain, featureOptions.audioCompressorMakeupGain * compressorVolume, graph.context);
+        setParam(graph.gain.gain, featureOptions.audioCompressorMakeupGain * effectiveVolume, graph.context);
     }
 
     // Multiview may silence only an output already owned by this compressor in this document.
@@ -792,6 +800,7 @@
 #${SLIDER_ID}::-moz-range-track{height:var(--bcac-track-height,2px);background:var(--bcac-track,rgba(255,255,255,.5));}
 #${SLIDER_ID}::-moz-range-progress{height:var(--bcac-track-height,2px);background:var(--bcac-fill,#fff);}
 #${SLIDER_ID}::-moz-range-thumb{width:var(--bcac-thumb-size,10px);height:var(--bcac-thumb-size,10px);border:0;border-radius:50%;background:var(--bcac-fill,#fff);}
+#${SLIDER_ID}[data-bcac-boost="1"]{--bcac-fill:var(--bct-brand);}
 #${SLIDER_ID}:is(:hover,:focus-visible,:active)::-webkit-slider-thumb{transform:scale(1.4);}
 #${SLIDER_ID}:is(:hover,:focus-visible,:active)::-moz-range-thumb{transform:scale(1.4);}
 #${BUTTON_ID}:focus-visible,#${SLIDER_ID}:focus-visible{outline:2px solid var(--bct-focus-ring);outline-offset:3px;}
@@ -890,11 +899,17 @@
     function syncVolumeControl() {
         const slider = controlEl?.querySelector("input");
         if (!slider) return;
-        const percent = String(Math.round(compressorVolume * 100));
-        if (slider.value !== percent) slider.value = percent;
-        if (slider.style.getPropertyValue("--bcac-volume") !== `${percent}%`) {
-            slider.style.setProperty("--bcac-volume", `${percent}%`);
+        const maxPercent = Math.round(maxCompressorVolume() * 100);
+        const maxValue = String(maxPercent);
+        if (slider.max !== maxValue) slider.max = maxValue;
+        const effectiveVolume = normalizeCompressorVolume(compressorVolume);
+        const percent = Math.round(effectiveVolume * 100);
+        const fillPercent = Math.round((percent / maxPercent) * 1000) / 10;
+        if (slider.value !== String(percent)) slider.value = String(percent);
+        if (slider.style.getPropertyValue("--bcac-volume") !== `${fillPercent}%`) {
+            slider.style.setProperty("--bcac-volume", `${fillPercent}%`);
         }
+        setControlAttribute(slider, "data-bcac-boost", percent > 100 ? "1" : "0");
         setControlAttribute(slider, "aria-valuetext", `${percent}%`);
         const disabled = Boolean(buttonEl?.disabled) || buttonEl?.dataset.cheeseSpannerReady === "0";
         if (slider.disabled !== disabled) slider.disabled = disabled;
@@ -1076,7 +1091,7 @@
             if (!remembered) return;
             auxiliaryReplay = target.media.videoNo;
             compressorActive = remembered.active;
-            compressorVolume = remembered.volume;
+            compressorVolume = normalizeCompressorVolume(remembered.volume);
         }
         if (findExternalCompressor()) {
             endOutputHold(true);
@@ -1179,6 +1194,11 @@
         if (featureOptions.audioCompressorEnabled !== options.audioCompressorEnabled) endOutputHold(true);
         featureOptions = options;
         optionsReady = true;
+        const clamped = normalizeCompressorVolume(compressorVolume);
+        if (clamped !== compressorVolume) {
+            compressorVolume = clamped;
+            if (stateReady && !auxiliary) saveCompressorState();
+        }
         installRuntime();
         syncState();
     });

@@ -197,22 +197,15 @@ test("message snapshots isolate collection ownership and acknowledge only existi
     h.store.markRead([message.id]);
     assert.equal(h.published.length, count + 1);
 
-    let scrolls = 0;
-    row.scrollIntoView = () => scrolls++;
-    h.store.navigate(message.id, message.recordId);
-    assert.equal(scrolls, 1);
+    assert.equal(h.store.boundRecordId(row), message.recordId);
     row.querySelector(".nickname").textContent = "재사용된 작성자";
-    h.store.navigate(message.id, message.recordId);
-    assert.equal(scrolls, 1);
     h.store.clear();
+    assert.equal(h.store.boundRecordId(row), null);
     h.collect(row);
     const replacement = h.snapshot()[0];
     assert.equal(replacement.id, message.id);
     assert.notEqual(replacement.recordId, message.recordId);
-    h.store.navigate(message.id, message.recordId);
-    assert.equal(scrolls, 1);
-    h.store.navigate(replacement.id, replacement.recordId);
-    assert.equal(scrolls, 2);
+    assert.equal(h.store.boundRecordId(row), replacement.recordId);
 });
 
 test("capacity eviction retains native row ownership without reviving old messages on a later mutation", (t) => {
@@ -439,9 +432,7 @@ test("subtree replacement transfers collection ownership but drops an original-t
 
 test("panel snapshots preserve text nodes on backfill and replace a new record even if the native ID repeats", (t) => {
     const h = createModules(t);
-    const navigations = [];
     const panel = h.namespace.createPanel({
-        onNavigate: (...args) => navigations.push(args),
         onRead: () => {},
         onRequestSync: () => {},
     });
@@ -460,6 +451,9 @@ test("panel snapshots preserve text nodes on backfill and replace a new record e
     };
     panel.render([first]);
     const oldRow = h.dom.window.document.querySelector(".bcct-moderator-row");
+    assert.equal(oldRow.getAttribute("role"), null);
+    assert.equal(oldRow.hasAttribute("tabindex"), false);
+    assert.equal(oldRow.title, "");
     const oldText = oldRow.querySelector(".bcct-moderator-row__text").firstChild;
     panel.render([{ ...first, unread: false, authorColor: "rgb(1, 2, 3)" }]);
     assert.equal(h.dom.window.document.querySelector(".bcct-moderator-row"), oldRow);
@@ -469,12 +463,6 @@ test("panel snapshots preserve text nodes on backfill and replace a new record e
     assert.notEqual(nextRow, oldRow);
     assert.equal(nextRow.querySelector(".bcct-moderator-row__author").textContent, "새 작성자");
     assert.equal(nextRow.querySelector(".bcct-moderator-row__text").textContent, "새 본문");
-    oldRow.click();
-    nextRow.click();
-    assert.deepEqual(navigations, [
-        [first.id, 1],
-        [first.id, 2],
-    ]);
     assert.equal(first.unread, true);
 });
 
@@ -626,10 +614,7 @@ test("native identity preserves a message that leaves the rendered window and re
     assert.equal(h.snapshot().length, 1, "the same native message must not be collected twice");
     assert.equal(h.snapshot()[0].recordId, first.recordId);
     assert.equal(h.snapshot()[0].unread, false);
-    let scrolls = 0;
-    replacement.scrollIntoView = () => scrolls++;
-    h.store.navigate(first.id, first.recordId);
-    assert.equal(scrolls, 1, "navigation follows the current native row");
+    assert.equal(h.store.boundRecordId(replacement), first.recordId, "binding follows the current native row");
 });
 
 test("different native messages keep identical text even inside one row replacement batch", (t) => {
@@ -774,12 +759,11 @@ for (const index of ["", "7"]) {
             }
             assert.equal(new Set(records.map((message) => message.recordId)).size, 4);
             assert.equal(h.snapshot()[1].unread, false, "a later message does not reset an earlier read state");
-            let scrolls = 0;
-            row.scrollIntoView = () => scrolls++;
-            h.store.navigate(records[1].id, records[1].recordId);
-            assert.equal(scrolls, 0, "an old message cannot navigate to a reused row");
-            h.store.navigate(records[3].id, records[3].recordId);
-            assert.equal(scrolls, 1);
+            assert.equal(
+                h.store.boundRecordId(row),
+                records[3].recordId,
+                "a reused row binds only to the latest record"
+            );
         });
     }
 }
@@ -1095,7 +1079,7 @@ test("a body image whose src arrives late is recorded once with its final token"
 });
 
 // 재마운트된 ID 없는 행의 본문 이미지가 아직 이름·src 없이 그려지면 안정화를 기다려요. 그 사이 scan이 끝나도
-// 이 행을 덮는 재마운트 후보는 행·세대에 남아, 최종 확인에서 같은 기록·읽음·원본 이동 대상으로 이어져요.
+// 이 행을 덮는 재마운트 후보는 행·세대에 남아, 최종 확인에서 같은 기록·읽음·행 바인딩으로 이어져요.
 function settleLoadingBodyImage(h, row) {
     row.querySelector("._text_w9pvh_1 img").setAttribute("src", `${ICON_BASE}/icon/c_57.png`);
     h.collect(row);
@@ -1151,12 +1135,11 @@ test("a remounted id-less message whose body image is still loading keeps its re
             `${mode}: the existing record, order and read state are kept`
         );
         assert.equal(h.snapshot()[0].id, before.id);
-        let scrolled = 0;
-        row.scrollIntoView = () => {
-            scrolled += 1;
-        };
-        h.store.navigate(before.id, before.recordId);
-        assert.equal(scrolled, 1, `${mode}: the record moves to the redrawn native row`);
+        assert.equal(
+            h.store.boundRecordId(row),
+            before.recordId,
+            `${mode}: the record binds to the redrawn native row`
+        );
 
         // 대조: 첫 hydration 뒤 실제로 도착한 같은 내용의 메시지는 이미지가 늦게 채워져도 새 미확인 기록이에요.
         root.insertAdjacentHTML("beforeend", loadingEmoticonRow());
@@ -1295,14 +1278,15 @@ function remountBacklog(h, mode, rowsHtml) {
     return rows;
 }
 
-function navigationTargets(h, rows) {
-    const targets = [];
-    for (const [index, row] of rows.entries()) row.scrollIntoView = () => targets.push(index);
-    return Array.from(h.snapshot(), (message) => {
-        targets.length = 0;
-        h.store.navigate(message.id, message.recordId);
-        return targets.length === 1 ? targets[0] : null;
-    });
+function boundRowIndices(h, rows) {
+    const rowByRecordId = new Map();
+    for (const [index, row] of rows.entries()) {
+        const recordId = h.store.boundRecordId(row);
+        if (recordId !== null) rowByRecordId.set(recordId, index);
+    }
+    return Array.from(h.snapshot(), (message) =>
+        rowByRecordId.has(message.recordId) ? rowByRecordId.get(message.recordId) : null
+    );
 }
 
 {
@@ -1337,7 +1321,7 @@ function navigationTargets(h, rows) {
                 assert.equal(h.snapshot().length, 2, `${label}: nothing new while the first row loads`);
                 scenario.settle(h, rows);
                 assert.deepEqual(moderatorRowTexts(h), before, `${label}: records, order and read state are kept`);
-                assert.deepEqual(navigationTargets(h, rows), [0, 1], `${label}: each record moves to its own new row`);
+                assert.deepEqual(boundRowIndices(h, rows), [0, 1], `${label}: each record binds to its own new row`);
             });
         }
     }
@@ -1359,7 +1343,7 @@ for (const mode of ["root", "replace", "clear"]) {
         );
         settleBodyImage(h, rows[0], "c_57");
         assert.deepEqual(moderatorRowTexts(h), before, `${mode}: the evicted message does not push out recent records`);
-        assert.deepEqual(navigationTargets(h, rows), [1, 2], `${mode}: retained records keep their own rows`);
+        assert.deepEqual(boundRowIndices(h, rows), [1, 2], `${mode}: retained records keep their own rows`);
     });
 }
 
@@ -1390,11 +1374,7 @@ for (const mode of ["root", "replace", "clear"]) {
                 const rows = remountBacklog(h, mode, redraw);
                 settle(h, rows);
                 assert.deepEqual(moderatorRowTexts(h), before, `${label}: records and read state are kept`);
-                assert.deepEqual(
-                    navigationTargets(h, rows),
-                    [0, 1],
-                    `${label}: the read record stays on the first row`
-                );
+                assert.deepEqual(boundRowIndices(h, rows), [0, 1], `${label}: the read record stays on the first row`);
             });
         }
     }
@@ -1417,7 +1397,7 @@ test("a loading row that settles as a different message does not hold the later 
         assert.deepEqual(after.slice(0, 2), before, `${mode}: existing records are kept`);
         assert.equal(after.length, 3, `${mode}: the different message is a new record`);
         assert.deepEqual([after[2][0], after[2][2]], ["[이모티콘:c_99]", true]);
-        assert.deepEqual(navigationTargets(h, rows), [null, 1, 0], `${mode}: rows map to their own records`);
+        assert.deepEqual(boundRowIndices(h, rows), [null, 1, 0], `${mode}: rows map to their own records`);
 
         if (mode === "clear") {
             h.root.insertAdjacentHTML("beforeend", emoticonFileRow("c_57"));
@@ -1449,7 +1429,7 @@ test("a row waiting behind a loading row still re-binds its record when that row
         h.nextPass();
         h.store.finishScan(false);
         assert.deepEqual(moderatorRowTexts(h), before, `${mode}: no record is added or lost`);
-        assert.deepEqual(navigationTargets(h, [ready]), [null, 0], `${mode}: the waiting row keeps its own record`);
+        assert.deepEqual(boundRowIndices(h, [ready]), [null, 0], `${mode}: the waiting row keeps its own record`);
 
         root.insertAdjacentHTML("beforeend", emoticonFileRow("c_57"));
         h.collect(root.lastElementChild);
@@ -1496,7 +1476,7 @@ test("a list cleared row by row does not merge a repeated message into the missi
     assert.equal(after[2][0], "가");
     assert.notEqual(after[2][1], first.recordId);
     assert.equal(after[2][2], true, "the new record is unread");
-    assert.deepEqual(navigationTargets(h, rows), [null, 0, 1], "only the redrawn record and the new one have rows");
+    assert.deepEqual(boundRowIndices(h, rows), [null, 0, 1], "only the redrawn record and the new one have rows");
 });
 
 test("a list cleared row by row keeps a repeated message apart from a capacity-evicted record", (t) => {
@@ -1522,11 +1502,11 @@ test("a list cleared row by row keeps a repeated message apart from a capacity-e
     assert.equal(after[1][0], "가", "the repeated message reaches the panel");
     assert.equal(after[1][2], true);
     assert.ok(!before.some(([, recordId]) => recordId === after[1][1]));
-    assert.deepEqual(navigationTargets(h, rows), [1, 2]);
+    assert.deepEqual(boundRowIndices(h, rows), [1, 2]);
 });
 
 test("a list cleared row by row still re-binds every record redrawn in the same order", (t) => {
-    // 대조: 제거 레코드가 여러 개여도 같은 순서로 다시 받은 백로그는 기존 기록·읽음·원본 이동 대상을 그대로 이어요.
+    // 대조: 제거 레코드가 여러 개여도 같은 순서로 다시 받은 백로그는 기존 기록·읽음·행 바인딩을 그대로 이어요.
     const h = createModules(
         t,
         moderatorRow({ text: "가" }) + moderatorRow({ text: "나" }) + moderatorRow({ text: "가" })
@@ -1542,7 +1522,7 @@ test("a list cleared row by row still re-binds every record redrawn in the same 
     for (const row of rows) h.collect(row);
     h.store.finishScan(true);
     assert.deepEqual(moderatorRowTexts(h), before);
-    assert.deepEqual(navigationTargets(h, rows), [0, 1, 2]);
+    assert.deepEqual(boundRowIndices(h, rows), [0, 1, 2]);
 
     // 첫 hydration이 끝난 뒤 다시 행별로 비우면 새 비움 범위예요. 이전 범위의 후보는 남지 않아요.
     clearListRowByRow(h);
@@ -1596,7 +1576,7 @@ test("a list cleared row by row still re-binds every record redrawn in the same 
             assert.equal(h.snapshot().length, 2, "nothing new while the first row loads");
             scenario.settle(h, rows);
             assert.deepEqual(moderatorRowTexts(h), before);
-            assert.deepEqual(navigationTargets(h, rows), [0, 1]);
+            assert.deepEqual(boundRowIndices(h, rows), [0, 1]);
         });
     }
 }
@@ -1614,4 +1594,91 @@ test("blind notice grammar recognizes Korean and English service labels and leav
     for (const text of ["메시지가 삭제된 이유를 알려 주세요", "hidden message in the song", "처리된 주문"]) {
         assert.equal(namespace.parser.isBlindNoticeText(text), false, text);
     }
+});
+
+test("moderator snapshots freeze verified emoticon bodyParts and keep untrusted URLs as tokens", (t) => {
+    const h = createModules(t);
+    const validSrc = `${ICON_BASE}/icon/c_57.png`;
+    h.root.innerHTML = [
+        measuredChatRow({
+            badge: ROLE_BADGE,
+            nickname: "운영자",
+            body: `공지 ${emoticonImage({ src: validSrc })} 끝`,
+        }),
+        measuredChatRow({
+            badge: ROLE_BADGE,
+            nickname: "운영자",
+            body: `차단 ${emoticonImage({ alt: "외부", src: "https://evil.example/e.png" })}`,
+        }),
+    ].join("");
+    for (const row of h.root.children) h.collect(row);
+    h.store.finishScan(true);
+
+    const [first, second] = h.snapshot();
+    assert.equal(Object.isFrozen(first.bodyParts), true);
+    assert.equal(Object.isFrozen(first.bodyParts[0]), true);
+    assert.deepEqual(
+        Array.from(first.bodyParts, (part) => ({ ...part })),
+        [
+            { type: "text", value: "공지 " },
+            { type: "image", src: validSrc, alt: "[이모티콘:c_57]" },
+            { type: "text", value: " 끝" },
+        ]
+    );
+    assert.deepEqual(Array.from(second.bodyParts), []);
+});
+
+test("panel updates rendered body when bodyParts backfill arrives while preserving nodes on appearance-only updates", (t) => {
+    const h = createModules(t);
+    const panel = h.namespace.createPanel({
+        onRead: () => {},
+        onRequestSync: () => {},
+    });
+    h.cleanup.push(() => panel.remove());
+    panel.mount(h.root);
+    const validSrc = `${ICON_BASE}/icon/face.png`;
+    const base = {
+        id: "data-chat-id:late-emoticon",
+        recordId: 1,
+        author: "운영자",
+        role: "manager",
+        text: "안녕 [이모티콘:face]",
+        bodyParts: [],
+        badges: [],
+        authorColor: "",
+        timestamp: "",
+        unread: true,
+    };
+    panel.render([base]);
+    const row = h.dom.window.document.querySelector(".bcct-moderator-row");
+    const textEl = row.querySelector(".bcct-moderator-row__text");
+    const initialTextNode = textEl.firstChild;
+    assert.equal(textEl.textContent, "안녕 [이모티콘:face]");
+    assert.equal(textEl.querySelector("img.bcct-moderator-row__emoticon"), null);
+
+    // 색상·읽음만 바뀌면 본문 텍스트 노드를 교체하지 않는다.
+    panel.render([{ ...base, unread: false, authorColor: "rgb(10, 20, 30)" }]);
+    assert.equal(h.dom.window.document.querySelector(".bcct-moderator-row"), row);
+    assert.equal(textEl.firstChild, initialTextNode);
+
+    // 같은 recordId에 bodyParts가 뒤늦게 채워지면 기존 행 본문을 이미지로 갱신한다.
+    const filled = {
+        ...base,
+        unread: false,
+        authorColor: "rgb(10, 20, 30)",
+        bodyParts: [
+            { type: "text", value: "안녕 " },
+            { type: "image", src: validSrc, alt: "[이모티콘:face]" },
+        ],
+    };
+    panel.render([filled]);
+    assert.equal(h.dom.window.document.querySelector(".bcct-moderator-row"), row);
+    const emoticon = textEl.querySelector("img.bcct-moderator-row__emoticon");
+    assert.ok(emoticon, "late bodyParts must render inline emoticon image in the existing row");
+    assert.equal(emoticon.getAttribute("src"), validSrc);
+    assert.equal(emoticon.getAttribute("alt"), "[이모티콘:face]");
+
+    // 이후 외형(색상)만 다시 바뀔 때는 본문 이모티콘 노드를 보존한다.
+    panel.render([{ ...filled, authorColor: "rgb(40, 50, 60)" }]);
+    assert.equal(textEl.querySelector("img.bcct-moderator-row__emoticon"), emoticon);
 });

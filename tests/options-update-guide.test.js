@@ -192,7 +192,8 @@ test("the real page receiver owns the guide after the options popup is closed", 
     page.dom.window.dispatchEvent(new page.dom.window.Event("blur"));
     assert.equal(page.document.querySelector("[data-bcug-view]"), guide);
     guide.querySelector("button").click();
-    assert.equal(page.document.querySelector("[data-bcug-view]"), null);
+    assert.equal(guide.hasAttribute("data-bcug-closing"), true);
+    await waitForCondition(() => page.document.querySelector("[data-bcug-view]") === null);
 });
 
 test("pending replay is sent once and a reply after popup closure cannot reopen UI", async (t) => {

@@ -1,5 +1,5 @@
 /**
- * features/sidebarCustomization.js — 치지직 사이드바의 배너 숨김과 팔로잉 채널 고정을 관리한다.
+ * features/sidebarCustomization.js — 치지직 사이드바의 배너 숨김과 팔로잉 채널 고정·정렬을 관리한다.
  *
  * 동작 위치: isolated world, chzzk.naver.com 전역의 #sidebar.
  * 하는 일: 옵션에 따라 사이드바의 치즈팜·N커넥트 배너와 선택한 구역을 숨기고, 팔로잉 새로고침 버튼 왼쪽에 고정
@@ -8,6 +8,9 @@
  *   고정 오프라인도 최상단에 모은다. 접힌 목록의 네이티브 상위 5개 밖에 고정 채널이 있으면 치지직이
  *   사용하는 팔로잉 API 순서에서 확인한 채널만 확장 소유 행으로 보충한다. React가 소유한 행은 이동하지
  *   않으며, 목록 갱신·DOM 재마운트·노드 재사용 때 현재 href를 다시 검증한다.
+ *   같은 고정 그룹 안에서 오프라인 채널을 종료 시각이나 누적 시청 시간으로 정렬하며,
+ *   온라인 채널 포함을 켜면 내가 많이 본 순에서 방송 중 채널도 함께 정렬한다. 원본 목록이
+ *   일부만 보일 때는 전체 팔로잉에서 현재 표시 개수만큼 선택한다.
  *   보충 행의 일반 클릭은 routeBridgePage.js에 DOM 이벤트로 전달해 치지직 라우터로 이동한다.
  *   팔로잉 링크 드래그는 고정 옵션과 독립적으로 URL 데이터를 전달하며, 드래그 종료 때 원래 속성을 복구한다.
  * 의존: CheeseSpannerSettings.normalizeOptions, CheeseSpanner.utils(bindFeatureOptions,
@@ -70,6 +73,8 @@
     const SOURCE_FINGERPRINT_ATTR = "data-bcsf-source-fingerprint";
     const SOURCE_BADGE_ATTR = "data-bcsf-channel-badge";
     const COLLAPSED_ROW_COUNT = 5;
+    const SORT_ATTR = "data-bcsf-sort";
+    const SORT_RANK = "--bcsf-sort-rank";
     const FOLLOWING_FETCH_SIZE = 505;
     const SOURCE_CACHE_TTL_MS = 60000;
     const SOURCE_RETRY_DELAY_MS = 30000;
@@ -125,6 +130,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
 #sidebar [${ORDER_GROUP_ATTR}="offline"]{
   order:0!important;
 }
+#sidebar [${SORT_ATTR}]>[${ROW_ATTR}="1"]{order:var(${SORT_RANK}, 505)!important}
 #sidebar [${SOURCE_HIDDEN_ATTR}="1"]{
   display:none!important;
 }
@@ -173,6 +179,10 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
   align-items:center;
   justify-content:center;
 }
+#${MODE_BUTTON_ID}:focus-visible{
+  outline:2px solid var(--bct-focus-ring);
+  outline-offset:1px;
+}
 #${MODE_BUTTON_ID}[aria-pressed="true"]{
   color:var(--bct-brand-text)!important;
   ${BRAND_LINE_PROPERTY};
@@ -216,9 +226,53 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     let sourceFetchController = null;
     let sourceBadgeAssets = new Map();
     const originalLinkStates = new WeakMap();
+    let sortTimer = 0;
+    let lastSortSample = 0;
+    let lastSortSignature = "";
+    let sortScope = null;
+    const followingSort = CheeseSpanner.followingSort?.create(resetSort, syncSort);
+
+    function sortsLive() {
+        return Boolean(followingSort && followingSort.mode === "watched" && followingSort.includeLive);
+    }
+
+    function customSort() {
+        if (!followingSort || followingSort.mode === "native") return false;
+        return !featureOptions.followingOfflineHidden || sortsLive();
+    }
+
+    function syncSort() {
+        syncStyle();
+        scheduleSync();
+    }
+
+    function stopSortObservation() {
+        clearTimeout(sortTimer);
+        sortTimer = 0;
+        lastSortSample = 0;
+        lastSortSignature = "";
+        followingSort?.cancel();
+    }
+
+    function resetSort() {
+        stopSortObservation();
+        resetSourceSnapshot();
+        syncStyle();
+        scheduleSync();
+    }
+
+    function sampleSort(entries, sampledAt, fromDom = false) {
+        if (document.hidden || followingSort?.mode !== "recent" || !entries.length) return;
+        const signature = entries.map((entry) => entry.channelId + (entry.isLive ? "+" : "-")).join(",");
+        if (fromDom && signature !== lastSortSignature) sampledAt = Date.now();
+        if (!sampledAt || (signature === lastSortSignature && sampledAt - lastSortSample < SOURCE_CACHE_TTL_MS)) return;
+        lastSortSample = sampledAt;
+        lastSortSignature = signature;
+        void followingSort.observe(entries, sampledAt);
+    }
 
     function getOrderGroup(channelId, isLive) {
-        if (pinnedChannelIds.has(channelId))
+        if (featureOptions.followingPinEnabled && pinnedChannelIds.has(channelId))
             return isLive || featureOptions.followingPinOfflineToTopEnabled ? "pinned" : "offline-pinned";
         return isLive ? "live" : "offline";
     }
@@ -298,7 +352,37 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
         };
     }
 
-    function mergeSourceFollowingEntries(liveJson, followingJson) {
+    function mergeSourceFollowingEntries(liveJson, followingJson, forSorting) {
+        if (forSorting) {
+            // 팔로우 관계와 현재 상태는 전체 목록 한 응답에서 결정한다. 라이브 목록은 순서만 제공한다.
+            const members = new Map();
+            for (const row of getSourceFollowingList(followingJson).slice(0, FOLLOWING_FETCH_SIZE)) {
+                if (typeof row?.streamer?.openLive !== "boolean") throw new Error("팔로잉 방송 상태 누락");
+                const entry = normalizeSourceEntry(row, row.streamer.openLive);
+                if (entry) members.set(entry.channelId, entry);
+            }
+            if (followingJson.content.totalCount > members.size) throw new Error("팔로잉 목록 일부 누락");
+            const entries = [];
+            for (const row of getSourceFollowingList(liveJson)) {
+                const id = row?.channelId || row?.channel?.channelId;
+                const member = members.get(id);
+                if (member?.isLive) {
+                    const liveEntry = normalizeSourceEntry(row, true);
+                    entries.push(
+                        liveEntry
+                            ? {
+                                  ...member,
+                                  liveCategoryValue: liveEntry.liveCategoryValue || member.liveCategoryValue,
+                                  concurrentUserCount: liveEntry.concurrentUserCount ?? member.concurrentUserCount,
+                                  cvExposure: row?.liveInfo ? liveEntry.cvExposure : member.cvExposure,
+                              }
+                            : member
+                    );
+                    members.delete(id);
+                }
+            }
+            return entries.concat(Array.from(members.values()));
+        }
         const seen = new Set();
         const merged = [];
         const append = (values, isLive) => {
@@ -321,19 +405,31 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     }
 
     function getSourceOrderRank(entry) {
-        const pinned = pinnedChannelIds.has(entry.channelId);
+        const pinned = featureOptions.followingPinEnabled && pinnedChannelIds.has(entry.channelId);
         if (pinned && (entry.isLive || featureOptions.followingPinOfflineToTopEnabled)) return 0;
         if (entry.isLive) return 1;
         if (pinned) return 2;
         return 3;
     }
 
-    function getDesiredCollapsedEntries() {
-        return sourceSnapshot
+    function orderedEntries(entries) {
+        const sorted = customSort();
+        const sortLive = sortsLive();
+        return entries
             .filter((entry) => !featureOptions.followingOfflineHidden || entry.isLive)
-            .map((entry, index) => ({ entry, index, rank: getSourceOrderRank(entry) }))
-            .sort((left, right) => left.rank - right.rank || left.index - right.index)
-            .slice(0, COLLAPSED_ROW_COUNT)
+            .map((entry, index) => ({
+                entry,
+                index,
+                rank: getSourceOrderRank(entry),
+                score: sorted && (!entry.isLive || sortLive) ? followingSort.score(entry.channelId) : 0,
+            }))
+            .sort(
+                (a, b) =>
+                    a.rank - b.rank ||
+                    (sorted && Number(b.entry.isLive) - Number(a.entry.isLive)) ||
+                    b.score - a.score ||
+                    a.index - b.index
+            )
             .map(({ entry }) => entry);
     }
 
@@ -507,13 +603,14 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     }
 
     function hasMissingPinnedChannel(rows) {
-        if (rows.length !== COLLAPSED_ROW_COUNT || !pinnedChannelIds.size) return false;
+        if (!featureOptions.followingPinEnabled || rows.length !== COLLAPSED_ROW_COUNT || !pinnedChannelIds.size)
+            return false;
         const renderedIds = new Set(rows.map((meta) => meta.channelId));
         return Array.from(pinnedChannelIds).some((channelId) => !renderedIds.has(channelId));
     }
 
-    function maybeLoadSourceSnapshot(rows) {
-        if (!hasMissingPinnedChannel(rows) || sourceFetchPromise) return;
+    function maybeLoadSourceSnapshot(rows, needFullSort) {
+        if ((!hasMissingPinnedChannel(rows) && !needFullSort) || sourceFetchPromise) return;
         const now = Date.now();
         if (sourceFetchedAt && now - sourceFetchedAt < SOURCE_CACHE_TTL_MS) return;
         if (sourceNextRetryAt > now) return;
@@ -522,12 +619,14 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
         const controller = new AbortController();
         sourceFetchController = controller;
         const headers = { Accept: "application/json" };
-        const badgeAssetsPromise = fetchJson(BADGE_ASSET_API_URL, { headers, signal: controller.signal }).catch(
-            (error) => {
-                if (!controller.signal.aborted) console.warn("[Cheese Spanner] 팔로잉 채널 배지 자산 조회 실패", error);
-                return null;
-            }
-        );
+        const badgeAssetsPromise =
+            needFullSort && sourceBadgeAssets.size
+                ? null
+                : fetchJson(BADGE_ASSET_API_URL, { headers, signal: controller.signal }).catch((error) => {
+                      if (!controller.signal.aborted)
+                          console.warn("[Cheese Spanner] 팔로잉 채널 배지 자산 조회 실패", error);
+                      return null;
+                  });
         sourceFetchPromise = Promise.all([
             fetchJson(`${FOLLOWING_API_BASE}/followings/live`, { headers, signal: controller.signal }),
             fetchJson(`${FOLLOWING_API_BASE}/followings?page=0&size=${FOLLOWING_FETCH_SIZE}&sortType=FOLLOW`, {
@@ -538,13 +637,23 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
         ])
             .then(([liveJson, followingJson, badgeAssetsJson]) => {
                 if (!runtimeInstalled || generation !== runtimeGeneration || controller.signal.aborted) return;
-                sourceSnapshot = mergeSourceFollowingEntries(liveJson, followingJson);
+                if (
+                    needFullSort &&
+                    (liveJson?.code !== 200 ||
+                        followingJson?.code !== 200 ||
+                        !Array.isArray(liveJson.content?.followingList) ||
+                        !Array.isArray(followingJson.content?.followingList))
+                ) {
+                    throw new Error("팔로잉 목록 응답을 확인할 수 없습니다.");
+                }
+                sourceSnapshot = mergeSourceFollowingEntries(liveJson, followingJson, needFullSort);
                 if (badgeAssetsJson) sourceBadgeAssets = normalizeSourceBadgeAssets(badgeAssetsJson);
-                sourceFetchedAt = Date.now();
+                sourceFetchedAt = now;
                 sourceNextRetryAt = 0;
             })
             .catch((error) => {
                 if (!runtimeInstalled || generation !== runtimeGeneration || controller.signal.aborted) return;
+                if (needFullSort) sourceSnapshot = [];
                 sourceNextRetryAt = Date.now() + SOURCE_RETRY_DELAY_MS;
                 console.warn("[Cheese Spanner] 팔로잉 고정용 전체 목록 조회 실패", error);
             })
@@ -556,26 +665,36 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
             });
     }
 
-    function syncCollapsedSourceRows(following) {
+    function rankedSourceForSort(rows) {
+        const byId = new Map(sourceSnapshot.map((entry) => [entry.channelId, entry.isLive]));
+        if (!rows.every((row) => byId.get(row.channelId) === row.isLive)) return [];
+        sampleSort(sourceSnapshot, sourceFetchedAt);
+        return orderedEntries(sourceSnapshot);
+    }
+
+    function syncSourceRows(following, rankedSource) {
         const { list, rows } = following;
-        maybeLoadSourceSnapshot(rows);
-        if (rows.length !== COLLAPSED_ROW_COUNT || !sourceSnapshot.length || !hasMissingPinnedChannel(rows)) {
+        const candidates = rankedSource ?? (hasMissingPinnedChannel(rows) ? orderedEntries(sourceSnapshot) : []);
+        if (!candidates.length) {
             clearSourcePresentation(list);
             return rows;
         }
 
-        const desiredEntries = getDesiredCollapsedEntries();
+        const desiredEntries = candidates.slice(0, rows.length);
         const desiredIds = new Set(desiredEntries.map((entry) => entry.channelId));
         const nativeById = new Map(rows.map((meta) => [meta.channelId, meta]));
         const missingEntries = desiredEntries.filter((entry) => !nativeById.has(entry.channelId));
-        if (!missingEntries.some((entry) => pinnedChannelIds.has(entry.channelId))) {
+        if (
+            !missingEntries.length ||
+            (!rankedSource && !missingEntries.some((entry) => pinnedChannelIds.has(entry.channelId)))
+        ) {
             clearSourcePresentation(list);
             return rows;
         }
 
         for (const meta of rows) {
             if (desiredIds.has(meta.channelId)) meta.row.removeAttribute(SOURCE_HIDDEN_ATTR);
-            else meta.row.setAttribute(SOURCE_HIDDEN_ATTR, "1");
+            else if (!meta.row.hasAttribute(SOURCE_HIDDEN_ATTR)) meta.row.setAttribute(SOURCE_HIDDEN_ATTR, "1");
         }
 
         const existingRows = new Map(
@@ -631,7 +750,13 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     }
 
     function syncStyle() {
-        if (featureOptions.sidebarCheeseFarmHidden || runtimeInstalled || sectionObserver) ensureStyle();
+        if (
+            featureOptions.sidebarCheeseFarmHidden ||
+            sectionObserver ||
+            (runtimeInstalled &&
+                (featureOptions.followingPinEnabled || featureOptions.followingOfflineHidden || customSort()))
+        )
+            ensureStyle();
         else document.getElementById(STYLE_ID)?.remove();
     }
 
@@ -753,9 +878,9 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
         }).some(Boolean);
     }
 
-    function findFollowingList(sidebar) {
+    function findFollowingList(sidebar, sectionWithTitle = null) {
         if (!(sidebar instanceof HTMLElement)) return null;
-        const sections = sidebar.querySelectorAll("nav, section");
+        const sections = sectionWithTitle ? [sectionWithTitle] : sidebar.querySelectorAll("nav, section");
         for (const section of sections) {
             if (!hasFollowingLink(section) && !FOLLOWING_TEXT_RE.test(normSpace(section.textContent))) continue;
             for (const list of section.querySelectorAll("ul, [role='list']")) {
@@ -827,6 +952,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
         row.removeAttribute(ORDER_GROUP_ATTR);
         row.removeAttribute(PINNED_ATTR);
         row.removeAttribute(CHANNEL_ATTR);
+        row.style.removeProperty(SORT_RANK);
     }
 
     function cleanupModeButtons(keep = null) {
@@ -842,6 +968,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
         document.querySelectorAll(`[${LIST_ATTR}]`).forEach((list) => {
             list.removeAttribute(LIST_ATTR);
             list.removeAttribute(PIN_MODE_ATTR);
+            list.removeAttribute(SORT_ATTR);
         });
         document.querySelectorAll(`[${ROW_ATTR}]`).forEach(cleanupRow);
         document.querySelectorAll(`[${PIN_TARGET_ATTR}]`).forEach(restorePinTarget);
@@ -905,7 +1032,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
         if (row.getAttribute(ROW_ATTR) !== "1") row.setAttribute(ROW_ATTR, "1");
         if (row.getAttribute(CHANNEL_ATTR) !== channelId) row.setAttribute(CHANNEL_ATTR, channelId);
 
-        const isPinned = pinnedChannelIds.has(channelId);
+        const isPinned = featureOptions.followingPinEnabled && pinnedChannelIds.has(channelId);
         row.querySelectorAll(`[${PIN_TARGET_ATTR}]`).forEach((target) => {
             if (target !== link) restorePinTarget(target);
         });
@@ -920,23 +1047,59 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     }
 
     function syncPinUi() {
-        if (!runtimeInstalled || !featureOptions.followingPinEnabled) {
+        const sidebar = getSidebar();
+        const title = followingSort?.syncTitle(sidebar);
+        const sorted = customSort() && Boolean(title);
+        if (!runtimeInstalled || (!featureOptions.followingPinEnabled && !sorted)) {
+            followingSort?.setWatchVisible(false);
+            if (sortScope) {
+                sortScope = null;
+                resetSort();
+            }
             pinList = null;
             cleanupUi();
             return;
         }
-        if (!pinnedIdsLoaded) return;
+        if (featureOptions.followingPinEnabled && !pinnedIdsLoaded) return;
 
-        const sidebar = getSidebar();
-        const following = findFollowingList(sidebar);
+        const following = findFollowingList(sidebar, title?.closest("nav, section"));
+        const scope = sorted && following?.section.contains(title) ? following.list : null;
+        if (sortScope !== scope) {
+            sortScope = scope;
+            resetSort();
+        }
+        const visibleSort = Boolean(
+            scope &&
+            !document.hidden &&
+            title.checkVisibility?.() !== false &&
+            !following.section.querySelector('[aria-label="접힘, 펼치기"][aria-expanded="false"]')
+        );
+        followingSort?.setWatchVisible(visibleSort);
+        const needFullSort =
+            visibleSort &&
+            followingSort.hasSortData &&
+            Boolean(following.section.querySelector('button[aria-label="더보기"]'));
         pinList = following?.list || null;
-        const rows = following ? syncCollapsedSourceRows(following) : [];
+        if (following) maybeLoadSourceSnapshot(following.rows, needFullSort);
+        const rankedSource = needFullSort ? rankedSourceForSort(following.rows) : null;
+        const rows = following ? syncSourceRows(following, rankedSource) : [];
+        if (visibleSort && followingSort.mode === "recent") {
+            // 반복 렌더링만으로 오래된 오프라인 상태를 새 목록 조회처럼 기록하지 않는다.
+            if (!needFullSort || (!rankedSource.length && sourceNextRetryAt > Date.now()))
+                sampleSort(following.rows, followingSort.nativeSampledAt, true);
+            if (needFullSort && !sortTimer)
+                sortTimer = setTimeout(() => {
+                    sortTimer = 0;
+                    scheduleSync();
+                }, SOURCE_CACHE_TTL_MS);
+        } else if (sortTimer) stopSortObservation();
         const activeRows = new Set(rows.map((meta) => meta.row));
 
         document.querySelectorAll(`[${LIST_ATTR}]`).forEach((list) => {
             if (list !== following?.list) {
                 list.removeAttribute(LIST_ATTR);
                 list.removeAttribute(PIN_MODE_ATTR);
+                list.removeAttribute(SORT_ATTR);
             }
         });
         document.querySelectorAll(`[${ROW_ATTR}]`).forEach((row) => {
@@ -949,11 +1112,23 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
             return;
         }
         if (following.list.getAttribute(LIST_ATTR) !== "1") following.list.setAttribute(LIST_ATTR, "1");
+        for (const meta of rows) syncRow(meta);
+        if (scope) {
+            if (scope.getAttribute(SORT_ATTR) !== followingSort.mode) scope.setAttribute(SORT_ATTR, followingSort.mode);
+            const ordered = rankedSource?.length ? rankedSource : orderedEntries(rows);
+            const ranks = new Map(ordered.map((entry, index) => [entry.channelId, index]));
+            for (const { row, channelId } of rows) {
+                const rank = String(ranks.get(channelId) ?? FOLLOWING_FETCH_SIZE);
+                if (row.style.getPropertyValue(SORT_RANK) !== rank) row.style.setProperty(SORT_RANK, rank);
+            }
+        } else if (following.list.hasAttribute(SORT_ATTR)) {
+            following.list.removeAttribute(SORT_ATTR);
+            for (const { row } of rows) row.style.removeProperty(SORT_RANK);
+        }
         if (pinModeEnabled) {
             if (following.list.getAttribute(PIN_MODE_ATTR) !== "1") following.list.setAttribute(PIN_MODE_ATTR, "1");
         } else following.list.removeAttribute(PIN_MODE_ATTR);
-        for (const meta of rows) syncRow(meta);
-        syncModeButton(findFollowingRefreshButton(following.section));
+        syncModeButton(featureOptions.followingPinEnabled ? findFollowingRefreshButton(following.section) : null);
     }
 
     function scheduleSync() {
@@ -987,7 +1162,16 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     }
 
     function syncMutatedFollowingRows(mutations) {
-        const list = featureOptions.followingPinEnabled ? pinList : offlineList;
+        if (
+            followingSort &&
+            !featureOptions.followingPinEnabled &&
+            !featureOptions.followingOfflineHidden &&
+            !customSort()
+        ) {
+            followingSort.syncTitle(getSidebar());
+            return;
+        }
+        const list = featureOptions.followingPinEnabled || customSort() ? pinList : offlineList;
         const section = list?.closest("nav, section");
         const sectionChanged = mutations.some((mutation) => {
             const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
@@ -1013,7 +1197,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
                 for (const node of mutation.addedNodes) addRow(node);
                 for (const node of mutation.removedNodes) {
                     if (node.parentElement === list) continue;
-                    if (featureOptions.followingPinEnabled) cleanupRow(node);
+                    if (featureOptions.followingPinEnabled || customSort()) cleanupRow(node);
                     if (hiddenOfflineRows.delete(node)) node.removeAttribute(OFFLINE_HIDDEN_ATTR);
                 }
             }
@@ -1022,7 +1206,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
         // Our attributes are not observed; syncPinIndicator reuses an existing icon.
         for (const row of rows) {
             const meta = getRowMeta(row);
-            if (featureOptions.followingPinEnabled) {
+            if (featureOptions.followingPinEnabled || customSort()) {
                 if (meta) syncRow(meta);
                 else cleanupRow(row);
             }
@@ -1037,8 +1221,15 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     }
 
     function shouldRescanFollowing(mutations) {
+        if (
+            followingSort &&
+            !featureOptions.followingPinEnabled &&
+            !featureOptions.followingOfflineHidden &&
+            !customSort()
+        )
+            return false;
         const list = pinList;
-        if (!featureOptions.followingPinEnabled || !list?.isConnected) return true;
+        if ((!featureOptions.followingPinEnabled && !customSort()) || !list?.isConnected) return true;
         const rows = Array.from(list.children);
         // Collapsed lists need source supplementation; only expanded native rows can settle locally.
         if (
@@ -1321,7 +1512,16 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
             REFRESH_LABEL_RE.test(normSpace(refreshButton.getAttribute("aria-label")))
         ) {
             const following = findFollowingList(getSidebar());
-            if (following?.section.contains(refreshButton)) invalidateSourceSnapshot();
+            if (
+                following?.section.contains(refreshButton) &&
+                (!customSort() || event.isTrusted || Date.now() - sourceFetchedAt >= SOURCE_CACHE_TTL_MS)
+            ) {
+                invalidateSourceSnapshot();
+                if (customSort()) {
+                    if (event.isTrusted) lastSortSignature = "";
+                    scheduleSync();
+                }
+            }
         }
         if (event.defaultPrevented || event.button !== 0 || hasNavigationModifier(event)) return;
         const meta = getPinTargetMeta(event.target);
@@ -1366,7 +1566,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
         }
         runtimeInstalled = true;
         const generation = ++runtimeGeneration;
-        ensureStyle();
+        syncStyle();
         document.addEventListener("click", handleClick, true);
         document.addEventListener("keydown", handleKeyDown, true);
         removeStorageChangeListener = startStorageChangeListener(handlePinnedStorageChange);
@@ -1428,9 +1628,10 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
         applySectionOptions();
         if (!featureOptions.followingPinEnabled) {
             pinModeEnabled = false;
-            resetSourceSnapshot();
+            if (!customSort()) resetSourceSnapshot();
         }
-        if (featureOptions.followingPinEnabled || featureOptions.followingOfflineHidden) installRuntime();
+        if (followingSort || featureOptions.followingPinEnabled || featureOptions.followingOfflineHidden)
+            installRuntime();
         else uninstallRuntime();
         syncStyle();
     }
@@ -1442,6 +1643,31 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     window.addEventListener("dragstart", startFollowingDrag, true);
     window.addEventListener("dragend", restoreFollowingDrag, true);
     window.addEventListener("pagehide", restoreFollowingDrag);
+    if (followingSort) {
+        document.addEventListener("visibilitychange", () => {
+            if (document.hidden) {
+                followingSort.close();
+                followingSort.setWatchVisible(false);
+                stopSortObservation();
+            } else if (customSort()) {
+                invalidateSourceSnapshot();
+                scheduleSync();
+            }
+        });
+        startPageChangeDetection(() => {
+            followingSort.close();
+            if (customSort()) resetSort();
+        });
+        window.addEventListener("pagehide", () => {
+            followingSort.close();
+            followingSort.setWatchVisible(false);
+            stopSortObservation();
+            resetSourceSnapshot();
+        });
+        window.addEventListener("pageshow", () => {
+            if (customSort()) scheduleSync();
+        });
+    }
     window.addEventListener("blur", restoreFollowingDrag);
     startPageChangeDetection(restoreFollowingDrag);
     bindFeatureOptions(applyOptions);

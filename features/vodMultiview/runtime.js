@@ -100,10 +100,11 @@
     z-index: 12;
     pointer-events: none;
 }
-#${LAUNCHER_ID} { position:relative; display:inline-flex; align-items:center; justify-content:center; flex:none; box-sizing:border-box; width:36px; height:36px; margin-left:10px; padding:6px; border:0; border-radius:var(--bct-radius-sm); background:transparent; color:inherit; cursor:pointer; }
+#${LAUNCHER_ID} { position:relative; display:inline-flex; align-items:center; justify-content:center; flex:none; box-sizing:border-box; width:36px; height:36px; margin-left:10px; padding:6px; border:0; border-radius:50%; background:transparent; color:inherit; cursor:pointer; }
 #${LAUNCHER_ID} svg { width:24px; height:24px; pointer-events:none; }
-#${LAUNCHER_ID}:hover { background:rgba(255,255,255,.2); }
-#${LAUNCHER_ID}[aria-pressed="true"] { color:var(--bct-brand); }
+#${LAUNCHER_ID}:hover { background:color-mix(in srgb,var(--bct-viewer-fg) 20%,transparent); }
+#${LAUNCHER_ID}[aria-pressed="true"] { color:var(--bct-brand); background:color-mix(in srgb,var(--bct-brand) 14%,transparent); }
+#${LAUNCHER_ID}[aria-pressed="true"]:hover { background:color-mix(in srgb,var(--bct-brand) 24%,transparent); }
 #${CHAT_BUTTON_ID} { display:inline-flex; align-items:center; justify-content:center; flex:none; width:30px; height:30px; margin:0 2px 0 0; padding:0; border:0; border-radius:var(--bct-radius-md); background:transparent; color:var(--bct-text-muted); cursor:pointer; }
 #${CHAT_BUTTON_ID}:hover { color:var(--bct-text); background:var(--bct-hover); }
 #${CHAT_BUTTON_ID}[aria-expanded="true"] { color:var(--bct-text); background:var(--bct-brand-weak); }

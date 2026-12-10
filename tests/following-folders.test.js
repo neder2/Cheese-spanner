@@ -1240,6 +1240,21 @@ test("a collapsed folder marks its live count partial while the native list has 
     assert.equal(live().hasAttribute("title"), false);
 });
 
+test("an open folder expands when recent sorting displaced its only native channel", async (t) => {
+    const { document } = await setup(
+        t,
+        { followingFoldersEnabled: true, [KEY]: stateOf(folder("games", "게임", [A])) },
+        { collapsedList: true }
+    );
+    await waitForCondition(() => headerButton(document, "게임"));
+    const row = document.getElementById("rowA");
+    const more = document.getElementById("moreButton");
+    assert.equal(more.nativeClicks, 0);
+    row.parentElement.setAttribute("data-bcsf-sort", "recent");
+    row.setAttribute("data-bcsf-source-hidden", "1");
+    await waitForCondition(() => more.nativeClicks > 0);
+});
+
 test("an open folder presses 더보기 until its channels are built, and the user's own 접기 holds until a folder opens", async (t) => {
     const saved = stateOf(folder("games", "게임", [A]), folder("talk", "토크", [E], true));
     const { chrome, dom, document, store } = await setup(
