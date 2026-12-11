@@ -2615,3 +2615,84 @@ test("a following link drag whose row a list refresh removed still lets row tool
         assert.equal(link.draggable, false, `${ending} restores the link's drag attributes`);
     }
 });
+
+test("supplemental collapsed rows use grade-specific verified mark images for PARTNER, CHALLENGER, OFFICIAL and fallbacks", async (t) => {
+    const ids = "abcdef1234".split("").map((c) => c.repeat(32));
+    const dom = createSidebarDom(createFakeChrome({ followingPinEnabled: false }));
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const list = document.getElementById("followingList");
+    list.replaceChildren(
+        ...ids.slice(0, 5).map((id) => {
+            const row = createNativePartyRow(document, id);
+            row.querySelector("a").href = "/live/" + id;
+            return row;
+        })
+    );
+    list.insertAdjacentHTML("afterend", '<button aria-label="더보기">더보기</button>');
+
+    const cases = [
+        { id: ids[5], verifiedMark: true, verifiedMarkType: "PARTNER" },
+        { id: ids[6], verifiedMark: true, verifiedMarkType: "CHALLENGER" },
+        { id: ids[7], verifiedMark: true, verifiedMarkType: "OFFICIAL" },
+        { id: ids[8], verifiedMark: true, verifiedMarkType: null },
+        { id: ids[9], verifiedMark: false, verifiedMarkType: "PARTNER" },
+    ];
+    const followingRows = [
+        ...ids.slice(0, 5).map((id, i) => ({
+            channelId: id,
+            channel: { channelId: id, channelName: "원본 " + i, verifiedMark: true, verifiedMarkType: "PARTNER" },
+            streamer: { openLive: true },
+        })),
+        ...cases.map((item, i) => ({
+            channelId: item.id,
+            channel: {
+                channelId: item.id,
+                channelName: "보충 " + i,
+                verifiedMark: item.verifiedMark,
+                verifiedMarkType: item.verifiedMarkType,
+            },
+            streamer: { openLive: true },
+        })),
+    ];
+    const liveRows = followingRows.map((row, i) => ({
+        channelId: row.channelId,
+        channel: row.channel,
+        liveInfo: { liveCategoryValue: `카테고리 ${i}`, concurrentUserCount: 1000 + i, cvExposure: true },
+    }));
+
+    dom.window.fetch = async (url) => {
+        const p = new URL(url).pathname;
+        let content;
+        if (p.endsWith("/followings/live")) content = { followingList: liveRows };
+        else if (p.endsWith("/followings"))
+            content = { followingList: followingRows, totalCount: followingRows.length };
+        else content = { data: [] };
+        return { ok: true, json: async () => ({ code: 200, content }) };
+    };
+
+    installSortHarness(dom, {
+        "cheese-spanner:following-sort": "watched",
+        "cheese-spanner:following-sort-include-live": true,
+        betterChzzkLiveWatchHistory: {
+            entries: cases.map((item, i) => ({
+                id: `live:case-${i}`,
+                channelId: item.id,
+                watchedSeconds: 1000 - i * 100,
+            })),
+        },
+    });
+
+    await waitForCondition(() => list.querySelectorAll("li[data-bcsf-source-row]").length === 5);
+
+    const badgeImgSrc = (channelId) =>
+        list.querySelector(
+            `li[data-bcsf-source-row][data-bcsf-channel-id="${channelId}"] [data-bcsf-channel-badge="verified"] img`
+        )?.src || null;
+
+    assert.equal(badgeImgSrc(ids[5]), "https://ssl.pstatic.net/static/nng/glive/image/icon_partner_mark.png");
+    assert.equal(badgeImgSrc(ids[6]), "https://ssl.pstatic.net/static/nng/glive/image/icon_challenger_mark.png");
+    assert.equal(badgeImgSrc(ids[7]), "https://ssl.pstatic.net/static/nng/glive/image/icon_official_mark.png");
+    assert.equal(badgeImgSrc(ids[8]), "https://ssl.pstatic.net/static/nng/glive/image/icon_official_mark.png");
+    assert.equal(badgeImgSrc(ids[9]), null);
+});

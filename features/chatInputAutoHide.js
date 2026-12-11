@@ -25,7 +25,8 @@
     const INPUT_AREA_SELECTOR = ':is([class^="_area_"], [class*=" _area_"])';
     const EDITABLE_SELECTOR = 'textarea, input[type="text"], [contenteditable]:not([contenteditable="false"])';
     const POPUP_SELECTOR =
-        '[role="dialog"], [role="menu"], [role="listbox"], [role="tabpanel"], button[aria-expanded="true"], [role="button"][aria-expanded="true"]';
+        '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="tabpanel"], button[aria-expanded="true"], [role="button"][aria-expanded="true"]';
+    const ASIDE_POPUP_SELECTOR = ':scope > [role="alertdialog"], :scope > [role="dialog"]';
     const CLOSE_DELAY_MS = 1000;
 
     let options = CheeseSpannerSettings.normalizeOptions();
@@ -92,7 +93,11 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
             node.classList.contains("bcct-moderator-box")
         )
             return true;
-        if (node.matches('[role="log"], div:first-child:has(> h2)') || node.querySelector('[role="log"]')) return true;
+        if (
+            node.matches('[role="log"], [role="alertdialog"], [role="dialog"], div:first-child:has(> h2)') ||
+            node.querySelector('[role="log"]')
+        )
+            return true;
         return false;
     }
 
@@ -121,9 +126,15 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
     }
 
     function hasOpenPopup() {
-        if (!inputArea?.isConnected) return false;
-        for (const candidate of inputArea.querySelectorAll(POPUP_SELECTOR)) {
-            if (isNodeVisible(candidate)) return true;
+        if (inputArea?.isConnected) {
+            for (const candidate of inputArea.querySelectorAll(POPUP_SELECTOR)) {
+                if (isNodeVisible(candidate)) return true;
+            }
+        }
+        if (aside?.isConnected) {
+            for (const candidate of aside.querySelectorAll(ASIDE_POPUP_SELECTOR)) {
+                if (isNodeVisible(candidate)) return true;
+            }
         }
         return false;
     }
@@ -326,21 +337,32 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
         attachBinding(nextAside, nextInput);
     }
 
+    function isSensorNode(node) {
+        return node === sensor || (node instanceof Element && node.id === SENSOR_ID);
+    }
+
     function relevantMutations(rows) {
         return rows.some((row) => {
-            if (row.target === sensor || sensor?.contains(row.target)) return false;
-            if (row.target instanceof Element && row.target.closest(`${ASIDE_SELECTOR} [role="log"]`)) return false;
-            if (row.target === aside) {
-                const touched = [...row.addedNodes, ...row.removedNodes];
-                return touched.some((node) => node !== sensor);
+            if (isSensorNode(row.target) || sensor?.contains(row.target)) return false;
+            if (
+                row.target instanceof Element &&
+                (row.target.closest(`${ASIDE_SELECTOR} [role="log"]`) || row.target.closest(".bcct-moderator-box"))
+            )
+                return false;
+            const touched = [...row.addedNodes, ...row.removedNodes];
+            if (row.target === aside || (row.target instanceof Element && row.target.matches(ASIDE_SELECTOR))) {
+                return touched.some((node) => !isSensorNode(node));
             }
-            return [...row.addedNodes, ...row.removedNodes].some(
+            if (row.target instanceof Element && row.target.closest(ASIDE_SELECTOR)) {
+                if (inputArea?.isConnected && inputArea.matches(INPUT_AREA_SELECTOR) && inputArea.contains(row.target))
+                    return false;
+                return touched.some((node) => node instanceof Element && !isSensorNode(node));
+            }
+            return touched.some(
                 (node) =>
                     node instanceof Element &&
-                    node !== sensor &&
-                    (node.matches(ASIDE_SELECTOR) ||
-                        Boolean(node.querySelector(ASIDE_SELECTOR)) ||
-                        (aside && aside.contains(node) && !node.closest('[role="log"]')))
+                    !isSensorNode(node) &&
+                    (node.matches(ASIDE_SELECTOR) || Boolean(node.querySelector(ASIDE_SELECTOR)))
             );
         });
     }
@@ -354,6 +376,7 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
             options: { childList: true, subtree: true },
             shouldSchedule: relevantMutations,
             schedule,
+            onBodyReady: () => schedule(),
         });
         routeCleanup = startPageChangeDetection(() => schedule());
         sync();

@@ -172,6 +172,14 @@ MAIN이 늦게 준비되면 같은 루트·작성자·본문·재사용 신호·
 
 채팅 자동 복구의 새로고침·위치 전달 경로는 제거됐어요. 이전 문서가 남긴 `betterchzzk:vod-chat-resume`·`betterchzzk:vod-chat-reload:` 값은 현재 런타임에서 읽거나 적용하지 않아요. 이를 지우기 위한 별도 사이트 저장소 정리 스크립트는 추가하지 않아요.
 
+### 생방송 이어보기 핀
+
+`vodLiveResumeEnabled`(sync, 기본 켜짐)는 isolated `features/vodLiveResume.js`가 `/video/{videoNo}`에서만 실행해요. 공용 `shared/vodDetailStore.js`로 `/service/v2/videos/{videoNo}` 상세와 `betterChzzkLiveWatchHistory` 스냅샷을 `vodBroadcastClock.js`와 공유하고, `shared/vodTimeline.js`·`shared/vodLiveResumeModel.js`로 `videoType: "REPLAY"`, 채널 ID 일치, 60초 이내 `liveOpenDate` 일치(`liveId` 충돌 거부)와 완전한 분할 세그먼트 시간축을 검증해요.
+
+- 핀 레이어 `#cheese-spanner-vod-live-resume-layer`는 `.pzp-pc__bottom > .pzp-pc__progress-slider` **앞**(`slider.before`)에 붙여 댓글 챕터의 인접 형제 선택자(`[data-bcvc-chapter-slider] + [data-bcvc-chapter-controls]`)를 보존해요. 재생바 앵커는 실제 전환(`.1s ease-in`)이 적용되는 `.pzp-ui-progress__wrap .pzp-ui-progress__bg`의 높이와 상단을 `ResizeObserver`로 추적해요.
+- `.pzp-pc--adbreak`·`.pzp-pc--beforeplay`·`.pzp-pc--ended`·`.pzp-pc--dialog`에서는 숨기고 이동을 막아요.
+- 신뢰된 핀 클릭은 `Math.max(0, cutoffSeconds - 8)`로 `video.currentTime`을 옮기고 `cheese-spanner:vod-user-seek` 이벤트를 발행한 뒤 핀을 제거해요. 재생·탐색이 `cutoffSeconds - 15` 이상에 도달해도 핀을 제거하며, 일반 탭에서는 `cheese-spanner:vod-live-resume-consumed:<videoNo>`에 `true`를 기록해요. 진입 시 `currentTime >= cutoffSeconds - 30`이면 처음부터 표시하지 않아요.
+
 ## 다시보기 멀티뷰의 재생과 시간축
 
 Isolated에서 GET `/service/v3/videos/{videoNo}`의 응답 번호·채널·공개 `REPLAY`를 확인해요. `ABR_HLS`의 보조 재생에는 재생 키가 필요해요. 치지직이 `liveRewindPlaybackJson`을 제공하는 공개 다시보기는 영상 ID·길이·공개 재생 상태가 일치하는 HLS 응답을 사용해요. 상세 정보가 영상 길이를 정수 초로 주면 리와인드 길이를 초 단위로 반올림해 대조하며, 리와인드 응답 길이는 상세보다 최대 10초 짧거나 2초 긴 범위까지 허용하고(2026-11-26 공개 리와인드 표본에서 `meta.duration`이 실제 HLS 길이·상세보다 세그먼트 1개 이상 짧은 사례 반영), 플레이어에는 원래 정밀도의 값을 전달해요. 방송 시작은 `liveOpenDate`, 구간 끝은 시작에 영상 길이를 더한 값이며 시작 포함·끝 제외예요. 분할 가능성이 있거나 종료 시각이 길이와 충돌하는 응답은 시각 확인 불가예요. 실제 플레이어 길이와 응답 길이의 차이가 2초를 넘는 경우에도 동기화하지 않아요.
@@ -317,9 +325,9 @@ local `betterchzzkFollowingLiveTitleHistory`(키 이름은 호환 식별자)는 
 
 isolated는 현재 메인 video의 `data-bcsi-request`에 `{version:1, requestId}`를 쓰고 같은 video에서 `cheese-spanner:stream-info:read` 이벤트를 발생시켜요. requestId는 길이 1–128의 문자열이며 다른 요청 필드를 받지 않아요. MAIN은 document capture 리스너에서 현재 메인·경로·소유권을 확인하고 같은 video의 `data-bcsi-result`에 동기로 응답해요. 잘못된 요청이나 다른 video에는 응답하지 않아요.
 
-결과 필드는 `{version, requestId, route, status, reason, mode, trackId, sourceToken, trackWidth, trackHeight, onLive}`예요. version은 1, route는 pathname, status는 `ready | unavailable`이에요. ready의 reason은 `ok`이고, unavailable의 reason은 `unsupported-route | player-missing | ambiguous-player | track-missing | player-changed`예요. mode는 `low-latency | standard | unknown`이며 저지연은 확인된 `low-latency`·`low-latency-p2p`, 일반은 `main`·`p2p` 종류에만 대응해요.
+결과 필드는 `{version, requestId, route, status, reason, mode, trackId, sourceToken, trackWidth, trackHeight, trackCodec, onLive}`예요. version은 1, route는 pathname, status는 `ready | unavailable`이에요. ready의 reason은 `ok`이고, unavailable의 reason은 `unsupported-route | player-missing | ambiguous-player | track-missing | player-changed`예요. mode는 `low-latency | standard | unknown`이며 저지연은 확인된 `low-latency`·`low-latency-p2p`, 일반은 `main`·`p2p` 종류에만 대응해요.
 
-trackId는 확인된 문자열 또는 null, 크기는 유효한 양수 숫자 또는 null, onLive는 확인한 boolean 또는 null이에요. sourceToken은 메인·provider·소스를 구분하는 페이지 내 임시 문자열이며 원격 미디어 URL이나 React 객체를 넘기지 않아요. unavailable에서는 mode가 unknown이고 나머지 트랙·소스·크기·onLive는 모두 null이에요. 읽는 동안 소유권이 바뀌면 player-changed로 처리하고, 같은 pane을 공유해도 서로 다른 소유 플레이어가 있으면 모호한 결과예요.
+trackId는 확인된 문자열 또는 null, 크기는 유효한 양수 숫자 또는 null, trackCodec은 선택 트랙의 `dataset.videoCodec`에서 정규화한 대문자 코덱 문자열(1–32자, `[A-Z0-9._-]`) 또는 null, onLive는 확인한 boolean 또는 null이에요. sourceToken은 메인·provider·소스를 구분하는 페이지 내 임시 문자열이며 원격 미디어 URL이나 React 객체를 넘기지 않아요. unavailable에서는 mode가 unknown이고 나머지 트랙·소스·크기·코덱·onLive는 모두 null이에요. 읽는 동안 소유권이나 트랙 코덱이 바뀌면 player-changed로 처리하고, 같은 pane을 공유해도 서로 다른 소유 플레이어가 있으면 모호한 결과예요.
 
 메인 다시보기에서 현재 영상과 플레이어의 소유 관계가 확인되면 `candidateHeights`로 검증된 트랙 높이 목록을 반환해요. 숫자 높이만 중복 없이 내림차순으로 전달해요. 선택적 `qualityFallback`은 다음 조건에서 반환해요. 자동 화질 목표가 480p일 때 트랙 목록의 모든 항목과 수동 트랙의 높이를 확인해요. 선택 가능한 480p가 없고 그 아래 최선의 트랙을 재생 중일 때 그 높이를 반환해요. 스트림 정보는 실제 재생 높이와 일치할 때 480p 미제공 사유를 표시해요. 이 읽기 자체는 화질을 바꾸지 않아요.
 

@@ -976,7 +976,7 @@ test("manifest loads shared and playback scripts in the expected worlds", () => 
 
     assert.ok(mainScript);
     assert.ok(isolatedScript);
-    assert.equal(manifest.version, "1.5.1");
+    assert.equal(manifest.version, "1.5.2");
     assert.equal(packageJson.version, manifest.version);
     assert.equal(packageLock.version, manifest.version);
     assert.equal(packageLock.packages[""].version, manifest.version);
@@ -1072,7 +1072,24 @@ test("manifest loads shared and playback scripts in the expected worlds", () => 
     assert.ok(isolatedScript.js.indexOf("shared/selectors.js") > isolatedScript.js.indexOf("shared/data.js"));
     assert.ok(isolatedScript.js.indexOf("shared/selectors.js") < isolatedScript.js.indexOf("content.js"));
     assert.ok(isolatedScript.js.includes("shared/vodTimeline.js"));
+    assert.ok(isolatedScript.js.includes("shared/vodLiveResumeModel.js"));
+    assert.ok(isolatedScript.js.includes("shared/vodDetailStore.js"));
+    assert.ok(isolatedScript.js.includes("features/vodLiveResume.js"));
     assert.ok(isolatedScript.js.indexOf("shared/vodTimeline.js") > isolatedScript.js.indexOf("content.js"));
+    assert.ok(
+        isolatedScript.js.indexOf("shared/vodTimeline.js") < isolatedScript.js.indexOf("shared/vodLiveResumeModel.js")
+    );
+    assert.ok(
+        isolatedScript.js.indexOf("shared/vodLiveResumeModel.js") <
+            isolatedScript.js.indexOf("shared/vodDetailStore.js")
+    );
+    assert.ok(
+        isolatedScript.js.indexOf("shared/vodDetailStore.js") <
+            isolatedScript.js.indexOf("features/vodBroadcastClock.js")
+    );
+    assert.ok(
+        isolatedScript.js.indexOf("shared/vodDetailStore.js") < isolatedScript.js.indexOf("features/vodLiveResume.js")
+    );
     assert.ok(
         isolatedScript.js.indexOf("shared/vodTimeline.js") < isolatedScript.js.indexOf("features/vodBroadcastClock.js")
     );

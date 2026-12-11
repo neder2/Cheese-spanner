@@ -108,6 +108,13 @@
                 "팔로잉 채널 정렬(온라인 포함 선택), 영상 밝기 조절(기본 꺼짐), 채팅 입력창 자동 숨기기(기본 꺼짐), 컴프레서 출력 볼륨 최대 300%, 재생 오류 시 자동 새로고침, 이모티콘 표시 및 UI 개선",
             cards: Object.freeze([]),
         }),
+        "1.5.2": Object.freeze({
+            version: "1.5.2",
+            title: "새 기능",
+            summary:
+                "다시보기 재생바 생방송 이어보기 핀 표시(기본 켜짐), HEVC 송출 방송 1080p·720p 화질 적용 수정, 스트림 정보에 영상 코덱(HEVC 여부) 표시 추가, 채팅 입력창 자동 숨기기 안정화",
+            cards: Object.freeze([]),
+        }),
     });
     globalThis.CheeseSpannerUpdateGuide = Object.freeze({
         MESSAGE_TYPE: "cheese-spanner:update-guide",

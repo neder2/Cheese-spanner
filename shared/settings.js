@@ -119,6 +119,7 @@
             step: AUDIO_COMPRESSOR_MAX_VOLUME_STEP,
         },
         vodBroadcastClockEnabled: { kind: "bool", default: true, feature: true },
+        vodLiveResumeEnabled: { kind: "bool", default: true, feature: true },
         timeMachineLagLabelEnabled: { kind: "bool", default: true, feature: true },
         streamInfoEnabled: { kind: "bool", default: true, feature: true },
         adblockPopupEnabled: { kind: "bool", default: true, feature: true },

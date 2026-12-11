@@ -225,3 +225,87 @@ test("suppresses hover open during panel height dragging and cleans up on OFF an
     assert.equal(f.doc.getElementById(STYLE_ID), null);
     assert.equal(f.aside().hasAttribute(ACTIVE_ATTR), false);
 });
+
+test("binds when input area mounts after aside-chatting or remounts inside the same aside", async (t) => {
+    const SHELL_HTML = `<div id="layout-body">
+  <aside id="aside-chatting">
+    <div class="live_chatting_header"><h2>채팅</h2></div>
+  </aside>
+</div>`;
+    const f = fixture(t, { html: SHELL_HTML });
+    await waitForAsyncCallbacks();
+
+    // Initial sync ran while only the header existed, so nothing is bound yet.
+    assert.equal(f.sensor(), null);
+    assert.equal(f.aside().hasAttribute(ACTIVE_ATTR), false);
+
+    // Later, chat log and input area mount into the existing aside#aside-chatting (real CHZZK load/SPA timing).
+    const log = f.doc.createElement("div");
+    log.setAttribute("role", "log");
+    log.className = "live_chatting_list";
+    const area = f.doc.createElement("div");
+    area.className = "_area_abc12_1";
+    area.innerHTML = '<textarea class="chat_input"></textarea>';
+    f.aside().append(log, area);
+
+    await waitForCondition(() => f.sensor());
+    assert.equal(f.aside().getAttribute(ACTIVE_ATTR), "1");
+    assert.equal(f.aside().hasAttribute(OPEN_ATTR), false);
+    assert.equal(area.getAttribute(INPUT_ATTR), "1");
+
+    // Removing the input area detaches binding; mounting a new input area later inside the same aside rebinds.
+    area.remove();
+    await waitForCondition(() => !f.sensor());
+    assert.equal(f.aside().hasAttribute(ACTIVE_ATTR), false);
+
+    const nextWrapper = f.doc.createElement("div");
+    nextWrapper.className = "custom_input_shell";
+    f.aside().append(nextWrapper);
+    await waitForAsyncCallbacks();
+    assert.equal(f.sensor(), null);
+
+    // Delayed editable mount inside an existing child of aside#aside-chatting also binds.
+    const nextTextarea = f.doc.createElement("textarea");
+    nextWrapper.append(nextTextarea);
+    await waitForCondition(() => f.sensor());
+    assert.equal(f.aside().getAttribute(ACTIVE_ATTR), "1");
+    assert.equal(nextWrapper.getAttribute(INPUT_ATTR), "1");
+});
+
+test("opens and stays open for alertdialog popups inside input area and direct child rules dialogs on aside", async (t) => {
+    const f = fixture(t);
+    await waitForCondition(() => f.sensor());
+    assert.equal(f.aside().hasAttribute(OPEN_ATTR), false);
+
+    // Mounting a CHZZK alertdialog (e.g. prediction / log power / emoticon popup) inside inputArea while closed opens it immediately.
+    const predictionDialog = f.doc.createElement("div");
+    predictionDialog.setAttribute("role", "alertdialog");
+    predictionDialog.setAttribute("aria-modal", "true");
+    predictionDialog.textContent = "승부 예측";
+    f.inputArea().append(predictionDialog);
+
+    await waitForCondition(() => f.aside().getAttribute(OPEN_ATTR) === "1");
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    assert.equal(f.aside().getAttribute(OPEN_ATTR), "1");
+
+    // Removing the prediction alertdialog closes inputArea after the 1000ms leave delay.
+    predictionDialog.remove();
+    await waitForCondition(() => !f.aside().hasAttribute(OPEN_ATTR), { timeoutMs: 2500 });
+
+    // Mounting a CHZZK chat rules alertdialog directly under aside#aside-chatting keeps inputArea open without stealing input binding.
+    const rulesDialog = f.doc.createElement("div");
+    rulesDialog.setAttribute("role", "alertdialog");
+    rulesDialog.setAttribute("aria-modal", "true");
+    rulesDialog.textContent = "채팅 규칙 안내";
+    f.aside().append(rulesDialog);
+
+    await waitForCondition(() => f.aside().getAttribute(OPEN_ATTR) === "1");
+    assert.equal(f.inputArea().getAttribute(INPUT_ATTR), "1");
+    assert.equal(rulesDialog.hasAttribute(INPUT_ATTR), false);
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    assert.equal(f.aside().getAttribute(OPEN_ATTR), "1");
+
+    // Closing the rules alertdialog allows inputArea to close after the delay.
+    rulesDialog.remove();
+    await waitForCondition(() => !f.aside().hasAttribute(OPEN_ATTR), { timeoutMs: 2500 });
+});

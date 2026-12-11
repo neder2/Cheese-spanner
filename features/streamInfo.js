@@ -44,6 +44,7 @@
         "ratechange",
     ];
     const MODE_LABELS = { "low-latency": "저지연", standard: "일반", unknown: "확인 불가" };
+    const CODEC_LABELS = { H264: "H.264", AVC: "H.264", HEVC: "HEVC", H265: "HEVC", AV1: "AV1", VP9: "VP9" };
     const STATE_LABELS = {
         waiting: "측정 준비 중",
         measuring: "측정 중",
@@ -91,6 +92,35 @@
     const values = new Map();
     const diagnosticMetrics = { buffer: WAITING, fps: WAITING };
     const isLiveRoute = () => /^\/live\/[^/]+\/?$/.test(location.pathname);
+
+    function normalizeCodec(value) {
+        if (typeof value !== "string") return null;
+        const trimmed = value.trim().toUpperCase();
+        return /^[A-Z0-9._-]{1,32}$/.test(trimmed) ? trimmed : null;
+    }
+
+    function formatCodec(codec) {
+        return CODEC_LABELS[codec] || codec;
+    }
+
+    function formatLiveCodec() {
+        if (!livePanel || view?.current?.state === "ad" || isAdvertisement()) return "확인 불가";
+        const activeCodec = currentNative?.trackCodec ? formatCodec(currentNative.trackCodec) : null;
+        const apiCodecs = [
+            ...new Set(
+                tracks
+                    .map((track) => normalizeCodec(track.videoCodec))
+                    .filter(Boolean)
+                    .map(formatCodec)
+            ),
+        ];
+        if (activeCodec) {
+            const extraCodecs = apiCodecs.filter((codec) => codec !== activeCodec && codec !== "H.264");
+            return extraCodecs.length > 0 ? `${activeCodec} (${extraCodecs.join("·")} 제공)` : activeCodec;
+        }
+        if (currentNative && apiCodecs.length > 0) return `확인 불가 (${apiCodecs.join("·")} 제공)`;
+        return "확인 불가";
+    }
 
     function setValue(key, value) {
         if (Object.hasOwn(diagnosticMetrics, key)) diagnosticMetrics[key] = value;
@@ -367,6 +397,8 @@
             if (!raw || raw.length > 4096) return null;
             const result = JSON.parse(raw);
             const dimension = (value) => value === null || (Number.isFinite(value) && value > 0);
+            const validCodec = (value) =>
+                value === null || (typeof value === "string" && /^[A-Z0-9._-]{1,32}$/.test(value));
             if (
                 !result ||
                 result.version !== 1 ||
@@ -385,6 +417,7 @@
                 ) ||
                 !dimension(result.trackWidth) ||
                 !dimension(result.trackHeight) ||
+                !validCodec(result.trackCodec) ||
                 !(result.onLive === null || typeof result.onLive === "boolean")
             )
                 return null;
@@ -507,9 +540,22 @@
         const matches = tracks.filter(
             (track) => Number(track.videoWidth) === width && Number(track.videoHeight) === height
         );
+        const activeCodec =
+            livePanel && view?.current?.state !== "ad" && !isAdvertisement() && currentNative?.trackCodec
+                ? formatCodec(currentNative.trackCodec)
+                : null;
+        const bitrateMatches =
+            activeCodec && matches.some((track) => normalizeCodec(track.videoCodec))
+                ? matches.filter((track) => {
+                      const codec = normalizeCodec(track.videoCodec);
+                      return codec && formatCodec(codec) === activeCodec;
+                  })
+                : matches;
         const rates = [
             ...new Set(
-                matches.map((track) => Number(track.videoBitRate)).filter((rate) => Number.isFinite(rate) && rate > 0)
+                bitrateMatches
+                    .map((track) => Number(track.videoBitRate))
+                    .filter((rate) => Number.isFinite(rate) && rate > 0)
             ),
         ];
         setValue(
@@ -576,6 +622,7 @@
         if (!view) return;
         const seconds = (value) => (Number.isFinite(value) ? `${value.toFixed(1)}초` : WAITING);
         setValue("mode", MODE_LABELS[view.current.state === "ad" ? "unknown" : (currentNative?.mode ?? "unknown")]);
+        setValue("codec", formatLiveCodec());
         setValue("delay", seconds(view.current.delay));
         setValue("buffer", seconds(view.current.buffer));
         setValue(
@@ -719,6 +766,7 @@
             `영상: ${livePanel ? "라이브" : "다시보기"}`,
             `목표 화질: ${auxiliary ? "적용 대상 외" : preferredQuality || "자동 화질 꺼짐"}`,
             `재생 해상도: ${measured && video.videoWidth && video.videoHeight ? `${video.videoWidth} × ${video.videoHeight}` : "미측정"}`,
+            ...(livePanel ? [`영상 코덱: ${measured ? formatLiveCodec() : "미측정"}`] : []),
             `화질 후보: ${candidates}${unavailable480 ? " (480p 미제공)" : ""}`,
             `재생 버퍼: ${measured ? diagnosticMetrics.buffer : "미측정"}`,
             `FPS: ${measured ? diagnosticMetrics.fps : "미측정"}`,
@@ -762,7 +810,7 @@
                     : "자동 복사에 실패했어요. 선택된 내용을 Ctrl+C(맥은 ⌘C)로 복사해 주세요.";
             const field = document.createElement("textarea");
             field.readOnly = true;
-            field.rows = 7;
+            field.rows = text.split("\n").length;
             field.setAttribute("aria-label", "직접 복사할 스트림 진단");
             field.setAttribute("aria-describedby", help.id);
             field.value = text;
@@ -872,6 +920,7 @@
         }
         appendList([
             ["quality", "현재 해상도"],
+            ...(livePanel ? [["codec", "영상 코덱"]] : []),
             ["bitrate", livePanel ? "비트레이트 (API 설정값)" : "비트레이트"],
             ...(!livePanel
                 ? [
@@ -883,6 +932,10 @@
             ["state", "재생 상태"],
             ["speed", "재생 속도"],
         ]);
+        if (livePanel) {
+            values.get("codec").title =
+                "현재 선택 트랙의 영상 코덱. 자동 화질 등 트랙 코덱 미확인 시 방송 제공 코덱 표시";
+        }
         setValue("hardware", inspectGraphicsAcceleration());
         values.get("hardware").title = "WebGL 렌더러 기준. 현재 영상의 디코딩 방식과 다를 수 있음";
         player.append(panel);

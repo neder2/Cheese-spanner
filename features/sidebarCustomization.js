@@ -81,7 +81,13 @@
     const FOLLOWING_API_BASE = "https://api.chzzk.naver.com/service/v1/channels";
     const BADGE_ASSET_API_URL =
         "https://api.chzzk.naver.com/service/v1/badges/assets?badgeType=CHANNEL_ACHIEVEMENT&size=100&page=0";
+    // 2026-12-10 치지직 사이드바 CSS(_mark_1pcsq_81) 실측 기준 등급별 인증 마크 이미지.
     const VERIFIED_MARK_IMAGE_URL = "https://ssl.pstatic.net/static/nng/glive/image/icon_official_mark.png";
+    const VERIFIED_MARK_IMAGE_URLS = Object.freeze({
+        PARTNER: "https://ssl.pstatic.net/static/nng/glive/image/icon_partner_mark.png",
+        CHALLENGER: "https://ssl.pstatic.net/static/nng/glive/image/icon_challenger_mark.png",
+        OFFICIAL: VERIFIED_MARK_IMAGE_URL,
+    });
     const REFRESH_BUTTON_SELECTOR = 'button[aria-label], [role="button"][aria-label]';
     const REFRESH_LABEL_RE = /새로고침|refresh/i;
     const FOLLOWING_HREF_RE = /^\/following\/?$/i;
@@ -328,6 +334,11 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
         return assets;
     }
 
+    function normalizeSourceVerifiedMarkType(value, channel) {
+        const raw = channel?.verifiedMarkType ?? value?.verifiedMarkType;
+        return typeof raw === "string" && Object.hasOwn(VERIFIED_MARK_IMAGE_URLS, raw) ? raw : "";
+    }
+
     function normalizeSourceEntry(value, isLive) {
         const channel = value?.channel || {};
         const liveInfo = value?.liveInfo || {};
@@ -341,6 +352,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
             channelName: pickSourceText(channel.channelName, value?.channelName, channelId),
             channelImageUrl: normalizeChzzkImageUrl(channel.channelImageUrl || value?.channelImageUrl),
             verifiedMark: channel.verifiedMark === true || value?.verifiedMark === true,
+            verifiedMarkType: normalizeSourceVerifiedMarkType(value, channel),
             activatedChannelBadgeIds: normalizeSourceBadgeIds(
                 channel.activatedChannelBadgeIds || value?.activatedChannelBadgeIds
             ),
@@ -372,6 +384,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
                         liveEntry
                             ? {
                                   ...member,
+                                  verifiedMarkType: liveEntry.verifiedMarkType || member.verifiedMarkType,
                                   liveCategoryValue: liveEntry.liveCategoryValue || member.liveCategoryValue,
                                   concurrentUserCount: liveEntry.concurrentUserCount ?? member.concurrentUserCount,
                                   cvExposure: row?.liveInfo ? liveEntry.cvExposure : member.cvExposure,
@@ -441,6 +454,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
             entry.channelName,
             entry.channelImageUrl,
             entry.verifiedMark ? "1" : "0",
+            entry.verifiedMarkType,
             entry.activatedChannelBadgeIds[0] || "",
             mainBadge?.imageUrl || "",
             mainBadge?.title || "",
@@ -515,7 +529,8 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
 
         let insertionPoint = textNode;
         if (entry.verifiedMark) {
-            const verified = createSourceChannelBadge("verified", VERIFIED_MARK_IMAGE_URL, "인증 마크");
+            const verifiedUrl = VERIFIED_MARK_IMAGE_URLS[entry.verifiedMarkType] || VERIFIED_MARK_IMAGE_URL;
+            const verified = createSourceChannelBadge("verified", verifiedUrl, "인증 마크");
             insertionPoint.after(verified);
             insertionPoint = verified;
         }

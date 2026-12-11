@@ -128,6 +128,7 @@ function unavailable(result, reason) {
         sourceToken: null,
         trackWidth: null,
         trackHeight: null,
+        trackCodec: null,
         onLive: null,
     });
 }
@@ -154,6 +155,7 @@ test("automatic quality OFF still reads the current track synchronously without 
         sourceToken: result.sourceToken,
         trackWidth: 1280,
         trackHeight: 720,
+        trackCodec: null,
         onLive: true,
     });
     assert.equal(typeof result.sourceToken, "string");
@@ -168,6 +170,34 @@ test("automatic quality OFF still reads the current track synchronously without 
     assert.equal(f.w.Object.defineProperty, f.defineProperty);
     assert.deepEqual(f.calls, []);
     assert.equal(f.timers.size, 0);
+});
+
+test("selected track codec is normalized from dataset.videoCodec and invalid or changing values stay safe", (t) => {
+    const f = fixture(t),
+        p = f.p;
+    p.tracks[0].dataset = { encodingTrackId: "1080p-hevc", videoCodec: "HEVC" };
+    assert.equal(f.read().trackCodec, "HEVC");
+    p.tracks[0].dataset = { encodingTrackId: "1080p", videoCodec: " h264 " };
+    assert.equal(f.read().trackCodec, "H264");
+    for (const bad of [undefined, null, "", "   ", "<script>", 123, "A".repeat(33)]) {
+        p.tracks[0].dataset = { videoCodec: bad };
+        assert.equal(f.read().trackCodec, null);
+    }
+    p.tracks[0].dataset = {
+        get videoCodec() {
+            throw new Error("unsupported codec getter");
+        },
+    };
+    assert.equal(f.read().trackCodec, null);
+    p.tracks[0].dataset = { videoCodec: "HEVC" };
+    Object.defineProperty(p.pane.$store.getters, "onLive", {
+        get() {
+            p.tracks[0].dataset = { videoCodec: "H264" };
+            return true;
+        },
+    });
+    unavailable(f.read(), "player-changed");
+    assert.deepEqual(f.calls, []);
 });
 
 test("read-only mode classifies only measured kinds and preserves automatic track policy", (t) => {

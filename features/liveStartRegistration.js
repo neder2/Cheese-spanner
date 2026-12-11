@@ -969,8 +969,8 @@
 #${PANEL_ID} .bcls-remove:not(:disabled):hover{color:var(--bct-danger);background-color:color-mix(in srgb,var(--bct-danger) 14%,transparent)}
 #${PANEL_ID} .bcls-tip{position:absolute;z-index:1;left:50%;bottom:calc(100% + 4px);transform:translateX(-50%);visibility:hidden;pointer-events:none;padding:4px 8px;border:1px solid var(--bct-border-alpha);border-radius:var(--bct-radius-sm);background:var(--bct-surface-base);color:var(--bct-text-cool-stronger);box-shadow:var(--bct-shadow);font-size:12px;font-weight:500;line-height:1.4;white-space:nowrap}
 #${PANEL_ID} .bcls-remove .bcls-tip{left:auto;right:0;transform:none}
-@supports (anchor-scope:--bcls-wait-button) and (position-visibility:anchors-visible){
-    #${PANEL_ID} .bcls-tip{position:fixed;position-visibility:anchors-visible;inset:auto;left:anchor(center);bottom:anchor(top);transform:translate(-50%,-4px)}
+@supports (anchor-scope:--bcls-wait-button) and (position-visibility:anchor-visible){
+    #${PANEL_ID} .bcls-tip{position:fixed;position-visibility:anchor-visible;inset:auto;left:anchor(center);bottom:anchor(top);transform:translate(-50%,-4px)}
     #${PANEL_ID} .bcls-fast .bcls-tip{position-anchor:--bcls-wait-button}
     #${PANEL_ID} .bcls-actions button[data-action="notify"] .bcls-tip{position-anchor:--bcls-notify-button}
     #${PANEL_ID} .bcls-actions button[data-action="autoOpen"] .bcls-tip{position-anchor:--bcls-open-button}

@@ -122,3 +122,14 @@ test("1.5.1 briefly announces following sort, video brightness, chat input auto-
     assert.ok(Object.isFrozen(guide.cards));
     assert.doesNotMatch(guide.summary, /\./, "the summary separates items with commas only");
 });
+
+test("1.5.2 briefly announces live resume pin, HEVC quality fix, stream info codec display, and chat input auto-hide stability", () => {
+    const guide = catalog.getGuide("1.5.2");
+    assert.equal(
+        guide.summary,
+        "다시보기 재생바 생방송 이어보기 핀 표시(기본 켜짐), HEVC 송출 방송 1080p·720p 화질 적용 수정, 스트림 정보에 영상 코덱(HEVC 여부) 표시 추가, 채팅 입력창 자동 숨기기 안정화"
+    );
+    assert.equal(guide.cards.length, 0);
+    assert.ok(Object.isFrozen(guide.cards));
+    assert.doesNotMatch(guide.summary, /\./, "the summary separates items with commas only");
+});
