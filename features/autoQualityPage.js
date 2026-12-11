@@ -1463,9 +1463,13 @@
             }
             const result = Reflect.apply(binding.original, this, args);
             const requestedHeight = getPreferredHeight(preferredQuality);
+            // 2026-12-10 공개 라이브 실측(32fb866e323242b770cdc790f991a6f6) 및 이슈 #7: HEVC 송출은 1080p-hevc·720p-hevc ID를 사용한다.
+            const trackId = track?.dataset?.encodingTrackId;
             const measuredTrack =
-                (track?.width === 1920 && track?.height === 1080 && track?.dataset?.encodingTrackId === "1080p") ||
-                (track?.width === 1280 && track?.height === 720 && track?.dataset?.encodingTrackId === "720p");
+                (track?.width === 1920 &&
+                    track?.height === 1080 &&
+                    (trackId === "1080p" || trackId === "1080p-hevc")) ||
+                (track?.width === 1280 && track?.height === 720 && (trackId === "720p" || trackId === "720p-hevc"));
             if (
                 liveQualityBinding === binding &&
                 autoQualityEnabled &&
@@ -1490,6 +1494,12 @@
         }
     }
 
+    function normalizeStreamInfoCodec(value) {
+        if (typeof value !== "string") return null;
+        const trimmed = value.trim().toUpperCase();
+        return /^[A-Z0-9._-]{1,32}$/.test(trimmed) ? trimmed : null;
+    }
+
     function readStreamInfoTrack(player) {
         const list = getTrackListFromTarget(player);
         if (!list || !Number.isInteger(list.length) || list.length > 256) return null;
@@ -1502,12 +1512,14 @@
         const track = selected[0] || indexed;
         if (!track) return null;
         const id = readLooseProp(track, "id");
+        const dataset = readLooseProp(track, "dataset");
         return {
             track,
             id: typeof id === "string" && id ? id : null,
             kind: readLooseProp(track, "kind"),
             width: readLooseProp(track, "width"),
             height: readLooseProp(track, "height"),
+            codec: normalizeStreamInfoCodec(readLooseProp(dataset, "videoCodec")),
         };
     }
 
@@ -1585,6 +1597,7 @@
             sourceToken: null,
             trackWidth: null,
             trackHeight: null,
+            trackCodec: null,
             onLive: null,
         };
         if (isLiveRoute()) {
@@ -1607,7 +1620,8 @@
                         selected.id === current.id &&
                         selected.kind === current.kind &&
                         Object.is(selected.width, current.width) &&
-                        Object.is(selected.height, current.height);
+                        Object.is(selected.height, current.height) &&
+                        selected.codec === current.codec;
                     const verified = findLivePlayerOwnership(video, { requireUniquePlayer: true }).ownership;
                     if (
                         !verified ||
@@ -1636,6 +1650,7 @@
                             Number.isFinite(selected.width) && selected.width > 0 ? selected.width : null;
                         result.trackHeight =
                             Number.isFinite(selected.height) && selected.height > 0 ? selected.height : null;
+                        result.trackCodec = selected.codec;
                         result.onLive = typeof onLive === "boolean" ? onLive : null;
                     }
                 }

@@ -786,3 +786,65 @@ for (const flags of ["changed-before-reject", "unchanged"]) {
         assert.equal(f.timers.size, 0, "no retry stays scheduled");
     });
 }
+
+test("measured HEVC 1080p-hevc and 720p-hevc low-latency tracks apply automatically, manually, and on fallback while keeping strict guards", async (t) => {
+    const f = fixture(t),
+        p = f.initial;
+    const hevc1080 = {
+        id: "muxed-1080-hevc",
+        label: "1080p",
+        height: 1080,
+        width: 1920,
+        kind: "low-latency",
+        dataset: { encodingTrackId: "1080p-hevc", videoCodec: "HEVC" },
+        selected: false,
+    };
+    const hevc720 = {
+        id: "muxed-720-hevc",
+        label: "720p",
+        height: 720,
+        width: 1280,
+        kind: "low-latency",
+        dataset: { encodingTrackId: "720p-hevc", videoCodec: "HEVC" },
+        selected: false,
+    };
+    // Mirror the live API ordering where 1080p-hevc precedes 1080p with identical bitrate/resolution.
+    p.tracks.splice(1, 2, hevc720, hevc1080, p.tracks[2]);
+
+    assert.equal(f.request("1080p").status, "pending");
+    await flush();
+    const applied = f.request("1080p");
+    assert.equal(applied.status, "already");
+    assert.equal(applied.selected.height, 1080);
+    assert.deepEqual(p.selections, ["muxed-1080-hevc"]);
+    assert.equal(p.pane.$dispatch("change", { track: hevc1080 }), true);
+
+    // Unobserved IDs, wrong dimensions, wrong kind, and mismatched preferences remain rejected.
+    for (const track of [
+        { ...hevc1080, dataset: { encodingTrackId: "1080p-av1" } },
+        { ...hevc1080, width: 1280 },
+        { ...hevc1080, kind: "normal" },
+        hevc720,
+    ]) {
+        assert.equal(p.pane.$dispatch("change", { track }), false);
+    }
+
+    // 720p preference permits 720p-hevc and rejects 1080p-hevc; 480p preference rejects both.
+    f.state(true, "720p");
+    assert.equal(p.pane.$dispatch("change", { track: hevc720 }), true);
+    assert.equal(p.pane.$dispatch("change", { track: hevc1080 }), false);
+    f.state(true, "480p");
+    assert.equal(p.pane.$dispatch("change", { track: hevc720 }), false);
+    assert.equal(p.pane.$dispatch("change", { track: hevc1080 }), false);
+
+    // When 1080p tracks are absent, 1080p preference falls back automatically to 720p-hevc.
+    const f2 = fixture(t),
+        p2 = f2.initial;
+    p2.tracks.splice(1, 2, { ...hevc720 });
+    assert.equal(f2.request("1080p").status, "pending");
+    await flush();
+    const fallback = f2.request("1080p");
+    assert.equal(fallback.status, "already");
+    assert.equal(fallback.selected.height, 720);
+    assert.deepEqual(p2.selections, ["muxed-720-hevc"]);
+});

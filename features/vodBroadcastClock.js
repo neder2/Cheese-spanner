@@ -277,6 +277,9 @@
     }
 
     function getWatchHistorySnapshot() {
+        if (CheeseSpanner.vodDetailStore?.getWatchHistorySnapshot) {
+            return CheeseSpanner.vodDetailStore.getWatchHistorySnapshot();
+        }
         if (!storage) return Promise.resolve(null);
         if (watchHistorySnapshot) return Promise.resolve(watchHistorySnapshot);
         if (watchHistorySnapshotPromise) return watchHistorySnapshotPromise;
@@ -297,6 +300,7 @@
     }
 
     function invalidateWatchHistorySnapshot() {
+        CheeseSpanner.vodDetailStore?.invalidateWatchHistorySnapshot?.();
         watchHistorySnapshotGeneration += 1;
         watchHistorySnapshot = null;
         watchHistorySnapshotPromise = null;
@@ -987,6 +991,9 @@
     }
 
     async function fetchVideoDetail(videoNo, { signal } = {}) {
+        if (CheeseSpanner.vodDetailStore?.fetchVideoDetail) {
+            return CheeseSpanner.vodDetailStore.fetchVideoDetail(videoNo, { signal, timeoutMs: FETCH_TIMEOUT_MS });
+        }
         throwIfMetadataAborted(signal);
         if (detailCache.has(videoNo)) {
             const cached = detailCache.get(videoNo);

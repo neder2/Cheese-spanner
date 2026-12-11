@@ -773,7 +773,8 @@ test("denied diagnostic copying explains how to copy the selection and a retry c
     assert.equal(f.doc.activeElement, field);
     assert.equal(field.selectionStart, 0);
     assert.equal(field.selectionEnd, field.value.length);
-    assert.equal(field.value.split("\n").length, 7);
+    assert.equal(field.value.split("\n").length, 8);
+    assert.equal(field.rows, 8);
 
     denied = false;
     pressCopy();
@@ -974,12 +975,16 @@ test("invalid and stale bridge responses stay unknown and are removed without lo
         { route: "/live/other" },
         { status: "other" },
         { mode: "<img src=x>" },
+        { trackCodec: "<img src=x>" },
+        { trackCodec: "hevc" },
+        { trackCodec: 123 },
         { onLive: "true" },
         { trackWidth: 0 },
     ]) {
         change = (value) => ({ ...value, ...patch });
         f.tick();
         assert.match(f.text(), /현재 재생 방식확인 불가/);
+        assert.match(f.text(), /영상 코덱확인 불가/);
         assert.match(f.text(), /남은 재생 버퍼4\.0초/);
         assert.equal(f.video.hasAttribute("data-bcsi-request"), false);
         assert.equal(f.video.hasAttribute("data-bcsi-result"), false);
@@ -1282,5 +1287,128 @@ test("source events and main removal invalidate the current mode until a fresh M
     f.video.remove();
     f.mutate([], [f.video]);
     assert.match(f.text(), /현재 재생 방식확인 불가/);
+    assert.match(f.text(), /영상 코덱확인 불가/);
     assert.ok(f.doc.getElementById("cheese-spanner-stream-info"));
+});
+
+test("live stream info distinguishes HEVC playback, HEVC availability, ABR and codec-specific bitrates", async (t) => {
+    const hevcTracks = [
+        {
+            encodingTrackId: "1080p-hevc",
+            videoCodec: "HEVC",
+            videoWidth: 1920,
+            videoHeight: 1080,
+            videoBitRate: 6000000,
+        },
+        {
+            encodingTrackId: "1080p",
+            videoCodec: "H264",
+            videoWidth: 1920,
+            videoHeight: 1080,
+            videoBitRate: 8000000,
+        },
+        {
+            encodingTrackId: "720p",
+            videoCodec: "H264",
+            videoWidth: 1280,
+            videoHeight: 720,
+            videoBitRate: 4000000,
+        },
+    ];
+    let apiTracks = hevcTracks;
+    const f = fixture(t, async () => response(apiTracks));
+    let copied = "";
+    Object.defineProperty(f.w.navigator, "clipboard", {
+        value: {
+            async writeText(text) {
+                copied = text;
+            },
+        },
+    });
+    const copy = async () => {
+        dispatchTrusted(f.doc.querySelector("[data-bcsi-copy]"), new f.w.MouseEvent("click", { bubbles: true }));
+        await new Promise(setImmediate);
+    };
+    const codecValue = () =>
+        f.doc.querySelector('#cheese-spanner-stream-info dd[data-bcsi-value="codec"]')?.textContent;
+
+    f.native.selected.dataset = { encodingTrackId: "1080p-hevc", videoCodec: "HEVC" };
+    f.open();
+    await new Promise(setImmediate);
+    assert.equal(codecValue(), "HEVC");
+    assert.match(f.text(), /6,000 kbps/);
+    await copy();
+    assert.match(copied, /^영상 코덱: HEVC$/m);
+
+    f.native.selected.dataset = { encodingTrackId: "1080p", videoCodec: "H264" };
+    f.tick();
+    assert.equal(codecValue(), "H.264 (HEVC 제공)");
+    assert.match(f.text(), /8,000 kbps/);
+    await copy();
+    assert.match(copied, /^영상 코덱: H\.264 \(HEVC 제공\)$/m);
+
+    delete f.native.selected.dataset;
+    f.tick();
+    assert.equal(codecValue(), "확인 불가 (HEVC·H.264 제공)");
+    assert.doesNotMatch(f.text(), /kbps/);
+
+    f.doc.querySelector(".pzp-pc").classList.add("pzp-pc--adbreak");
+    f.tick();
+    assert.equal(codecValue(), "확인 불가");
+    f.doc.querySelector(".pzp-pc").classList.remove("pzp-pc--adbreak");
+
+    apiTracks = [
+        { encodingTrackId: "1080p", videoCodec: "H264", videoWidth: 1920, videoHeight: 1080, videoBitRate: 8000000 },
+    ];
+    f.video.dispatchEvent(new f.w.Event("emptied"));
+    assert.equal(codecValue(), "확인 불가");
+    await new Promise(setImmediate);
+    f.tick();
+    assert.equal(codecValue(), "확인 불가 (H.264 제공)");
+
+    f.native.selected.dataset = { encodingTrackId: "1080p", videoCodec: "H264" };
+    f.tick();
+    assert.equal(codecValue(), "H.264");
+
+    // Generalizes non-H.264 additional codecs (e.g. AV1) and deduplicates codec aliases (HEVC/H265, H264/AVC).
+    apiTracks = [
+        { encodingTrackId: "1080p-av1", videoCodec: "AV1", videoWidth: 1920, videoHeight: 1080, videoBitRate: 5000000 },
+        {
+            encodingTrackId: "1080p-hevc",
+            videoCodec: "H265",
+            videoWidth: 1920,
+            videoHeight: 1080,
+            videoBitRate: 6000000,
+        },
+        {
+            encodingTrackId: "1080p-hevc-alt",
+            videoCodec: "HEVC",
+            videoWidth: 1920,
+            videoHeight: 1080,
+            videoBitRate: 6000000,
+        },
+        { encodingTrackId: "1080p", videoCodec: "H264", videoWidth: 1920, videoHeight: 1080, videoBitRate: 8000000 },
+        { encodingTrackId: "720p", videoCodec: "AVC", videoWidth: 1280, videoHeight: 720, videoBitRate: 4000000 },
+    ];
+    f.video.dispatchEvent(new f.w.Event("emptied"));
+    await new Promise(setImmediate);
+    f.native.selected.dataset = { encodingTrackId: "1080p", videoCodec: "AVC" };
+    f.tick();
+    assert.equal(codecValue(), "H.264 (AV1·HEVC 제공)");
+    assert.match(f.text(), /8,000 kbps/);
+    f.native.selected.dataset = { encodingTrackId: "1080p-hevc", videoCodec: "HEVC" };
+    f.tick();
+    assert.equal(codecValue(), "HEVC (AV1 제공)");
+    assert.match(f.text(), /6,000 kbps/);
+    delete f.native.selected.dataset;
+    f.tick();
+    assert.equal(codecValue(), "확인 불가 (AV1·HEVC·H.264 제공)");
+
+    f.route("/video/123");
+    f.open();
+    assert.equal(codecValue(), undefined);
+    assert.doesNotMatch(f.text(), /영상 코덱/);
+    await copy();
+    assert.equal(copied.split("\n").length, 7);
+    assert.doesNotMatch(copied, /영상 코덱:/);
 });
