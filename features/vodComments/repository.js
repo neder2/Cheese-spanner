@@ -80,10 +80,13 @@
                 loadingMore: false,
                 moreError: "",
                 nextOffset: 0,
+                visitedOffsets: new Set(),
+                pageLimitReached: false,
                 order,
                 requestContext: null,
                 requestToken: 0,
                 scrollTop: 0,
+                scrollAnchor: null,
                 totalCount: null,
                 version: 0,
                 videoNo,
@@ -161,7 +164,10 @@
                 restrictionLimitReached: false,
                 moreError: "",
                 nextOffset: 0,
+                visitedOffsets: new Set(),
+                pageLimitReached: false,
                 scrollTop: 0,
+                scrollAnchor: null,
                 totalCount: null,
             });
             touchState(state);
@@ -202,6 +208,7 @@
             const state = resolveState(options);
             const value = Number(scrollTop);
             state.scrollTop = Number.isFinite(value) ? Math.max(0, value) : 0;
+            state.scrollAnchor = options?.anchor ?? null;
             return state.scrollTop;
         }
 
@@ -217,7 +224,6 @@
             state.loading = true;
             state.loadingMore = !initial;
             state.error = "";
-            state.moreError = "";
             const controller = new AbortController();
             state.controller = controller;
             const token = ++state.requestToken;
@@ -259,6 +265,7 @@
                         regularRowsOnly: restrictionOverflowByVideo.get(state.videoNo) === "regular-only",
                         offset,
                         pageSize: normalizedPageSize,
+                        visitedOffsets: state.visitedOffsets,
                     });
                     if (restrictions.size > restrictionLimit) {
                         restrictionOverflowByVideo.set(state.videoNo, "blocked");
@@ -279,12 +286,15 @@
                     state.items = applied.items;
                     state.capped = applied.capped;
                     state.commentActive = applied.commentActive;
-                    state.hasMore = applied.hasMore;
+                    state.visitedOffsets.add(offset);
+                    // 중복 행만 돌려주면서 새 커서를 계속 제시해도 방문 집합은 정렬별 표시 한도를 넘지 않아요.
+                    state.pageLimitReached = applied.hasMore && state.visitedOffsets.size >= commentLimit;
+                    state.hasMore = applied.hasMore && !state.pageLimitReached;
                     state.loaded = true;
                     state.nextOffset = applied.nextOffset;
                     if (applied.totalCount !== null) state.totalCount = applied.totalCount;
                     state.error = "";
-                    state.moreError = "";
+                    state.moreError = applied.capped ? "" : applied.paginationError;
                     touchState(state);
                     const updatedOrders = new Map();
                     if (restrictions.size || applied.refreshedRows.size) {
@@ -363,7 +373,8 @@
 
         function loadMore(options = {}) {
             const state = resolveState(options);
-            if (!state.videoNo || !state.loaded || !state.hasMore || state.capped) {
+            const canContinue = state.hasMore || (state.moreError && options?.retry === true);
+            if (!state.videoNo || !state.loaded || !canContinue || state.capped) {
                 return skippedResult(state, false);
             }
             if (state.inFlight) return state.inFlight;

@@ -383,6 +383,68 @@ test("pagination uses page.next and coalesces duplicate load-more requests", asy
     assert.equal(requests.length, 2);
 });
 
+test("pagination follows all 63 comments through decreasing and crossed cursors per order and refresh", async (t) => {
+    const cursors = {
+        POPULAR: [0, 900, 780, 720, 860, 610, 580],
+        DESC: [0, 900, 780, 720, 680, 610, 580],
+        ASC: [0, 580, 610, 680, 720, 780, 900],
+    };
+    const requests = [];
+    const fixture = createRepositoryFixture({
+        fetchPage({ offset, orderType, limit }) {
+            requests.push(offset);
+            const positions = cursors[orderType];
+            const page = positions.indexOf(offset);
+            const rows = Array.from({ length: page === 6 ? 3 : limit }, (_, i) => apiComment(page * limit + i + 1));
+            const next = positions[page + 1];
+            return apiContent({ next: next ? String(next) : null, rows, totalCount: 64 });
+        },
+    });
+    t.after(() => fixture.dom.window.close());
+    const repository = fixture.repository;
+    repository.setVideo("123");
+    for (const order of ["POPULAR", "DESC", "ASC", "POPULAR"]) {
+        const state = repository.setOrder(order);
+        requests.length = 0;
+        if (state.loaded) await repository.refresh();
+        else await repository.loadInitial();
+        for (let i = 1; i <= cursors[order].length; i++) await repository.loadMore();
+        assert.deepEqual(requests, cursors[order], order);
+        assert.equal(state.items.length, 63);
+        assert.equal(state.items.at(-1).key, "id:63");
+        assert.equal(state.hasMore, false);
+        assert.equal(state.moreError, "");
+    }
+});
+
+test("a comment cursor cycle stops automatically, preserves rows and recovers on explicit retry", async (t) => {
+    const requests = [];
+    let repaired = false;
+    const fixture = createRepositoryFixture({
+        fetchPage({ offset }) {
+            requests.push(offset);
+            const next = { 0: 900, 900: 780, 780: repaired ? 710 : "900", 710: null }[offset];
+            return apiContent({ next, rows: [apiComment(offset + 1)] });
+        },
+    });
+    t.after(() => fixture.dom.window.close());
+    const { repository } = fixture;
+    const state = repository.setVideo("123");
+    await repository.loadInitial();
+    for (let i = 0; i < 5; i++) await repository.loadMore();
+    assert.deepEqual(requests, [0, 900, 780]);
+    assert.equal(state.items.length, 3);
+    assert.equal(state.hasMore, false);
+    assert.ok(state.moreError);
+    repaired = true;
+    await repository.loadMore({ retry: true });
+    await repository.loadMore();
+    assert.deepEqual(requests, [0, 900, 780, 780, 710]);
+    assert.equal(state.items.length, 4);
+    assert.equal(state.moreError, "");
+    assert.equal(state.hasMore, false);
+});
+
 test("pagination falls back to offset plus row count when page.next is absent", async (t) => {
     const requests = [];
     const fixture = createRepositoryFixture({
@@ -406,6 +468,62 @@ test("pagination falls back to offset plus row count when page.next is absent", 
     assert.equal(requests[1].offset, 2);
     assert.equal(state.nextOffset, 3);
     assert.equal(state.hasMore, false);
+});
+
+test("unbounded fresh cursors with duplicate rows cannot grow an order beyond its page budget", async (t) => {
+    const calls = [];
+    const f = createRepositoryFixture({
+        maxCommentsPerOrder: 4,
+        fetchPage({ offset }) {
+            calls.push(offset);
+            return apiContent({ rows: [apiComment(1)], next: offset + 1, totalCount: 12 });
+        },
+    });
+    t.after(() => f.dom.window.close());
+    const state = f.repository.setVideo("123");
+    await f.repository.loadInitial();
+    for (let i = 0; i < 6; i++) await f.repository.loadMore();
+    assert.deepEqual(calls, [0, 1, 2, 3]);
+    assert.equal(state.items.length, 1);
+    assert.equal(state.capped, false);
+    assert.equal(state.pageLimitReached, true);
+    assert.equal(state.hasMore, false);
+    await f.repository.refresh();
+    assert.equal(state.pageLimitReached, false);
+    assert.equal(state.hasMore, true);
+});
+
+test("a retry of an invalid comment cursor survives cancellation and a late stale response", async (t) => {
+    const late = deferred();
+    const requests = [];
+    const f = createRepositoryFixture({
+        fetchPage({ offset }) {
+            requests.push(offset);
+            if (requests.length === 1) return apiContent({ rows: [apiComment(1)], next: 0.5 });
+            if (requests.length === 2) return late.promise;
+            if (requests.length === 3) throw new Error("HTTP 503");
+            return apiContent({ rows: [apiComment(offset + 1)], next: offset === 0 ? 900 : null });
+        },
+    });
+    t.after(() => f.dom.window.close());
+    const { repository } = f;
+    const state = repository.setVideo("123");
+    await repository.loadInitial();
+    const retry = repository.loadMore({ retry: true });
+    repository.setOrder("DESC");
+    repository.setOrder("POPULAR");
+    assert.ok(state.moreError);
+    assert.equal((await repository.loadMore({ retry: true })).status, "error");
+    assert.equal(state.moreError, "HTTP 503");
+    await repository.loadMore({ retry: true });
+    late.resolve(apiContent({ rows: [apiComment(99)], next: 555 }));
+    assert.equal((await retry).status, "aborted");
+    await repository.loadMore();
+    assert.deepEqual(requests, [0, 0, 0, 0, 900]);
+    assert.deepEqual(
+        Array.from(state.items, ({ key }) => key),
+        ["id:1", "id:901"]
+    );
 });
 
 test("the comment cap stops pagination and prevents another request", async (t) => {

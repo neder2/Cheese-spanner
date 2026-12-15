@@ -11,6 +11,7 @@
     const namespace = (root.chatTools = root.chatTools || {});
     const {
         bindFeatureOptions,
+        CHAT_ROW_REUSE_ATTRIBUTES,
         createMutationObserverSync,
         createThrottledDomSync,
         getLiveChannelIdFromPath,
@@ -64,24 +65,15 @@
     const MAX_BLIND_SOURCE_RECHECKS = 4;
     const ROLE_RECHECK_MS = 100;
     const MAX_ROLE_RECHECKS = 2;
-
-    const ROW_REUSE_SIGNAL_ATTRIBUTES = [
-        "data-key",
-        "data-index",
-        "data-position",
-        "data-virtual-key",
-        "data-virtual-index",
-        "data-virtual-position",
-        "data-row-key",
-        "data-row-index",
-        "data-row-position",
-        "data-item-key",
-        "data-item-index",
-        "data-item-position",
-        "data-list-key",
-        "data-list-index",
-        "data-list-position",
-        "aria-posinset",
+    const CHAT_ROW_OPTIONS = [
+        "chatToolsShowBlindEnabled",
+        "chatToolsModeratorBoxEnabled",
+        "chatNicknameHidden",
+        "chatKeywordFilterEnabled",
+        "chatKeywordFilterWords",
+        "chatKeywordFilterApplyMode",
+        "chatKeywordFilterMatchMode",
+        "chatKeywordFilterExactWords",
     ];
 
     const CHAT_DIRTY_ATTRIBUTE_FILTER = [
@@ -96,8 +88,7 @@
         "aria-expanded",
         "data-message-original",
         CHAT_TIMESTAMP_ATTR,
-        ...MESSAGE_ID_ATTRS,
-        ...ROW_REUSE_SIGNAL_ATTRIBUTES,
+        ...CHAT_ROW_REUSE_ATTRIBUTES,
     ];
 
     // Role-less lists in the older chat layout and the pinned-message layout are children of the chat aside.
@@ -143,6 +134,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
 `;
 
     let featureOptions = CheeseSpannerSettings.normalizeOptions();
+    let optionsReady = false;
     let chatRoot = null;
     let observer = null;
     let removePageChangeDetection = null;
@@ -166,19 +158,13 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     let routePath = "";
     let pageHidden = false;
     let keywordPhrases = [];
-    let moderatorSnapshot = [];
 
     const scheduleSync = createThrottledDomSync(syncChatTools, CHAT_SYNC_THROTTLE_MS);
     const panel = namespace.createPanel({
         onRead: (ids) => store.markRead(ids),
         onRequestSync: scheduleSync,
     });
-    const store = namespace.createMessageStore({
-        onChange: (messages) => {
-            moderatorSnapshot = messages;
-            renderModeratorMessages();
-        },
-    });
+    const store = namespace.createMessageStore({ onChange: panel.render });
     const {
         parseChatMessage,
         collect: collectModeratorMessage,
@@ -229,10 +215,6 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         return keywordPhrases.some(({ phrase, matchMode }) =>
             matchMode === "exact" ? normalized === phrase : normalized.includes(phrase)
         );
-    }
-
-    function renderModeratorMessages() {
-        panel.render(moderatorSnapshot);
     }
 
     function clearKeywordFilters(container = document) {
@@ -617,8 +599,8 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         }
     }
 
-    function removeAllBlindReveals() {
-        for (const row of Array.from(document.querySelectorAll(`[${BLIND_PROCESSED_ATTR}]`))) {
+    function removeAllBlindReveals(container = document) {
+        for (const row of container.querySelectorAll(`[${BLIND_PROCESSED_ATTR}]`)) {
             removeBlindReveal(row);
         }
     }
@@ -658,11 +640,14 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         // Prefer the outermost visible row, then the outermost explicit identity. Only an
         // unrecognized chain needs the message text or native nickname/body fallback.
         ancestors.reverse();
+        const identity = ancestors.find(hasExplicitChatRowIdentity);
+        const structural = ancestors.filter((node) => /(^|[\s_-])(row|item)(?=$|[\s_-])/i.test(getClassText(node)));
+        // 구조상 후보가 하나뿐이고 명시된 행과 같으면 표시 여부에 따라 선택이 바뀌지 않아요.
+        if (structural.length === 1 && structural[0] === identity) return identity;
+
         return (
-            ancestors.find(
-                (node) => /(^|[\s_-])(row|item)(?=$|[\s_-])/i.test(getClassText(node)) && getVisibleText(node, context)
-            ) ||
-            ancestors.find(hasExplicitChatRowIdentity) ||
+            structural.find((node) => getVisibleText(node, context)) ||
+            identity ||
             ancestors.find(
                 (node) =>
                     (/(^|[\s_-])(message|chat|comment)(?=$|[\s_-])/i.test(getClassText(node)) &&
@@ -820,8 +805,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         const attrName = String(mutation.attributeName || "").toLowerCase();
         if (!CHAT_DIRTY_ATTRIBUTE_FILTER.includes(attrName)) return false;
         if (attrName === "aria-expanded" && getAttr(mutation.target, "aria-haspopup") === "true") return true;
-        if (MESSAGE_ID_ATTRS.includes(attrName)) return true;
-        if (ROW_REUSE_SIGNAL_ATTRIBUTES.includes(attrName)) return true;
+        if (CHAT_ROW_REUSE_ATTRIBUTES.includes(attrName)) return true;
         // Native role metadata may settle with any observed author/body attribute. Re-read only the
         // changed row, without requiring an old CSS role name or an existing collection binding.
         if (
@@ -1053,7 +1037,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
 
         const rootEl = findChatRoot();
         if (!rootEl) {
-            store.cancelPending();
+            if (chatRoot) store.cancelPending();
             return;
         }
         if (chatRoot !== rootEl) {
@@ -1098,7 +1082,15 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     function startObserver() {
         if (observer) observer.disconnectAll?.();
         observer = createMutationObserverSync({
-            target: findChatRoot,
+            target: () => {
+                const node = findChatRoot();
+                if (!node && chatRoot) {
+                    scheduleSync.cancel();
+                    adoptObservedChatRoot(null);
+                    removeModeratorBox();
+                }
+                return node;
+            },
             isCurrentTarget: isCurrentChatRoot,
             targetAttributeFilter: ["role", "id"],
             options: {
@@ -1115,11 +1107,6 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
                 adoptObservedChatRoot(node);
                 requestFullChatScan({ reparse: false });
                 syncImmediateChatRows(node);
-                scheduleSync();
-            },
-            onBodyReady: (_observer, node) => {
-                adoptObservedChatRoot(node);
-                requestFullChatScan({ reparse: false });
                 scheduleSync();
             },
         });
@@ -1197,7 +1184,32 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     }
 
     function applyOptions(options) {
+        const previous = optionsReady ? featureOptions : null;
         featureOptions = options;
+        optionsReady = true;
+        if (previous?.chatWelcomeMessageRemovalEnabled !== options.chatWelcomeMessageRemovalEnabled) {
+            syncWelcomeMessageRemoval();
+        }
+        if (
+            previous?.chatToolsModeratorBoxEnabled !== options.chatToolsModeratorBoxEnabled ||
+            previous?.chatToolsMaxModeratorMessages !== options.chatToolsMaxModeratorMessages
+        ) {
+            store.configure({
+                enabled: isModeratorBoxEnabled(),
+                maximum: Number(options.chatToolsMaxModeratorMessages),
+            });
+        }
+        if (
+            previous?.chatTimestampEnabled !== options.chatTimestampEnabled ||
+            previous?.chatToolsModeratorBoxHeight !== options.chatToolsModeratorBoxHeight
+        ) {
+            panel.configure({
+                showTimestamp: options.chatTimestampEnabled,
+                boxHeight: options.chatToolsModeratorBoxHeight,
+            });
+        }
+        if (previous && CHAT_ROW_OPTIONS.every((key) => previous[key] === options[key])) return;
+
         keywordPhrases = globalThis.CheeseSpannerSettings.getChatKeywordFilterRules(options).map((rule) => ({
             ...rule,
             phrase: rule.phrase.toLowerCase(),
@@ -1208,14 +1220,6 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
             clearKeywordFilters();
             document.getElementById(KEYWORD_FILTER_STYLE_ID)?.remove();
         }
-        renderModeratorMessages();
-        syncWelcomeMessageRemoval();
-        store.configure({ enabled: isModeratorBoxEnabled(), maximum: Number(options.chatToolsMaxModeratorMessages) });
-        panel.configure({
-            showTimestamp: options.chatTimestampEnabled,
-            boxHeight: options.chatToolsModeratorBoxHeight,
-        });
-
         if (!isFeatureEnabled()) {
             uninstallRuntime();
             return;
@@ -1233,7 +1237,6 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
             store.clearPageMessages();
         }
         syncImmediateChatRows();
-        scheduleSync();
     }
 
     function clearModeratorState() {
@@ -1245,13 +1248,21 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         if (chatRoot !== node) {
             clearBlindSourceRechecks();
             clearRoleRechecks();
-            if (chatRoot) clearPageOriginalCache();
-            if (chatRoot) collectDetachedModeratorCandidates(new Set([chatRoot]));
-            if (chatRoot) clearKeywordFilters(chatRoot);
-            if (chatRoot) root.chatNicknameDisplay?.clearNativeRoles(chatRoot);
+            if (chatRoot) {
+                clearPageOriginalCache();
+                collectDetachedModeratorCandidates(new Set([chatRoot]));
+                if (isBlindRevealEnabled()) removeAllBlindReveals(chatRoot);
+                clearKeywordFilters(chatRoot);
+                root.chatNicknameDisplay?.clearNativeRoles(chatRoot);
+            }
+            dirtyChatRows.clear();
             dirtyImmediateChatRows.clear();
             pendingChatParses = new WeakMap();
             pendingModeratorRows.clear();
+            if (!node) {
+                parsedChatRows = new WeakMap();
+                forceReparseChatRows = true;
+            }
             forceFullImmediateScan = true;
         }
         chatRoot = node;

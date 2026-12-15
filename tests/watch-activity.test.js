@@ -2,6 +2,8 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
 const {
+    countRetainedReferences,
+    releaseDisconnectedTargets,
     createFakeChrome,
     createDom,
     evalRepoScript,
@@ -176,11 +178,12 @@ function message(overrides = {}) {
     };
 }
 
-async function collectorFixture(t, { deferred = false, identity = null, lateBridge = false } = {}) {
+async function collectorFixture(t, { deferred = false, identity = null, lateBridge = false, trackGc = false } = {}) {
     const dom = new JSDOM(
         '<aside id="aside-chatting"><div role="log"><div class="_wrapper_8lqsk_25"></div></div></aside>',
         { url: "https://chzzk.naver.com/live/channel-a", runScripts: "outside-only", pretendToBeVisual: true }
     );
+    if (trackGc) releaseDisconnectedTargets(dom.window);
     dom.window.chrome = createFakeChrome();
     dom.window.Date.now = () => NOW;
     let resolveIdentity;
@@ -247,6 +250,59 @@ async function collectorFixture(t, { deferred = false, identity = null, lateBrid
         loadBridge: () => evalRepoScript(dom, "features/watchActivityPage.js"),
     };
 }
+
+test("activity collection follows a log role handoff without processing the inactive list", async (t) => {
+    const f = await collectorFixture(t);
+    const doc = f.dom.window.document;
+    const first = doc.querySelector("[role=log]");
+    const next = first.cloneNode(true);
+    next.removeAttribute("role");
+    first.after(next);
+    first.removeAttribute("role");
+    next.setAttribute("role", "log");
+    await new Promise((resolve) => setImmediate(resolve));
+    f.append(message({ time: NOW + 200 }), first.firstElementChild);
+    f.append(message({ time: NOW + 300, user: "another" }), next.firstElementChild);
+    f.append(message({ time: NOW + 400 }), next.firstElementChild);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(
+        f.captured.map(({ value }) => value.at),
+        [NOW + 400]
+    );
+    assert.equal(f.requests.length, 1);
+    assert.equal(doc.querySelector("[data-bcwa-source], [data-bcwa-user]"), null);
+});
+
+test("an activity row reused with just a position signal reads the new identity once", async (t) => {
+    const f = await collectorFixture(t);
+    const row = f.append(message({ user: "another" }));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(f.captured.length, 0);
+    row.__reactProps$fixture.children.props.chatMessage = message({ time: NOW + 700 });
+    row.setAttribute("data-virtual-position", "3");
+    row.setAttribute("data-row-key", "new");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(
+        f.captured.map(({ value }) => value.at),
+        [NOW + 700]
+    );
+    assert.equal(row.hasAttribute("data-bcwa-source"), false);
+    assert.equal(row.hasAttribute("data-bcwa-user"), false);
+});
+
+test("losing a live activity log releases its rows before a replacement arrives", async (t) => {
+    const f = await collectorFixture(t, { trackGc: true });
+    const refs = Array.from({ length: 20 }, (_, i) => new WeakRef(f.append(message({ time: NOW + i + 1 }))));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(f.captured.length, 20);
+    assert.equal(await countRetainedReferences(refs), 20);
+    const doc = f.dom.window.document;
+    doc.querySelector("[role=log]").remove();
+    await new Promise((resolve) => setImmediate(resolve));
+    // Replace jsdom's last selector result before checking the collector's own references.
+    assert.equal(doc.querySelector("[role=log]"), null);
+    assert.equal(await countRetainedReferences(refs), 0);
+});
 
 test("collector reads acknowledged own messages and only identified CHAT donations from React data", async (t) => {
     const f = await collectorFixture(t);

@@ -33,12 +33,15 @@
   mask-repeat:no-repeat;
   mask-clip:no-clip;
 }
-.pzp-pc .pzp-pc__bottom > [${CONTROLS}] {
+.pzp-pc .pzp-pc__bottom:has(> [${CONTROLS}]) {
+  --bcvc-chapter-height:18px;
   --bcvc-chapter-rail-gap:8px;
+}
+.pzp-pc .pzp-pc__bottom > [${CONTROLS}] {
   position:absolute;
   inset-inline:0;
   z-index:1;
-  height:18px;
+  height:var(--bcvc-chapter-height);
   display:none;
   transform:translateY(calc(-100% - var(--bcvc-chapter-rail-gap)));
   pointer-events:none;

@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
+const { countRetainedReferences, releaseDisconnectedTargets } = require("./helpers/extension-page-fixture.js");
 const { waitForCondition: waitForSharedCondition } = require("./helpers/wait-for-condition.js");
 
 const repoRoot = path.join(__dirname, "..");
@@ -13,6 +14,7 @@ const activeDoms = new Set();
 test.afterEach(() => {
     for (const dom of activeDoms) {
         dom.window.chrome?.testState?.emitSyncChange({ rewardAutoCollectEnabled: false });
+        dom.window.CheeseSpanner.chatInputAutoHide?.stop();
         dom.window.close();
     }
     activeDoms.clear();
@@ -221,6 +223,25 @@ test("reward auto collect clicks a visible verified watch reward button once", a
     await wait(350);
 
     assert.equal(tracked.clicks, 1);
+});
+
+test("automatic reward collection waits for valid type and aria-haspopup before clicking", async () => {
+    const dom = createRewardDom();
+    const scope = createRewardScope(dom);
+    const submit = createScreenshotRewardButton(dom);
+    const menu = createScreenshotRewardButton(dom, { hours: 2, amount: 200 });
+    const control = createScreenshotRewardButton(dom, { hours: 3, amount: 300 });
+    submit.button.type = "submit";
+    menu.button.setAttribute("aria-haspopup", "menu");
+    scope.append(submit.button, menu.button, control.button);
+    await waitForCondition(() => control.clicks === 1);
+    assert.equal(submit.clicks + menu.clicks, 0);
+    submit.button.type = "button";
+    await waitForCondition(() => submit.clicks === 1);
+    assert.equal(menu.clicks, 0);
+    menu.button.removeAttribute("aria-haspopup");
+    await waitForCondition(() => menu.clicks === 1);
+    assert.deepEqual([submit.clicks, menu.clicks, control.clicks], [1, 1, 1]);
 });
 
 test("reward auto collect rejects executable URL schemes hidden by ASCII whitespace", async () => {
@@ -559,6 +580,29 @@ test("reward auto collect treats a reused button with a new reward amount as a n
     assert.equal(tracked.button.getAttribute("data-bcra-clicked"), "1");
 });
 
+test("a pending reward cannot click in an aside that lost the live chat id", async () => {
+    const dom = createRewardDom({}, { clickDelayMs: 400 });
+    const first = createRewardScope(dom);
+    const next = dom.window.document.createElement("aside");
+    first.after(next);
+    const oldReward = createScreenshotRewardButton(dom);
+    const newReward = createScreenshotRewardButton(dom, { hours: 2 });
+    first.append(oldReward.button);
+    next.append(newReward.button);
+    let scanned = false;
+    const query = first.querySelectorAll.bind(first);
+    first.querySelectorAll = (selector) => {
+        if (selector === candidateSelector) scanned = true;
+        return query(selector);
+    };
+    await waitForCondition(() => scanned);
+    first.removeAttribute("id");
+    next.id = "aside-chatting";
+    await waitForCondition(() => oldReward.clicks || newReward.clicks);
+    assert.deepEqual([oldReward.clicks, newReward.clicks], [0, 1]);
+    assert.equal(oldReward.button.hasAttribute("data-bcra-clicked"), false);
+});
+
 test("reward auto collect reschedules a pending reward when the live route changes in place", async () => {
     const dom = createRewardDom({}, { clickDelayMs: 500 });
     const scope = createRewardScope(dom);
@@ -579,6 +623,169 @@ test("reward auto collect reschedules a pending reward when the live route chang
     await waitForCondition(() => tracked.clicks === 1, { timeoutMs: 1800 });
     await wait(400);
     assert.equal(tracked.clicks, 1);
+});
+
+test("leaving live chat stops reward clicks even before the old aside disappears and returning resumes them", async () => {
+    const dom = createRewardDom();
+    const scope = createRewardScope(dom);
+    const first = createScreenshotRewardButton(dom);
+    scope.append(first.button);
+    await waitForCondition(() => first.clicks === 1);
+
+    dom.window.history.pushState({}, "", "/lives");
+    dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+    const late = createScreenshotRewardButton(dom, { hours: 2, amount: 200 });
+    scope.append(late.button);
+    // The old DOM survives a complete 250 ms rewards scan and the fixture's immediate click timer.
+    await wait(420);
+    assert.deepEqual([first.clicks, late.clicks], [1, 0]);
+
+    scope.remove();
+    dom.window.history.pushState({}, "", "/live/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/chat");
+    dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+    const next = createScreenshotRewardButton(dom);
+    createRewardScope(dom).append(next.button);
+    await waitForCondition(() => next.clicks === 1);
+    assert.deepEqual([first.clicks, late.clicks], [1, 0]);
+});
+
+test("a live channel change does not click an unchanged completed button again or block a new channel's button", async () => {
+    const dom = createRewardDom();
+    const scope = createRewardScope(dom);
+    const previous = createScreenshotRewardButton(dom);
+    scope.append(previous.button);
+    await waitForCondition(() => previous.clicks === 1);
+    dom.window.history.pushState({}, "", "/live/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+    // Give the new route's first scan time to inspect the previous, still-connected button.
+    await wait(420);
+    assert.equal(previous.clicks, 1);
+    const next = createScreenshotRewardButton(dom);
+    previous.button.replaceWith(next.button);
+    await waitForCondition(() => next.clicks === 1);
+    assert.equal(previous.clicks, 1);
+});
+
+test("pagehide pauses pending rewards and BFCache return honors completed button and API claims", async () => {
+    const methods = [];
+    const dom = createRewardDom(
+        {},
+        {
+            clickDelayMs: 300,
+            fetchImpl: async (_url, options = {}) => {
+                methods.push(options.method || "GET");
+                return createJsonResponse({
+                    content: { claims: [{ amount: 300, claimId: "saved", claimType: "FOLLOW" }] },
+                });
+            },
+        }
+    );
+    const scope = createRewardScope(dom);
+    const completed = createScreenshotRewardButton(dom);
+    scope.append(completed.button);
+    await waitForCondition(() => completed.clicks === 1);
+    const pending = createScreenshotRewardButton(dom, { hours: 2 });
+    scope.append(pending.button);
+    dom.window.dispatchEvent(new dom.window.PageTransitionEvent("pagehide", { persisted: true }));
+    // Let one full scan and the delayed click expire while the document is parked.
+    await wait(720);
+    assert.equal(pending.clicks, 0);
+    assert.deepEqual(methods, ["GET", "PUT"]);
+    dom.window.dispatchEvent(new dom.window.PageTransitionEvent("pageshow", { persisted: true }));
+    await waitForCondition(() => pending.clicks === 1);
+    assert.equal(completed.clicks, 1);
+    assert.deepEqual(methods, ["GET", "PUT", "GET"]);
+});
+
+for (const navigate of [true, false]) {
+    test(`the reward observer releases detached rows after ${navigate ? "leaving live" : "losing the chat aside"}`, async () => {
+        const dom = createRewardDom();
+        if (!navigate) releaseDisconnectedTargets(dom.window);
+        async function closeChat() {
+            const scope = createRewardScope(dom);
+            const reward = createScreenshotRewardButton(dom);
+            scope.append(reward.button);
+            const log = dom.window.document.createElement("div");
+            log.setAttribute("role", "log");
+            for (let i = 0; i < 150; i++) log.append(dom.window.document.createElement("div"));
+            scope.append(log);
+            await waitForCondition(() => reward.clicks === 1);
+            const rows = [...log.children].map((row) => new WeakRef(row));
+            scope.remove();
+            if (navigate) {
+                dom.window.history.pushState({}, "", "/lives");
+                dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+            }
+            return rows;
+        }
+        const rows = await closeChat();
+        // Reconnection (160 ms) and completed signature grace (750 ms) have both elapsed.
+        await wait(1100);
+        // jsdom caches the last query root and mouse event separately from the runtime.
+        const { body } = dom.window.document;
+        body.querySelectorAll(candidateSelector);
+        body.dispatchEvent(new dom.window.MouseEvent("mouseover", { bubbles: true }));
+        assert.equal(await countRetainedReferences(rows), 0);
+        if (!navigate) {
+            const next = createScreenshotRewardButton(dom);
+            createRewardScope(dom).append(next.button);
+            await waitForCondition(() => next.clicks === 1);
+        }
+    });
+}
+
+test("unrelated settings do not rescan all reward candidates after the initial pass", async () => {
+    const dom = createRewardDom();
+    const scope = createRewardScope(dom);
+    const original = scope.querySelectorAll.bind(scope);
+    let scans = 0;
+    scope.querySelectorAll = (selector) => {
+        if (selector === candidateSelector) scans++;
+        return original(selector);
+    };
+    await waitForCondition(() => scans === 1);
+    dom.window.chrome.testState.emitSyncChange({ skipSeconds: 12 });
+    // Wait past the full scan throttle so a redundant schedule would be observed.
+    await wait(420);
+    assert.equal(scans, 1);
+    const next = createScreenshotRewardButton(dom);
+    scope.append(next.button);
+    await waitForCondition(() => next.clicks === 1);
+    assert.equal(scans, 1);
+});
+
+test("changing a live query or hash does not poll claims or rescan chat before the next channel", async () => {
+    const requests = [];
+    const dom = createRewardDom(
+        {},
+        {
+            fetchImpl: async (url) => {
+                requests.push(String(url));
+                return createJsonResponse({ content: { claims: [] } });
+            },
+        }
+    );
+    const scope = createRewardScope(dom);
+    const query = scope.querySelectorAll.bind(scope);
+    let scans = 0;
+    scope.querySelectorAll = (selector) => {
+        if (selector === candidateSelector) scans++;
+        return query(selector);
+    };
+    const go = (path) => {
+        dom.window.history.pushState({}, "", path);
+        dom.window.dispatchEvent(new dom.window.PopStateEvent("popstate"));
+    };
+    await waitForCondition(() => scans === 1 && requests.length === 1);
+    go("?from=search");
+    await wait(30);
+    go("#chat");
+    // The original route observer would have scheduled a scan and immediate GET by now.
+    await wait(420);
+    assert.deepEqual([requests.length, scans], [1, 1]);
+    go("/live/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    await waitForCondition(() => scans === 2 && requests.length === 2);
+    assert.match(requests[1], /\/channels\/b{32}\/log-power$/);
 });
 
 test("reward auto collect releases a completed reward after it stays hidden past the grace period", async () => {
@@ -626,6 +833,40 @@ test("reward auto collect ignores generic claim buttons without a 통나무 sign
 
     assert.equal(tracked.clicks, 0);
     assert.equal(tracked.button.hasAttribute("data-bcra-clicked"), false);
+});
+
+test("ordinary chat nickname buttons never schedule delayed reward scans", async () => {
+    const dom = createRewardDom();
+    const scope = createRewardScope(dom);
+    const control = createScreenshotRewardButton(dom);
+    scope.append(control.button);
+    await waitForCondition(() => control.clicks === 1);
+    const log = dom.window.document.createElement("div");
+    log.setAttribute("role", "log");
+    scope.append(log);
+    const schedule = dom.window.setTimeout.bind(dom.window);
+    let scans = 0;
+    dom.window.setTimeout = (callback, delay, ...args) => {
+        scans++;
+        return schedule(callback, delay, ...args);
+    };
+    for (let i = 0; i < 14; i++) {
+        const nickname = dom.window.document.createElement("button");
+        nickname.type = "button";
+        nickname.className = "_nickname_test_6";
+        nickname.setAttribute("aria-haspopup", "true");
+        log.append(nickname);
+        await Promise.resolve();
+        nickname.setAttribute("aria-label", "프로필");
+    }
+    await Promise.resolve();
+    assert.equal(scans, 0);
+    const next = createScreenshotRewardButton(dom, { hours: 2 });
+    scope.append(next.button);
+    // The click itself schedules separate route checks, so count only the mutation turn.
+    await Promise.resolve();
+    assert.equal(scans, 1);
+    await waitForCondition(() => next.clicks === 1);
 });
 
 test("reward auto collect scans only mutated candidates after the initial aside pass", async () => {
@@ -829,4 +1070,96 @@ test("reward auto collect leaves unrelated option changes to the poll timer inst
     await wait(30);
     dom.window.chrome.testState.emitSyncChange({ rewardAutoCollectEnabled: true });
     await waitForCondition(() => requests.filter((request) => request.method === "GET").length === 2);
+});
+
+test("reward auto collect clicks watch reward buttons hidden only by chat input auto-hide without opening the input", async () => {
+    const dom = createRewardDom({ chatInputAutoHideEnabled: true });
+    const scope = createRewardScope(dom);
+    const inputArea = dom.window.document.createElement("div");
+    inputArea.className = "_area_nu1j9_49";
+    makeVisible(inputArea);
+    scope.appendChild(inputArea);
+    evalRepoScript(dom, "features", "chatInputAutoHide.js");
+    await waitForCondition(() => inputArea.getAttribute("data-bcia-input") === "1");
+    assert.equal(scope.getAttribute("data-bcia-active"), "1");
+
+    // 1) Notice button inside collapsed chat input auto-hide inherits pointer-events: none and should still be clicked.
+    const wrapper = dom.window.document.createElement("div");
+    wrapper.className = "_container_1v78k_1";
+    const notice = createScreenshotRewardButton(dom);
+    wrapper.appendChild(notice.button);
+    inputArea.appendChild(wrapper);
+
+    assert.equal(dom.window.getComputedStyle(notice.button).pointerEvents, "none");
+    await waitForCondition(() => notice.clicks === 1 && notice.button.getAttribute("data-bcra-clicked") === "1");
+    assert.equal(scope.hasAttribute("data-bcia-open"), false);
+
+    // 2) A button explicitly disabled via inline/CSS pointer-events: none or hidden ancestor must still be ignored.
+    const siteStyle = dom.window.document.createElement("style");
+    siteStyle.textContent = `
+        .site-pointer-blocked-btn { pointer-events: none !important; }
+        .site-pointer-blocked-ancestor { pointer-events: none; }
+    `;
+    dom.window.document.head.appendChild(siteStyle);
+
+    const ownBlocked = createScreenshotRewardButton(dom, { hours: 2, amount: 200 });
+    ownBlocked.button.style.pointerEvents = "none";
+    const cssBlocked = createScreenshotRewardButton(dom, { hours: 5, amount: 500 });
+    cssBlocked.button.classList.add("site-pointer-blocked-btn");
+    const cssBlockedAncestor = dom.window.document.createElement("div");
+    cssBlockedAncestor.className = "site-pointer-blocked-ancestor";
+    const cssBlockedChild = createScreenshotRewardButton(dom, { hours: 6, amount: 600 });
+    cssBlockedAncestor.appendChild(cssBlockedChild.button);
+    const hiddenAncestor = dom.window.document.createElement("div");
+    hiddenAncestor.style.display = "none";
+    const hiddenChild = createScreenshotRewardButton(dom, { hours: 3, amount: 300 });
+    hiddenAncestor.appendChild(hiddenChild.button);
+    const outsideBlocked = createScreenshotRewardButton(dom, { hours: 4, amount: 400 });
+    outsideBlocked.button.style.pointerEvents = "none";
+
+    inputArea.append(ownBlocked.button, cssBlocked.button, cssBlockedAncestor, hiddenAncestor);
+    scope.appendChild(outsideBlocked.button);
+    await wait(350);
+
+    assert.equal(ownBlocked.clicks, 0);
+    assert.equal(cssBlocked.clicks, 0);
+    assert.equal(cssBlockedChild.clicks, 0);
+    assert.equal(hiddenChild.clicks, 0);
+    assert.equal(outsideBlocked.clicks, 0);
+
+    // A site rule on the input itself must survive checking the extension's inherited pointer block.
+    inputArea.classList.add("site-pointer-blocked-ancestor");
+    const inputBlocked = createScreenshotRewardButton(dom, { hours: 7, amount: 700 });
+    inputArea.append(inputBlocked.button);
+    await wait(350);
+    assert.equal(inputBlocked.clicks, 0);
+    inputArea.classList.remove("site-pointer-blocked-ancestor");
+    await waitForCondition(() => inputBlocked.clicks === 1);
+    assert.equal(scope.hasAttribute("data-bcia-open"), false);
+    // Verify the auto-hide CSS rule's pointer-events: none was faithfully restored after checks.
+    assert.equal(dom.window.getComputedStyle(notice.button).pointerEvents, "none");
+});
+
+test("reward auto collect rescans cached reward buttons when data-bcia-open changes on aside", async () => {
+    const dom = createRewardDom();
+    const scope = createRewardScope(dom);
+    const style = dom.window.document.createElement("style");
+    style.textContent = `
+        aside#aside-chatting:not([data-bcia-open="1"]) .delayed-reward-host {
+            pointer-events: none !important;
+        }
+    `;
+    dom.window.document.head.appendChild(style);
+
+    const host = dom.window.document.createElement("div");
+    host.className = "delayed-reward-host";
+    const notice = createScreenshotRewardButton(dom);
+    host.appendChild(notice.button);
+    scope.appendChild(host);
+
+    await wait(350);
+    assert.equal(notice.clicks, 0);
+
+    scope.setAttribute("data-bcia-open", "1");
+    await waitForCondition(() => notice.clicks === 1 && notice.button.getAttribute("data-bcra-clicked") === "1");
 });

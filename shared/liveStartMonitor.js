@@ -183,7 +183,7 @@
         const config = await readConfig();
         if (config.apiAccessMissing) throw userError(API_ACCESS_ERROR);
         if (!config.channels.some((channel) => channel.channelId === id && channel.autoOpen))
-            throw userError("이 채널의 자동 입장을 먼저 켜 주세요.");
+            throw userError("이 채널의 자동 탭 열기를 먼저 켜야 사용 가능.");
         const wait = { channelId: id, expiresAt: Date.now() + FAST_MAX_MS, retryAt: 0 };
         await chrome.alarms.create(FAST_ALARM, {
             delayInMinutes: FAST_PERIOD,

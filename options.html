@@ -201,11 +201,11 @@
                                 aria-describedby="nonDefaultBasis"
                             />
                             기본값과 다른 설정만 보기
-                            <small id="nonDefaultBasis" aria-hidden="true">저장 전 변경 포함</small>
+                            <small id="nonDefaultBasis" aria-hidden="true">미저장 변경 포함</small>
                         </label>
                     </div>
                     <details id="settingsSearchJump" class="settings-search-jump" hidden>
-                        <summary>설정으로 이동</summary>
+                        <summary aria-live="polite">설정 바로가기</summary>
                         <div class="search-jump-list"></div>
                     </details>
                     <nav class="tab-bar" role="tablist" aria-label="설정 카테고리">
@@ -466,6 +466,10 @@
                             <span>방송 알림</span>
                         </button>
                     </nav>
+                    <div class="tab-picker" hidden>
+                        <select id="categoryPicker" aria-label="전체 분류 보기" title="전체 분류 보기"></select>
+                        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+                    </div>
                 </div>
 
                 <p id="searchEmpty" class="search-empty hidden" role="status"></p>
@@ -490,19 +494,29 @@
                         </summary>
                         <div class="option-group-body">
                             <h3 class="option-subheading">화질</h3>
-                            <label class="toggle-row">
-                                <span><strong>자동 화질 복구</strong></span>
+                            <label class="toggle-row" data-search-terms="자동 화질 복구">
+                                <span><strong>입장 시 화질 자동 설정</strong></span>
                                 <input type="checkbox" data-option="autoQualityEnabled" />
                             </label>
-                            <label class="toggle-row" data-depends-on="autoQualityEnabled">
-                                <span><strong>고정할 화질</strong></span>
-                                <select class="quality-select" data-option="autoQualityPreferred">
+                            <label
+                                class="toggle-row"
+                                data-depends-on="autoQualityEnabled"
+                                data-search-terms="고정할 화질"
+                            >
+                                <span><strong>선호 화질</strong></span>
+                                <select
+                                    class="quality-select"
+                                    data-option="autoQualityPreferred"
+                                    aria-describedby="qualityHelp"
+                                >
                                     <option value="1080p">1080p</option>
                                     <option value="720p">720p</option>
                                     <option value="480p">480p</option>
                                 </select>
                             </label>
-                            <p class="setting-note">선택한 화질이 없으면 지원되는 하위 화질 중 가장 높은 값 적용.</p>
+                            <p id="qualityHelp" class="setting-note">
+                                변경해 저장하면 현재 영상에도 적용. 미지원 시 가장 가까운 하위 화질 선택.
+                            </p>
                             <h3 class="option-subheading">자동 처리</h3>
                             <label class="toggle-row">
                                 <span><strong>통나무 보상 자동 받기</strong></span>
@@ -607,28 +621,48 @@
                                 <span><strong>휠로 화면 확대</strong></span>
                                 <input type="checkbox" data-option="playerZoomEnabled" />
                             </label>
-                            <label class="toggle-row" data-depends-on="playerZoomEnabled">
-                                <span><strong>확대 적용 방식</strong></span>
-                                <select class="quality-select" data-option="playerZoomMode">
-                                    <option value="manual">확대 버튼을 켠 동안</option>
-                                    <option value="always">영상 위에서 항상</option>
-                                    <option value="shortcut">단축키를 누른 채 휠</option>
-                                </select>
-                            </label>
-                            <label class="toggle-row" data-depends-on="playerZoomEnabled">
-                                <span><strong>확대 단축키</strong></span>
-                                <select class="quality-select" data-option="playerZoomShortcutKey">
-                                    <option value="alt">Alt (Mac: Option)</option>
-                                    <option value="ctrl">Ctrl</option>
-                                    <option value="shift">Shift</option>
-                                    <option value="meta">Command (Mac)</option>
-                                </select>
-                            </label>
-                            <p class="setting-note">
-                                커서 중심 휠 확대, 슬라이더로 1%씩 최대 5배 확대. 드래그로 이동하거나 원래 크기로 복원.
-                                멀티뷰는 영상별 조절. 단축키 방식은 지정 키를 누른 채 휠로 조절하고, 키를 놓으면 페이지
-                                스크롤. Ctrl 지정 시 영상 위에서 브라우저 대신 영상 확대.
-                            </p>
+                            <div class="zoom-controls">
+                                <label class="toggle-row" data-depends-on="playerZoomEnabled">
+                                    <span><strong>확대 적용 방식</strong></span>
+                                    <select
+                                        class="quality-select"
+                                        data-option="playerZoomMode"
+                                        aria-describedby="zoomHelp"
+                                    >
+                                        <option value="manual">확대 버튼을 켠 동안</option>
+                                        <option value="always">영상 위에서 항상</option>
+                                        <option value="shortcut">단축키를 누른 채 휠</option>
+                                    </select>
+                                </label>
+                                <label
+                                    id="zoomShortcutRow"
+                                    class="toggle-row"
+                                    data-depends-on="playerZoomEnabled"
+                                    hidden
+                                >
+                                    <span><strong>확대 단축키</strong></span>
+                                    <select
+                                        class="quality-select"
+                                        data-option="playerZoomShortcutKey"
+                                        aria-describedby="zoomShortcutHelp"
+                                    >
+                                        <option value="alt">Alt (Mac: Option)</option>
+                                        <option value="ctrl">Ctrl</option>
+                                        <option value="shift">Shift</option>
+                                        <option value="meta">Command (Mac)</option>
+                                    </select>
+                                </label>
+                                <p
+                                    id="zoomShortcutHelp"
+                                    class="setting-note"
+                                    data-search-terms="단축키 Ctrl 휠 페이지 스크롤 브라우저"
+                                    hidden
+                                ></p>
+                                <p id="zoomHelp" class="setting-note">
+                                    커서 중심으로 최대 5배 확대. 슬라이더로 1%씩 조절하고 드래그로 이동. 원래 크기로
+                                    복원 가능. 멀티뷰는 영상별 조절.
+                                </p>
+                            </div>
                         </div>
                     </details>
 
@@ -717,12 +751,12 @@
                     <details
                         class="option-group"
                         data-option-group="player-recorder"
-                        data-search-terms="녹화 저장 다운로드 폴더 경로 동영상 영상 저장 레코드"
+                        data-search-terms="영상 녹화 저장 다운로드 폴더 경로 동영상 영상 저장 레코드"
                     >
                         <summary>
                             <span class="option-group-title"
                                 ><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-video" /></svg
-                                ><span>영상 녹화</span></span
+                                ><span>화면 캡처·녹화</span></span
                             >
                         </summary>
                         <div class="option-group-body">
@@ -735,17 +769,25 @@
                                 />
                             </label>
                             <p class="setting-note" id="videoScreenshotHelp">
-                                라이브·다시보기 메인 영상의 원본 프레임을 PNG로 캡처. 파일은 Chrome 다운로드 위치에
-                                저장.
+                                라이브·다시보기 메인 영상의 원본 프레임을 PNG로 캡처.
                             </p>
                             <label class="toggle-row" data-depends-on="videoScreenshotEnabled">
                                 <span><strong>캡처 동작</strong></span>
-                                <select class="quality-select" data-option="videoScreenshotAction">
+                                <select
+                                    class="quality-select"
+                                    data-option="videoScreenshotAction"
+                                    aria-describedby="captureActionHelp"
+                                >
                                     <option value="file">파일 저장</option>
                                     <option value="clipboard">클립보드 복사</option>
                                     <option value="both">저장 및 복사</option>
                                 </select>
                             </label>
+                            <p
+                                class="setting-note"
+                                id="captureActionHelp"
+                                data-search-terms="캡처 클립보드 Chrome 다운로드 위치"
+                            ></p>
                             <label class="toggle-row">
                                 <span><strong>녹화 버튼</strong></span>
                                 <input
@@ -1143,9 +1185,13 @@
                                 <span><strong>라이브 시청 기록 저장</strong></span>
                                 <input type="checkbox" data-option="liveWatchHistoryEnabled" />
                             </label>
-                            <div class="number-grid" data-depends-on="liveWatchHistoryEnabled">
+                            <div
+                                class="number-grid"
+                                data-depends-on="liveWatchHistoryEnabled"
+                                data-search-terms="최소 저장 시간"
+                            >
                                 <label
-                                    ><span>최소 저장 시간</span
+                                    ><span>최소 시청 시간</span
                                     ><input
                                         type="number"
                                         min="1"
@@ -1155,7 +1201,7 @@
                                     /><em>분</em></label
                                 >
                             </div>
-                            <p class="setting-note">최소 저장 시간은 시청 시간 집계에만 적용.</p>
+                            <p class="setting-note">이 시간 이상 시청한 라이브만 집계.</p>
 
                             <div
                                 data-depends-on="liveWatchHistoryEnabled"
@@ -1171,8 +1217,8 @@
                                 </label>
                             </div>
                             <p class="setting-note">
-                                전송이 확인된 내 라이브 채팅·일반 후원 저장. 최소 시청 시간·재생 여부와 무관.
-                                과거·익명·미션·외부 후원 제외.
+                                전송이 확인된 내 채팅·일반 후원만 저장. 최소 시청 시간이나 일시정지 여부와 무관.<br />
+                                과거 내역과 익명·미션·외부 후원 제외.
                             </p>
                         </div>
                     </details>
@@ -1254,7 +1300,7 @@
                         </summary>
                         <div class="option-group-body">
                             <label class="toggle-row">
-                                <span><strong>지정한 문구와 일치하는 채팅 숨기기</strong></span>
+                                <span><strong>문구로 채팅 숨기기</strong></span>
                                 <input
                                     type="checkbox"
                                     data-option="chatKeywordFilterEnabled"
@@ -1262,10 +1308,13 @@
                                 />
                             </label>
                             <p class="setting-note" id="chat-keyword-help">
-                                기본 켜짐. 채팅창 오른쪽 위 ⋯ 메뉴에서도 문구 추가. 라이브·다시보기 채팅과 모아보기
-                                본문에 일치 조건 적용. 닉네임 검사 제외. 영문 대소문자 구분 없음.
+                                라이브·다시보기 채팅 본문에 적용. 닉네임과 모아보기 대상 채팅은 제외. 영문 대소문자 구분
+                                없음. 채팅창 오른쪽 위 ⋯ 메뉴에서도 문구 추가 가능.
                             </p>
-                            <div data-depends-on="chatKeywordFilterEnabled">
+                            <div
+                                data-depends-on="chatKeywordFilterEnabled"
+                                data-search-terms="전체 적용 부분 적용 모든 문구의 일치 조건"
+                            >
                                 <label class="toggle-row">
                                     <span><strong>조건 적용 방식</strong></span>
                                     <select
@@ -1273,15 +1322,13 @@
                                         data-option="chatKeywordFilterApplyMode"
                                         aria-describedby="chat-keyword-mode-help"
                                     >
-                                        <option value="all">전체 적용</option>
-                                        <option value="individual">부분 적용</option>
+                                        <option value="all">일괄 적용</option>
+                                        <option value="individual">문구별 적용</option>
                                     </select>
                                 </label>
-                                <p class="setting-note" id="chat-keyword-mode-help">
-                                    전체 적용은 모든 문구에 같은 조건, 부분 적용은 문구마다 다른 조건.
-                                </p>
+                                <p class="setting-note" id="chat-keyword-mode-help">모든 문구에 같은 조건 적용.</p>
                                 <label class="toggle-row" id="chatKeywordGlobalMatch">
-                                    <span><strong>모든 문구의 일치 조건</strong></span>
+                                    <span><strong>일치 조건</strong></span>
                                     <select
                                         class="quality-select"
                                         data-option="chatKeywordFilterMatchMode"
@@ -1291,9 +1338,7 @@
                                         <option value="exact">완전 일치</option>
                                     </select>
                                 </label>
-                                <p class="setting-note" id="chat-keyword-match-help">
-                                    완전 일치: 본문 전체가 같으면 숨김. 포함: 본문에 문구가 있으면 숨김.
-                                </p>
+                                <p class="setting-note" id="chat-keyword-match-help">채팅 내용에 문구가 있으면 숨김.</p>
                             </div>
                             <div class="chat-keyword-field" data-depends-on="chatKeywordFilterEnabled">
                                 <label for="chatKeywordFilterWords">숨길 문구</label>
@@ -1312,7 +1357,7 @@
                                 </p>
                                 <input type="hidden" data-option="chatKeywordFilterExactWords" data-allow-empty />
                                 <div id="chatKeywordIndividual" hidden>
-                                    <p class="setting-note">문구마다 일치 조건 선택. 새 문구는 기본 ‘포함’.</p>
+                                    <p class="setting-note">새 문구는 기본 ‘포함’.</p>
                                     <div
                                         id="chatKeywordRules"
                                         class="chat-keyword-rules"
@@ -1443,12 +1488,24 @@
                         <div class="option-group-body">
                             <label class="toggle-row">
                                 <span><strong>블라인드 채팅 원문 표시</strong></span>
-                                <input type="checkbox" data-option="chatToolsShowBlindEnabled" />
+                                <input
+                                    type="checkbox"
+                                    data-option="chatToolsShowBlindEnabled"
+                                    aria-describedby="blindChatHelp"
+                                />
                             </label>
-                            <label class="toggle-row">
-                                <span><strong>방송자·운영자·파트너·챌린저 채팅 모아보기</strong></span>
-                                <input type="checkbox" data-option="chatToolsModeratorBoxEnabled" />
+                            <p class="setting-note" id="blindChatHelp">확인된 원문만 취소선으로 표시.</p>
+                            <label class="toggle-row" data-search-terms="방송자 운영자 파트너 챌린저">
+                                <span><strong>채팅 모아보기</strong></span>
+                                <input
+                                    type="checkbox"
+                                    data-option="chatToolsModeratorBoxEnabled"
+                                    aria-describedby="chatCollectionHelp"
+                                />
                             </label>
+                            <p class="setting-note" id="chatCollectionHelp">
+                                방송자·운영자·파트너·챌린저 채팅을 모아 표시. 채팅창 오른쪽 위에서 열기.
+                            </p>
                             <div class="number-grid" data-depends-on="chatToolsModeratorBoxEnabled">
                                 <label
                                     ><span>모아보기 보관 개수</span
@@ -1471,9 +1528,6 @@
                                     /><em>px</em></label
                                 >
                             </div>
-                            <p class="setting-note">
-                                확인한 원문만 취소선으로 표시. 채팅창 오른쪽 위에서 모아보기 열기.
-                            </p>
                         </div>
                     </details>
                 </section>
@@ -1623,15 +1677,19 @@
                                 />
                             </label>
                             <p id="updateGuideHelp" class="setting-note">
-                                업데이트 후 한 번, 20초간 표시. 마우스를 올리거나 안내에 키보드 초점이 있으면 시간 정지.
+                                업데이트 후 한 번, 20초간 표시. 마우스를 올리거나 키보드로 초점을 두면 일시 정지.
                             </p>
-                            <div class="inline-action-row">
-                                <button id="updateGuideReplay" type="button" class="secondary-button">
+                            <div class="inline-action-row" id="updateGuideActions" hidden>
+                                <button id="updateGuideReplay" type="button" class="secondary-button" disabled>
                                     새 기능 다시보기
                                 </button>
                             </div>
+                            <div id="updateGuideRoute" hidden>
+                                <strong>치지직에서 다시 보기</strong>
+                                <p class="setting-note">치지직 탭에서 확장 아이콘 → 화면 정리 → 새 기능 다시보기</p>
+                            </div>
                             <p id="updateGuideStatus" class="setting-note" role="status" aria-live="polite">
-                                자동 안내를 꺼도 치지직 화면에서 다시 보기 가능.
+                                자동 안내를 꺼도 이용 가능.
                             </p>
                         </div>
                     </details>
@@ -2368,19 +2426,19 @@
                     <details
                         class="option-group"
                         data-option-group="explore-live-start"
-                        data-search-terms="즉시 저장"
+                        data-search-terms="즉시 저장 대상 채널 추가 자동 입장 자동 열기 방송 시작 데스크톱 알림 지정 채널 자동 탭 열기"
                         data-search-together
                         open
                     >
                         <summary>
                             <span class="option-group-title">
                                 <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-activity" /></svg>
-                                <span>방송 시작 알림·자동 열기</span>
+                                <span>방송 시작 시 동작</span>
                             </span>
                         </summary>
                         <div class="option-group-body">
                             <label class="toggle-row">
-                                <span><strong>방송 시작 데스크톱 알림</strong></span>
+                                <span><strong>데스크톱 알림</strong></span>
                                 <input
                                     type="checkbox"
                                     data-option="liveStartNotificationsEnabled"
@@ -2388,7 +2446,7 @@
                                 />
                             </label>
                             <label class="toggle-row">
-                                <span><strong>지정 채널 자동 탭 열기</strong></span>
+                                <span><strong>자동 탭 열기</strong></span>
                                 <input
                                     type="checkbox"
                                     data-option="liveStartAutoOpenEnabled"
@@ -2396,10 +2454,19 @@
                                 />
                             </label>
                             <p class="setting-note" id="liveStartHelp">
-                                브라우저 실행 중 약 1분마다 확인. Chrome 153 이상에서는 상단 ‘방송 알림’에서 한 채널에
-                                5초 빠른 대기 사용 가능. 처음 켜거나 브라우저 시작 시 진행 중인 방송은 건너뜀. 자동
-                                열기는 배경 탭 사용. 같은 방송 탭이 있으면 중복 열기 방지.
+                                브라우저 실행 중 약 1분마다 확인. 기능을 켜거나 브라우저를 시작할 때 이미 진행 중인
+                                방송은 제외.
                             </p>
+                            <details class="live-start-details">
+                                <summary>자동 탭 열기와 5초 빠른 대기</summary>
+                                <p class="setting-note">
+                                    새 방송을 배경 탭으로 열기. 같은 방송이나 대기 탭이 열려 있으면 중복으로 열지 않음.
+                                </p>
+                                <p class="setting-note">
+                                    Chrome 153 이상에서는 치지직 상단 ‘방송 알림’에서 자동 탭 열기를 켠 채널 중 한 곳만
+                                    최대 1시간 동안 5초마다 확인 가능.
+                                </p>
+                            </details>
                             <label class="toggle-row">
                                 <span><strong>상단 방송 알림 버튼 표시</strong></span>
                                 <input
@@ -2409,10 +2476,14 @@
                                 />
                             </label>
                             <p class="setting-note" id="liveStartButtonHelp">
-                                버튼을 숨겨도 등록 채널의 알림·자동 열기 유지.
+                                버튼을 숨겨도 알림과 자동 탭 열기는 유지.
                             </p>
+                            <p class="setting-note live-start-save">위 설정은 ‘설정 저장’을 눌러야 적용.</p>
                             <div id="liveStartChannels" class="live-start-channels">
-                                <label for="liveStartChannelInput">대상 채널 추가</label>
+                                <div class="live-start-channel-heading">
+                                    <label for="liveStartChannelInput">등록 채널</label>
+                                    <span id="liveStartChannelSave">이 기기에 즉시 저장</span>
+                                </div>
                                 <div class="live-start-add">
                                     <input
                                         id="liveStartChannelInput"
@@ -2420,7 +2491,7 @@
                                         placeholder="치지직 채널 주소 또는 채널 ID"
                                         autocomplete="off"
                                         maxlength="250"
-                                        aria-describedby="liveStartChannelHelp"
+                                        aria-describedby="liveStartChannelHelp liveStartChannelSave"
                                         disabled
                                     />
                                     <button id="liveStartChannelAdd" type="button" class="secondary-button" disabled>
@@ -2428,7 +2499,7 @@
                                     </button>
                                 </div>
                                 <p class="setting-note" id="liveStartChannelHelp">
-                                    최대 32개. 변경 즉시 이 기기에 저장. 채널명 검색은 치지직 상단 ‘방송 알림’에서 가능.
+                                    최대 32개. 채널명 검색은 치지직 상단 ‘방송 알림’에서 가능.
                                 </p>
                                 <p
                                     id="liveStartChannelMessage"
@@ -2465,7 +2536,7 @@
                     <button id="discardChanges" class="discard-button" type="button" disabled>변경 취소</button>
                     <button id="save" class="primary-button save-button" type="button" disabled>
                         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4.5 4.5L19 7" /></svg>
-                        <span>옵션 저장</span>
+                        <span>설정 저장</span>
                     </button>
                 </div>
 

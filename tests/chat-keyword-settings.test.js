@@ -302,10 +302,18 @@ test("chat menu saves global and individual conditions, retains choices across m
         trusted(f.dom, select, "change");
         return select;
     };
+    const matchHelp = panel.querySelector("#cheese-spanner-chat-keywords-match-help");
+    assert.deepEqual(
+        Array.from(panel.querySelectorAll('[data-field="applyMode"] option'), (o) => o.textContent),
+        ["일괄 적용", "문구별 적용"]
+    );
+    assert.match(matchHelp.textContent, /문구가 있으면 숨김/);
     choose('[data-field="matchMode"]', "exact");
+    assert.match(matchHelp.textContent, /내용 전체가 문구와 같으면/);
     clickAction(f, "save");
     await waitForCondition(() => f.data[MATCH] === "exact" && !panel.querySelector('[data-action="save"]').disabled);
     choose('[data-field="applyMode"]', "individual");
+    assert.match(matchHelp.textContent, /‘포함’.*‘완전 일치’/);
     assert.equal(panel.querySelector('[data-field="matchMode"]').disabled, true);
     assert.equal(panel.querySelector('[data-field="individual"]').hidden, false);
     const selected = choose('[data-keyword-phrase="금지"]', "exact");

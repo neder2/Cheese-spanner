@@ -53,6 +53,7 @@
     let domObserver = null;
     let removePageChangeDetection = null;
     let runtimeInstalled = false;
+    let optionsLoaded = false;
     let adblockReadyListenerInstalled = false;
     let playbackStartupHref = "";
     let playbackStartupReadyAt = 0;
@@ -325,7 +326,10 @@
 
     function mutationCouldAffectQuality(mutation) {
         if (isVodRoute()) return mutationMatchesSelector(mutation, "video");
-        return mutationMatchesSelector(mutation, "video, [class*='pzp'], [id*='player'], [class*='player']");
+        return mutationMatchesSelector(
+            mutation,
+            "video, :is([class*='pzp'], [id*='player'], [class*='player']):not(.cheese-spanner-player-tooltip)"
+        );
     }
 
     function startDomObserver() {
@@ -377,6 +381,7 @@
 
     function teardownRuntime() {
         runtimeInstalled = false;
+        scheduleDomApply.cancel();
         clearAutoQualityTimers();
         stopDomObserver();
         uninstallAdblockReadyListener();
@@ -388,6 +393,14 @@
 
     // bindFeatureOptions가 옵션 변경 시 호출하는 진입점으로, 런타임 설치/해제 여부를 여기서 결정한다.
     function applyOptions(options) {
+        if (
+            optionsLoaded &&
+            featureOptions.autoQualityEnabled === options.autoQualityEnabled &&
+            featureOptions.autoQualityPreferred === options.autoQualityPreferred &&
+            featureOptions.adblockPopupEnabled === options.adblockPopupEnabled
+        )
+            return;
+        optionsLoaded = true;
         featureOptions = options;
         preferredQuality = options.autoQualityPreferred;
         if (!featureOptions.adblockPopupEnabled || isAdblockReadyForCurrentUrl()) {

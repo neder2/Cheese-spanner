@@ -63,6 +63,8 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
         let resizeObserver = null;
         let loadMoreObserver = null;
         let layoutFrameId = 0;
+        let scrollFrameId = 0;
+        const reservedImageSizes = new WeakMap();
         let mountedAside = null;
         let mountedContainer = null;
         let mountedHeader = null;
@@ -90,6 +92,9 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
         let activeOrder = model.DEFAULT_ORDER;
         let nativeMeasurements = {};
         const messageToggleStates = new WeakMap();
+        const replyToggleRows = new WeakMap();
+        const expandedMessages = new WeakSet();
+        const expandedReplies = new WeakSet();
 
         function injectStyles() {
             root.utils?.ensureUiTheme?.();
@@ -525,9 +530,10 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
 .bcvc-photo{position:relative;flex:none;max-width:100%;min-width:0;width:103px;border:0;border-radius:var(--bct-radius-lg);padding:0;background:transparent;line-height:0;appearance:none;cursor:pointer}
 .bcvc-photo[data-layout="single"],.bcvc-photo[data-layout="wide"]{width:215px}
 .bcvc-photo::after{content:"";position:absolute;inset:0;border:1px solid var(--bct-photo-border);border-radius:inherit;pointer-events:none}
-.bcvc-photo .bcvc-attachment{width:100%;aspect-ratio:1;height:auto;border-radius:inherit;background:var(--bcvc-surface-soft);object-fit:cover}
-.bcvc-photo[data-layout="single"] .bcvc-attachment{width:215px;aspect-ratio:auto;max-height:440px}
-.bcvc-photo[data-layout="wide"] .bcvc-attachment{height:103px;aspect-ratio:auto}
+.bcvc-photo .bcvc-attachment{width:100%;height:auto;border-radius:inherit;background:var(--bcvc-surface-soft);object-fit:cover}
+.bcvc-photo[data-layout="single"] .bcvc-attachment{width:215px;max-height:440px}
+.bcvc-photo[data-layout="square"] .bcvc-attachment{aspect-ratio:1}
+.bcvc-photo[data-layout="wide"] .bcvc-attachment{height:103px}
 .bcvc-photo-more{position:absolute;bottom:6px;right:6px;border-radius:5px;padding:3px 5px 2px 6px;background:color-mix(in srgb,var(--bct-viewer-bg) 70%,transparent);color:var(--bct-viewer-fg);font-family:inherit;font-size:12px;font-weight:600;line-height:14px}
 .bcvc-state{display:grid;place-items:center;gap:10px;min-height:168px;margin:0;padding:28px 18px;color:var(--bcvc-text-weak);text-align:center}
 .bcvc-state p{margin:0;font-family:inherit;font-size:13px;font-weight:500;line-height:20px}
@@ -1158,13 +1164,14 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
             };
         }
 
-        function createReplyToggle(count) {
+        function createReplyToggle(count, rowData) {
             const toggle = document.createElement("button");
             toggle.type = "button";
             toggle.className = "bcvc-reply-toggle";
             toggle.append(`답글 ${count.toLocaleString()}`);
             toggle.setAttribute("data-bcvc-action", "reply-toggle");
-            toggle.setAttribute("aria-expanded", "false");
+            toggle.setAttribute("aria-expanded", String(expandedReplies.has(rowData)));
+            replyToggleRows.set(toggle, rowData);
 
             const icon = document.createElementNS("http://www.w3.org/2000/svg", "svg");
             icon.setAttribute("width", "14");
@@ -1183,8 +1190,8 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
             return toggle;
         }
 
-        function appendCommentMessage(message, fullText, allowTimecodes, commentId) {
-            const collapsedText = model.getCollapsedCommentText(fullText);
+        function appendCommentMessage(message, fullText, allowTimecodes, commentId, rowData) {
+            const collapsedText = !expandedMessages.has(rowData) && model.getCollapsedCommentText(fullText);
             const content = document.createElement("span");
             content.className = "bcvc-message-content";
             message.appendChild(content);
@@ -1197,7 +1204,7 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
             toggle.setAttribute("data-bcvc-action", "message-toggle");
             toggle.setAttribute("aria-expanded", "false");
             toggle.textContent = "더보기";
-            messageToggleStates.set(toggle, { allowTimecodes, commentId, content, fullText });
+            messageToggleStates.set(toggle, { allowTimecodes, commentId, content, fullText, rowData });
             message.appendChild(toggle);
         }
 
@@ -1293,7 +1300,7 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
                     messageText = messageText.trimStart();
                 }
             }
-            appendCommentMessage(message, messageText, !deleted && !cleanBotHidden, commentId);
+            appendCommentMessage(message, messageText, !deleted && !cleanBotHidden, commentId, rowData);
             row.appendChild(message);
             if (!deleted && !cleanBotHidden) {
                 const attachments = createAttachments(comment);
@@ -1312,7 +1319,7 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
                     const visibleReplies = replies.slice(0, availableReplies);
                     if (replyBudget) replyBudget.remaining -= visibleReplies.length;
                     if (visibleReplies.length) {
-                        const replyToggle = createReplyToggle(visibleReplies.length);
+                        const replyToggle = createReplyToggle(visibleReplies.length, rowData);
                         if (!footer) {
                             footer = document.createElement("div");
                             footer.className = "bcvc-comment-footer";
@@ -1322,7 +1329,7 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
                         replyList.className = "bcvc-replies";
                         replyList.setAttribute("role", "list");
                         replyList.setAttribute("aria-label", "답글");
-                        replyList.hidden = true;
+                        replyList.hidden = !expandedReplies.has(rowData);
                         visibleReplies.forEach((replyRow, index) =>
                             replyList.appendChild(
                                 createCommentRow(createReplyItem(item, replyRow, index), {
@@ -1336,7 +1343,7 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
                         replyLimit = document.createElement("div");
                         replyLimit.className = "bcvc-reply-limit";
                         // 펼칠 답글이 없으면 토글도 없으므로 한도 안내를 바로 보여 답글 없는 댓글처럼 보이지 않게 해요.
-                        replyLimit.hidden = visibleReplies.length > 0;
+                        replyLimit.hidden = visibleReplies.length > 0 && !expandedReplies.has(rowData);
                         replyLimit.textContent =
                             replyBudget?.remaining === 0 ||
                             visibleReplies.length < replies.length ||
@@ -1477,10 +1484,12 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
                 footer.appendChild(more);
                 return footer;
             }
-            if (state.capped) {
+            if (state.capped || state.pageLimitReached) {
                 const status = document.createElement("p");
                 status.className = "bcvc-footer-status";
-                status.textContent = `댓글 최대 ${MAX_COMMENTS_PER_ORDER.toLocaleString()}개 표시.`;
+                status.textContent = state.pageLimitReached
+                    ? "댓글 페이지 조회 한도 도달."
+                    : `댓글 최대 ${MAX_COMMENTS_PER_ORDER.toLocaleString()}개 표시.`;
                 footer.appendChild(status);
             }
             return footer;
@@ -1568,22 +1577,26 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
             if (!isCommentsVisible() || typeof IntersectionObserver !== "function" || !commentPanel) return;
             const sentinel = commentPanel.querySelector("[data-bcvc-sentinel='1']");
             if (!(sentinel instanceof HTMLElement)) return;
-            loadMoreObserver = new IntersectionObserver(
+            const observer = new IntersectionObserver(
                 (entries) => {
-                    if (entries.some((entry) => entry.isIntersecting)) onLoadMore(null);
+                    if (loadMoreObserver === observer && entries.some((entry) => entry.isIntersecting)) {
+                        onLoadMore(null);
+                    }
                 },
                 { root: commentPanel, rootMargin: "0px 0px 160px", threshold: 0 }
             );
-            loadMoreObserver.observe(sentinel);
+            loadMoreObserver = observer;
+            observer.observe(sentinel);
         }
 
         function renderState(state, { restoreScroll = true } = {}) {
             if (!isCommentsVisible()) return;
+            cancelScrollCorrection();
             dismissPhotoViewer();
             disconnectLoadMoreObserver();
             commentPanel.setAttribute("aria-busy", String(state.loading));
             commentPanel.replaceChildren(createCommentStateView(state));
-            if (restoreScroll) commentPanel.scrollTop = state.scrollTop;
+            if (restoreScroll) restoreScrollPosition(state);
             connectLoadMoreObserver();
             onRendered();
         }
@@ -1636,6 +1649,7 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
             const record = messageToggleStates.get(control);
             if (!record) return;
             const { allowTimecodes, commentId, content, fullText } = record;
+            expandedMessages.add(record.rowData);
             const restoreFocus = document.activeElement === control;
             content.replaceChildren();
             appendCommentText(content, fullText, { allowTimecodes });
@@ -1649,10 +1663,13 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
 
         function toggleCommentReplies(control) {
             const row = control.closest?.(".bcvc-comment");
-            if (!(row instanceof HTMLElement)) return;
+            const rowData = replyToggleRows.get(control);
+            if (!(row instanceof HTMLElement) || !rowData) return;
             const replyList = Array.from(row.children).find((child) => child.classList.contains("bcvc-replies"));
             if (!(replyList instanceof HTMLElement)) return;
             const expanded = control.getAttribute("aria-expanded") !== "true";
+            if (expanded) expandedReplies.add(rowData);
+            else expandedReplies.delete(rowData);
             control.setAttribute("aria-expanded", String(expanded));
             replyList.hidden = !expanded;
             for (const limit of Array.from(row.children).filter((child) =>
@@ -1700,7 +1717,7 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
             }
             if (target instanceof HTMLElement && !target.matches(":disabled")) {
                 if (!target.matches("button, a[href], input, select, textarea, [tabindex]")) target.tabIndex = -1;
-                target.focus();
+                target.focus({ preventScroll: request.action === "sort" });
             }
         }
 
@@ -1782,6 +1799,7 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
                 }
             }
             if (!commentsVisible) {
+                cancelScrollCorrection();
                 dismissPhotoViewer();
                 disconnectLoadMoreObserver();
             }
@@ -2004,6 +2022,7 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
         }
 
         function destroy() {
+            cancelScrollCorrection();
             dismissPhotoViewer();
             stopSplitDrag();
             disconnectLoadMoreObserver();
@@ -2085,8 +2104,95 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
             return commentPanel?.scrollTop || 0;
         }
 
-        function setScrollTop(value) {
-            if (commentPanel) commentPanel.scrollTop = Number(value) || 0;
+        function getReadingTop() {
+            const panelTop = commentPanel.getBoundingClientRect().top;
+            const toolbar = commentPanel.querySelector(".bcvc-toolbar");
+            return Math.max(panelTop, toolbar?.getBoundingClientRect().bottom ?? panelTop);
+        }
+
+        // 기준 행을 위아래로 밀 수 있는 앞 댓글과 그 안의 답글 사진도 포함해요.
+        function* readingAttachments(row) {
+            for (const image of row.parentElement.querySelectorAll("img.bcvc-attachment")) {
+                if (!row.contains(image) && row.compareDocumentPosition(image) & Node.DOCUMENT_POSITION_FOLLOWING)
+                    break;
+                yield image;
+            }
+        }
+
+        function getScrollAnchor() {
+            if (!commentPanel?.scrollTop) return null;
+            const rows = commentPanel.querySelector(".bcvc-list")?.children;
+            if (!rows?.length) return null;
+            // 목록을 떠날 때만 고정 도구 모음 아래의 첫 댓글을 찾아요. 답글은 부모 행 높이에 포함돼요.
+            const top = getReadingTop();
+            let low = 0;
+            let high = rows.length;
+            while (low < high) {
+                const mid = Math.floor((low + high) / 2);
+                if (rows[mid].getBoundingClientRect().bottom <= top) low = mid + 1;
+                else high = mid;
+            }
+            const row = rows[low];
+            if (!row) return null;
+            const rect = row.getBoundingClientRect();
+            if (rect.top >= commentPanel.getBoundingClientRect().bottom) return null;
+            // 디코딩 전에 다시 정렬한 경우에도 같은 주소에 예약한 크기를 유지해요.
+            const imageSizes = new Map();
+            for (const image of readingAttachments(row)) {
+                const src = image.currentSrc || image.src;
+                if (image.naturalWidth && image.naturalHeight) {
+                    imageSizes.set(src, { src, width: image.naturalWidth, height: image.naturalHeight });
+                } else {
+                    const reserved = reservedImageSizes.get(image);
+                    if (reserved?.src === src) imageSizes.set(src, reserved);
+                }
+            }
+            return { key: row.getAttribute("data-bcvc-comment-key"), offset: top - rect.top, imageSizes };
+        }
+
+        function cancelScrollCorrection() {
+            if (!scrollFrameId) return;
+            cancelAnimationFrame(scrollFrameId);
+            scrollFrameId = 0;
+            commentPanel.style.removeProperty("overflow-anchor");
+        }
+
+        function restoreScrollPosition(state) {
+            cancelScrollCorrection();
+            const anchor = state.scrollAnchor;
+            const index = anchor ? state.items.findIndex((item) => item.key === anchor.key) : -1;
+            const row = index >= 0 && commentPanel.querySelector(".bcvc-list")?.children[index];
+            if (!row || row.getAttribute("data-bcvc-comment-key") !== anchor.key) {
+                commentPanel.scrollTop = state.scrollTop;
+                return;
+            }
+            if (anchor.imageSizes.size) {
+                for (const image of readingAttachments(row)) {
+                    const size = anchor.imageSizes.get(image.src);
+                    if (size && !image.hasAttribute("width")) {
+                        image.width = size.width;
+                        image.height = size.height;
+                        reservedImageSizes.set(image, size);
+                    }
+                }
+            }
+            function alignRow() {
+                const rect = row.getBoundingClientRect();
+                const delta = rect.top + Math.min(anchor.offset, rect.height - 1) - getReadingTop();
+                if (rect.height > 0 && Math.abs(delta) > 0.5) commentPanel.scrollTop += delta;
+            }
+            // content-visibility:auto의 추정 높이가 실측값으로 바뀔 때 브라우저와 이중으로 보정하지 않아요.
+            commentPanel.style.setProperty("overflow-anchor", "none");
+            alignRow();
+            const restored = commentPanel.scrollTop;
+            scrollFrameId = requestAnimationFrame(() => {
+                scrollFrameId = requestAnimationFrame(() => {
+                    scrollFrameId = 0;
+                    if (row.isConnected && commentPanel.contains(row) && commentPanel.scrollTop === restored)
+                        alignRow();
+                    commentPanel.style.removeProperty("overflow-anchor");
+                });
+            });
         }
 
         function setActiveOrder(order) {
@@ -2095,7 +2201,7 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
 
         function showState(state, { focusRequest = null } = {}) {
             if (isRenderedViewCurrent(state)) {
-                setScrollTop(state.scrollTop);
+                restoreScrollPosition(state);
                 connectLoadMoreObserver();
             } else {
                 renderState(state);
@@ -2110,6 +2216,7 @@ M29.1248 13 V6.53215 H26.8825 V4.87012 H33.4292 V6.53215 H31.1869 V13 H29.1248 Z
             destroy,
             getChatLog,
             getPanel,
+            getScrollAnchor,
             getScrollTop,
             hasMount,
             isDisconnected,

@@ -259,9 +259,10 @@
 
     function syncSettingsItem() {
         const container = player.querySelector(SETTINGS_MENU);
-        if (settingsItem?.parentElement === container) return;
+        if (container && settingsItem?.parentElement === container) return;
         removeSettingsItem();
         if (!container) return;
+        CheeseSpanner.utils.removeClonedPlayerControls(container, `${ID}-settings-item`);
         settingsMenu = container;
         settingsItem = document.createElement("button");
         settingsItem.id = `${ID}-settings-item`;

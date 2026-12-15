@@ -227,6 +227,8 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     let pinModeEnabled = false;
     let sourceSnapshot = [];
     let sourceFetchedAt = 0;
+    let sourceForSort = false;
+    let checkRefreshedRows = false;
     let sourceNextRetryAt = 0;
     let sourceFetchPromise = null;
     let sourceFetchController = null;
@@ -624,11 +626,16 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
         return Array.from(pinnedChannelIds).some((channelId) => !renderedIds.has(channelId));
     }
 
+    function hasFreshSource(now) {
+        return sourceFetchedAt > 0 && now >= sourceFetchedAt && now - sourceFetchedAt < SOURCE_CACHE_TTL_MS;
+    }
+
     function maybeLoadSourceSnapshot(rows, needFullSort) {
         if ((!hasMissingPinnedChannel(rows) && !needFullSort) || sourceFetchPromise) return;
         const now = Date.now();
-        if (sourceFetchedAt && now - sourceFetchedAt < SOURCE_CACHE_TTL_MS) return;
+        if (hasFreshSource(now) && (!needFullSort || sourceForSort)) return;
         if (sourceNextRetryAt > now) return;
+        checkRefreshedRows = false;
 
         const generation = runtimeGeneration;
         const controller = new AbortController();
@@ -662,6 +669,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
                     throw new Error("팔로잉 목록 응답을 확인할 수 없습니다.");
                 }
                 sourceSnapshot = mergeSourceFollowingEntries(liveJson, followingJson, needFullSort);
+                sourceForSort = needFullSort;
                 if (badgeAssetsJson) sourceBadgeAssets = normalizeSourceBadgeAssets(badgeAssetsJson);
                 sourceFetchedAt = now;
                 sourceNextRetryAt = 0;
@@ -681,8 +689,16 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     }
 
     function rankedSourceForSort(rows) {
+        if (!sourceForSort) return [];
         const byId = new Map(sourceSnapshot.map((entry) => [entry.channelId, entry.isLive]));
-        if (!rows.every((row) => byId.get(row.channelId) === row.isLive)) return [];
+        if (!rows.every((row) => byId.get(row.channelId) === row.isLive)) {
+            // 원본 응답으로 행이 뒤늦게 바뀔 수 있다. 불일치 때만 한 번 보충하고 재조회가 반복되지 않게 한다.
+            if (checkRefreshedRows) {
+                invalidateSourceSnapshot();
+                scheduleSync();
+            }
+            return [];
+        }
         sampleSort(sourceSnapshot, sourceFetchedAt);
         return orderedEntries(sourceSnapshot);
     }
@@ -745,6 +761,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     }
 
     function invalidateSourceSnapshot() {
+        checkRefreshedRows = false;
         sourceFetchedAt = 0;
         sourceNextRetryAt = 0;
     }
@@ -755,8 +772,8 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
         sourceFetchPromise = null;
         sourceSnapshot = [];
         sourceBadgeAssets = new Map();
-        sourceFetchedAt = 0;
-        sourceNextRetryAt = 0;
+        sourceForSort = false;
+        invalidateSourceSnapshot();
     }
 
     function ensureStyle() {
@@ -1527,12 +1544,15 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
             REFRESH_LABEL_RE.test(normSpace(refreshButton.getAttribute("aria-label")))
         ) {
             const following = findFollowingList(getSidebar());
-            if (
-                following?.section.contains(refreshButton) &&
-                (!customSort() || event.isTrusted || Date.now() - sourceFetchedAt >= SOURCE_CACHE_TTL_MS)
-            ) {
-                invalidateSourceSnapshot();
-                if (customSort()) {
+            if (following?.section.contains(refreshButton)) {
+                const fresh = hasFreshSource(Date.now());
+                if (!customSort()) {
+                    invalidateSourceSnapshot();
+                } else if (sourceForSort && fresh) {
+                    // 수동 갱신도 치지직이 직접 조회한다. 보충용 자료의 원래 만료 시각은 연장하지 않는다.
+                    checkRefreshedRows = true;
+                } else if (event.isTrusted || !fresh) {
+                    invalidateSourceSnapshot();
                     if (event.isTrusted) lastSortSignature = "";
                     scheduleSync();
                 }

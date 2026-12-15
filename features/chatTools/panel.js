@@ -438,7 +438,6 @@
 `;
 
     namespace.createPanel = function createPanel({ onRead, onRequestSync }) {
-        let chatRoot = null;
         let moderatorMessages = [];
         let showChatTimestamp = false;
         let moderatorBox = null;
@@ -834,24 +833,42 @@
             syncModeratorBottomButton();
         }
 
+        function removeModeratorTrigger(trigger, menuButton) {
+            const selector = `[${MODERATOR_ACTION_GROUP_ATTR}]`;
+            const group = trigger?.closest(selector) || menuButton?.closest(selector);
+            trigger?.remove();
+            if (group?.parentElement) group.replaceWith(...group.childNodes);
+        }
+
+        function detachModeratorAnchor() {
+            moderatorAnchorObserver?.disconnect();
+            moderatorAnchorObserver = null;
+            moderatorAnchorRoot = null;
+            moderatorAnchorDirty = false;
+            moderatorActivityRenderKey = "";
+            if (!moderatorToggle?.isConnected && moderatorPanelHost?.isConnected) {
+                removeModeratorTrigger(moderatorPanelHost.querySelector(`[${MODERATOR_TRIGGER_ATTR}]`));
+            }
+            removeModeratorTrigger(moderatorToggle, moderatorMenuButton);
+            moderatorToggle = null;
+            moderatorTriggerCount = null;
+            moderatorHeader = null;
+            moderatorMenuButton = null;
+            moderatorMenuButtonConfirmed = false;
+        }
+
         function removeModeratorBox() {
+            if (!moderatorBox && !moderatorToggle) return;
+            detachModeratorAnchor();
             if (moderatorReadFrame !== null) cancelAnimationFrame(moderatorReadFrame);
             moderatorReadFrame = null;
             moderatorResizeObserver?.disconnect();
             moderatorResizeObserver = null;
             document.removeEventListener("scroll", onModeratorAncestorScroll, true);
-            moderatorActivityRenderKey = "";
             document.removeEventListener("visibilitychange", scheduleModeratorReadCheck);
             document.removeEventListener("cheese-spanner:keyword-settings-closed", scheduleModeratorReadCheck);
             window.removeEventListener("resize", scheduleModeratorReadCheck);
-            if (moderatorAnchorObserver) {
-                moderatorAnchorObserver.disconnect();
-                moderatorAnchorObserver = null;
-            }
-            moderatorAnchorRoot = null;
-            moderatorAnchorDirty = false;
             document.removeEventListener("keydown", onModeratorDocumentKeydown, true);
-            const actionGroup = moderatorToggle?.closest?.(`[${MODERATOR_ACTION_GROUP_ATTR}]`);
             if (moderatorBox) {
                 moderatorBox.remove();
                 moderatorBox = null;
@@ -864,24 +881,8 @@
             moderatorAuthors = null;
             moderatorSummary = null;
             moderatorBottomButton = null;
-            if (moderatorToggle) {
-                moderatorToggle.remove();
-                moderatorToggle = null;
-                moderatorTriggerCount = null;
-            }
-            if (actionGroup?.parentElement) {
-                while (actionGroup.firstChild) {
-                    actionGroup.parentElement.insertBefore(actionGroup.firstChild, actionGroup);
-                }
-                actionGroup.remove();
-            }
-            for (const host of Array.from(document.querySelectorAll(`[${MODERATOR_PANEL_HOST_ATTR}]`))) {
-                host.removeAttribute(MODERATOR_PANEL_HOST_ATTR);
-            }
+            moderatorPanelHost?.removeAttribute(MODERATOR_PANEL_HOST_ATTR);
             moderatorPanelHost = null;
-            moderatorHeader = null;
-            moderatorMenuButton = null;
-            moderatorMenuButtonConfirmed = false;
         }
 
         function onModeratorDocumentKeydown(event) {
@@ -985,6 +986,7 @@
             return (
                 candidate instanceof Element &&
                 !candidate.contains(rootEl) &&
+                !rootEl.contains(candidate) &&
                 !isOwnUi(candidate) &&
                 !isPinnedNoticeElement(candidate) &&
                 !isChatInputElement(candidate)
@@ -1010,31 +1012,31 @@
             }
 
             for (const candidate of candidates) {
-                if (
-                    !(candidate instanceof Element) ||
-                    candidate.contains(rootEl) ||
-                    isOwnUi(candidate) ||
-                    isPinnedNoticeElement(candidate) ||
-                    isChatInputElement(candidate)
-                ) {
-                    continue;
-                }
+                if (!isChatHeaderCandidate(candidate, rootEl)) continue;
                 const text = getVisibleText(candidate);
                 const buttons = Array.from(candidate.querySelectorAll("button"));
                 if ((/채팅|chat/i.test(text) || buttons.some(isMenuButton)) && buttons.length) return candidate;
             }
 
             const menuButton = Array.from(panelRoot.querySelectorAll("button")).find(
-                (button) => isMenuButton(button) && !isPinnedNoticeElement(button) && !isChatInputElement(button)
+                (button) =>
+                    !rootEl.contains(button) &&
+                    isMenuButton(button) &&
+                    !isPinnedNoticeElement(button) &&
+                    !isChatInputElement(button)
             );
             return menuButton?.parentElement || panelRoot;
         }
 
-        function findMenuButton(header) {
+        function findMenuButton(header, rootEl) {
             const buttons = Array.from(header?.querySelectorAll?.("button") || []).filter(
-                (button) => !isOwnUi(button) && !isPinnedNoticeElement(button) && !isChatInputElement(button)
+                (button) =>
+                    !rootEl.contains(button) &&
+                    !isOwnUi(button) &&
+                    !isPinnedNoticeElement(button) &&
+                    !isChatInputElement(button)
             );
-            return buttons.find(isMenuButton) || buttons[buttons.length - 1] || null;
+            return buttons.find(isMenuButton) || (header.contains(rootEl) ? null : buttons[buttons.length - 1]) || null;
         }
 
         function isChatPopup() {
@@ -1082,25 +1084,37 @@
             );
         }
 
-        function observeProvisionalModeratorAnchor(host, rootEl, menuButtonConfirmed) {
-            if (moderatorAnchorObserver) moderatorAnchorObserver.disconnect();
-            moderatorAnchorObserver = null;
-            moderatorAnchorRoot = null;
-            moderatorAnchorDirty = false;
-            if (menuButtonConfirmed || !(host instanceof Element) || !(rootEl instanceof Element)) return;
+        function onModeratorHeaderChange() {
+            if (!moderatorBox?.isConnected || !isModeratorTriggerMounted()) onRequestSync();
+        }
 
-            const observedHost = host;
-            const observedRoot = rootEl;
+        function observeModeratorAnchor(host, rootEl) {
+            if (moderatorMenuButtonConfirmed) {
+                // 메뉴가 확정되면 채팅 목록을 제외하고 헤더와 그 조상의 교체만 지켜본다.
+                moderatorAnchorObserver = new MutationObserver(onModeratorHeaderChange);
+                moderatorAnchorObserver.observe(moderatorHeader, {
+                    childList: true,
+                    subtree: moderatorHeader !== host,
+                });
+                for (let node = moderatorHeader; node !== host && node.parentElement; node = node.parentElement) {
+                    moderatorAnchorObserver.observe(node.parentElement, { childList: true });
+                }
+                return;
+            }
             moderatorAnchorRoot = rootEl;
             moderatorAnchorObserver = new MutationObserver((mutations) => {
-                if (moderatorPanelHost !== observedHost || chatRoot !== observedRoot) return;
+                if (moderatorPanelHost !== host || moderatorAnchorRoot !== rootEl) return;
+                if (!moderatorBox?.isConnected || !moderatorToggle?.isConnected) {
+                    onRequestSync();
+                    return;
+                }
                 const anchorChanged = mutations.some((mutation) => {
                     const target = resolveMutationElement(mutation.target);
                     if (!(target instanceof Element)) return false;
                     if (target.closest(`[${MODERATOR_BOX_ATTR}], [${MODERATOR_TRIGGER_ATTR}], .bcct-blind-reveal`)) {
                         return false;
                     }
-                    if (target === observedRoot || observedRoot.contains(target)) return false;
+                    if (target === rootEl || rootEl.contains(target)) return false;
                     if (
                         moderatorMenuButton &&
                         (target === moderatorMenuButton || moderatorMenuButton.contains(target))
@@ -1108,7 +1122,7 @@
                         return true;
                     }
                     return [...Array.from(mutation.addedNodes), ...Array.from(mutation.removedNodes)].some((node) =>
-                        isPotentialModeratorAnchorNode(node, observedRoot)
+                        isPotentialModeratorAnchorNode(node, rootEl)
                     );
                 });
                 if (!anchorChanged) return;
@@ -1118,80 +1132,79 @@
             moderatorAnchorObserver.observe(host, { childList: true, subtree: true });
         }
 
-        function isModeratorUiMountedForRoot(rootEl) {
+        function isModeratorBoxMountedForRoot(rootEl) {
             if (
                 !moderatorBox?.isConnected ||
                 !moderatorList?.isConnected ||
                 !moderatorCount?.isConnected ||
-                !moderatorToggle?.isConnected ||
-                !moderatorTriggerCount?.isConnected ||
                 !moderatorPanelHost?.isConnected ||
-                !moderatorHeader?.isConnected
+                moderatorBox.parentElement !== moderatorPanelHost ||
+                moderatorBox.hasAttribute("data-bcct-popup") !== isChatPopup()
             ) {
                 return false;
             }
-
-            const hostOwnsRoot =
+            return (
                 moderatorPanelHost === rootEl ||
                 moderatorPanelHost.contains(rootEl) ||
-                rootEl.contains(moderatorPanelHost);
+                rootEl.contains(moderatorPanelHost)
+            );
+        }
+
+        function isModeratorTriggerMounted() {
             if (
-                !hostOwnsRoot ||
-                moderatorBox.parentElement !== moderatorPanelHost ||
-                !moderatorPanelHost.contains(moderatorHeader)
+                !moderatorToggle?.isConnected ||
+                !moderatorTriggerCount?.isConnected ||
+                !moderatorHeader?.isConnected ||
+                !moderatorPanelHost?.contains(moderatorHeader)
             ) {
                 return false;
             }
 
-            let placementValid = false;
             const popup = isChatPopup();
             if (moderatorToggle.hasAttribute("data-bcct-popup") !== popup) return false;
             if (popup || !moderatorMenuButton) {
-                placementValid =
+                return (
                     moderatorToggle.parentElement === moderatorHeader &&
-                    (!moderatorMenuButton || moderatorHeader.contains(moderatorMenuButton));
-            } else {
-                const actionGroup = moderatorToggle.closest(`[${MODERATOR_ACTION_GROUP_ATTR}]`);
-                placementValid = Boolean(
-                    moderatorMenuButton.isConnected &&
-                    actionGroup?.isConnected &&
-                    actionGroup.parentElement &&
-                    moderatorHeader.contains(actionGroup) &&
-                    moderatorMenuButton.parentElement === actionGroup &&
-                    moderatorToggle.nextElementSibling === moderatorMenuButton
+                    (!moderatorMenuButton || moderatorHeader.contains(moderatorMenuButton))
                 );
             }
-            if (!placementValid) return false;
-
-            if (!moderatorMenuButtonConfirmed) {
-                if (moderatorAnchorRoot !== rootEl) {
-                    observeProvisionalModeratorAnchor(moderatorPanelHost, rootEl, false);
-                    moderatorAnchorDirty = true;
-                }
-                return !moderatorAnchorDirty;
-            }
-            return true;
+            const actionGroup = moderatorToggle.closest(`[${MODERATOR_ACTION_GROUP_ATTR}]`);
+            return Boolean(
+                actionGroup &&
+                moderatorHeader.contains(actionGroup) &&
+                moderatorMenuButton.parentElement === actionGroup &&
+                moderatorToggle.nextElementSibling === moderatorMenuButton
+            );
         }
 
         function ensureModeratorBox(rootEl) {
-            chatRoot = rootEl;
             if (!(rootEl instanceof Element)) {
                 removeModeratorBox();
                 return;
             }
 
-            if (isModeratorUiMountedForRoot(rootEl)) {
-                renderModeratorList();
+            const keepPanel = isModeratorBoxMountedForRoot(rootEl);
+            if (
+                keepPanel &&
+                isModeratorTriggerMounted() &&
+                (moderatorMenuButtonConfirmed || (moderatorAnchorRoot === rootEl && !moderatorAnchorDirty))
+            ) {
+                // 수집 묶음이 끝나면 store가 최종 목록을 전달한다. 이전 목록을 먼저 그리지 않는다.
                 return;
             }
-            if (moderatorBox || moderatorToggle) removeModeratorBox();
+            if (keepPanel) detachModeratorAnchor();
+            else removeModeratorBox();
 
-            const panelRoot = findChatPanelRoot(rootEl);
+            const host = keepPanel ? moderatorPanelHost : findChatPanelRoot(rootEl);
+            if (!keepPanel) {
+                // 네이티브 패널의 복제본에는 리스너가 없는 이전 확장 UI가 남을 수 있다.
+                removeModeratorTrigger(host.querySelector(`[${MODERATOR_TRIGGER_ATTR}]`));
+                host.querySelector(`:scope > [${MODERATOR_BOX_ATTR}]`)?.remove();
+                host.setAttribute(MODERATOR_PANEL_HOST_ATTR, "1");
+            }
             const header = findChatHeader(rootEl);
-            const menuButton = findMenuButton(header);
-            const menuButtonConfirmed = Boolean(menuButton && isMenuButton(menuButton));
-            const host = panelRoot instanceof Element ? panelRoot : rootEl.parentElement || rootEl;
-            host.setAttribute(MODERATOR_PANEL_HOST_ATTR, "1");
+            const menuButton = findMenuButton(header, rootEl);
+            moderatorMenuButtonConfirmed = Boolean(menuButton && isMenuButton(menuButton));
 
             if (!moderatorToggle?.isConnected) {
                 const trigger = document.createElement("button");
@@ -1224,7 +1237,11 @@
                 header.appendChild(moderatorToggle);
             }
 
-            if (moderatorBox?.isConnected) {
+            moderatorPanelHost = host;
+            moderatorHeader = header;
+            moderatorMenuButton = menuButton;
+            observeModeratorAnchor(host, rootEl);
+            if (keepPanel) {
                 renderModeratorList();
                 return;
             }
@@ -1308,10 +1325,6 @@
             moderatorAuthors = authors;
             moderatorSummary = summary;
             moderatorBottomButton = bottomButton;
-            moderatorPanelHost = host;
-            moderatorHeader = header;
-            moderatorMenuButton = menuButton;
-            moderatorMenuButtonConfirmed = menuButtonConfirmed;
             document.addEventListener("keydown", onModeratorDocumentKeydown, true);
             document.addEventListener("visibilitychange", scheduleModeratorReadCheck);
             document.addEventListener("cheese-spanner:keyword-settings-closed", scheduleModeratorReadCheck);
@@ -1322,7 +1335,6 @@
                 moderatorResizeObserver.observe(list);
             }
             renderModeratorList({ startReading: moderatorPanelOpen });
-            observeProvisionalModeratorAnchor(host, rootEl, menuButtonConfirmed);
         }
 
         function render(messages) {

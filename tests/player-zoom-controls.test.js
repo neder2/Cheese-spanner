@@ -1,7 +1,12 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
-const { createFakeChrome, readRepoFile, waitForCondition } = require("./helpers/extension-page-fixture.js");
+const {
+    createFakeChrome,
+    dispatchTrusted,
+    readRepoFile,
+    waitForCondition,
+} = require("./helpers/extension-page-fixture.js");
 
 const OWN_CONTROLS = [
     "cheese-spanner-skip-pill",
@@ -185,6 +190,55 @@ test("control viewport follows pan and resize, then clears on reset, disable and
 });
 
 for (const route of ["/live/test-channel", "/video/123"]) {
+    test(`a cloned native bar restores skip keys, zoom and compressor controls once on ${route}`, async (t) => {
+        const f = await fixture(t, route);
+        const { w, doc, player } = f;
+        f.change({ playerZoomMode: "manual", skipSeconds: 5, skipWheelStep: 3 });
+        const zoom = "cheese-spanner-player-zoom-toggle";
+        const audio = "cheese-spanner-audio-compressor";
+        const ids = [...f.ids, zoom, audio + "-control", audio + "-volume"];
+        const counts = () => ids.map((id) => doc.querySelectorAll("#" + id).length);
+        const bar = player.querySelector(".pzp-pc__bottom");
+        const copy = bar.cloneNode(true);
+        bar.replaceWith(copy);
+        await f.settleControls();
+        assert.deepEqual(
+            counts(),
+            ids.map(() => 1)
+        );
+        const pill = doc.getElementById("cheese-spanner-skip-pill");
+        pill.focus();
+        const key = new w.KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true, cancelable: true });
+        assert.equal(dispatchTrusted(pill, key).defaultPrevented, true);
+        assert.equal(pill.querySelector(".bc-value").textContent, "8");
+        doc.getElementById(zoom).click();
+        assert.equal(doc.getElementById(zoom).getAttribute("aria-pressed"), "true");
+        const range = doc.getElementById(audio + "-volume");
+        const clonedRange = range.cloneNode(true);
+        range.replaceWith(clonedRange);
+        await f.settleControls();
+        const working = doc.getElementById(audio + "-volume");
+        working.value = "75";
+        dispatchTrusted(working, new w.Event("input", { bubbles: true }));
+        assert.equal(working.getAttribute("aria-valuetext"), "75%");
+        const toggle = doc.getElementById(audio);
+        dispatchTrusted(toggle, new w.MouseEvent("click", { bubbles: true, cancelable: true }));
+        assert.equal(toggle.getAttribute("aria-pressed"), "true");
+        const inert = toggle.cloneNode(true);
+        toggle.replaceWith(inert);
+        await waitForCondition(() => !inert.isConnected && doc.getElementById(audio));
+        dispatchTrusted(doc.getElementById(audio), new w.MouseEvent("click", { bubbles: true, cancelable: true }));
+        assert.equal(doc.getElementById(audio).getAttribute("aria-pressed"), "false");
+        assert.equal(f.video.currentTime, 30);
+        f.change({ playerZoomEnabled: false, skipControlEnabled: false, audioCompressorEnabled: false });
+        await f.settleControls();
+        assert.deepEqual(
+            counts(),
+            ids.map(() => 0)
+        );
+        assert.ok(copy.querySelector(".pzp-pc__volume-control .pzp-pc__volume-button"));
+    });
+
     test(`zoom keeps left player controls attached above 150% on ${route}`, async (t) => {
         const f = await fixture(t, route);
         const original = f.ids.map((id) => f.doc.getElementById(id));

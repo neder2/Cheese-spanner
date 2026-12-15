@@ -435,7 +435,6 @@
 
 .history-page .history-filter-row {
     display: flex;
-    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
     margin-bottom: 4px;
@@ -445,7 +444,7 @@
     position: relative;
     display: flex;
     align-items: center;
-    flex: 1 1 220px;
+    flex: 1 1 0;
     min-width: 0;
     color: var(--text-dim);
 }
@@ -491,6 +490,11 @@
     font-size: 13px;
     font-weight: 600;
     line-height: 1.5;
+}
+
+.history-page .history-filter-row :is(select, .secondary-button) {
+    flex-shrink: 0;
+    white-space: nowrap;
 }
 
 .history-page .history-filter-row .secondary-button {
@@ -932,7 +936,34 @@
     font-size: 12px;
 }
 
-.history-page .history-empty-hint a {
+.history-page .history-empty.history-first-visit {
+    padding: 30px 8px;
+    gap: 5px;
+    justify-items: center;
+    word-break: keep-all;
+}
+
+.history-first-visit > p:first-child {
+    font-size: 15px;
+    font-weight: 650;
+}
+
+.history-page .history-first-visit .history-empty-hint {
+    font-size: 13px;
+}
+
+.history-empty-hint strong {
+    color: var(--text);
+    font-weight: 600;
+}
+
+.history-first-visit a {
+    margin-top: 7px;
+    font-size: 13px;
+    line-height: 22px;
+    font-weight: 550;
+    text-decoration: underline;
+    text-underline-offset: 3px;
     color: var(--accent-text);
 }
 
@@ -1206,6 +1237,37 @@
     font-size: 12px;
 }
 
+#historyBackupScope,
+#historyBackupLocal,
+#historyBackupPrivacy {
+    word-break: keep-all;
+    text-wrap: pretty;
+}
+
+#historyBackupLocal {
+    margin-top: -5px;
+}
+
+#historyBackupPrivacy {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    padding: 9px 12px;
+    border-radius: 7px;
+    background: var(--warning-bg);
+    color: var(--text);
+    font-size: 13px;
+}
+
+#historyBackupPrivacy svg {
+    flex-shrink: 0;
+    color: var(--warning);
+}
+
+#historyBackupPrivacy strong {
+    font-weight: 650;
+}
+
 .history-backup-actions {
     display: flex;
     flex-wrap: wrap;
@@ -1467,10 +1529,6 @@
         font-size: 13px;
     }
 
-    .history-page .history-filter-row select {
-        flex: 1 1 120px;
-    }
-
     .history-activity-line {
         grid-template-columns: minmax(0, 1fr) auto;
         gap: 2px 12px;
@@ -1478,6 +1536,38 @@
 
     .history-activity-line .history-activity-time {
         grid-column: 1 / -1;
+    }
+}
+
+/* Keep the period, sort and selection together when the search needs a separate row. */
+@container (max-width: 510px) {
+    .history-page .history-filter-row:has(#historySort:not([hidden])) {
+        flex-wrap: wrap;
+    }
+
+    .history-filter-row .history-search {
+        flex-basis: 100%;
+    }
+
+    .history-page .history-filter-row select {
+        flex: 1 0 auto;
+    }
+}
+
+/* A full date and the longer selection-mode label need two pairs of controls. */
+@container (max-width: 335px) {
+    .history-page .history-filter-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: 6px;
+    }
+
+    .history-page .history-filter-row select {
+        padding-inline: 6px;
+    }
+
+    .history-page .history-filter-row .secondary-button {
+        padding-inline: 10px;
     }
 }
 

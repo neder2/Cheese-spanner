@@ -8,7 +8,7 @@
  * 영상을 찾아 새 탭으로 연다. storage.onChanged를 구독해 다른 곳의 변경도 반영한다.
  * 의존: globalThis.chrome.storage.local, globalThis.chrome.runtime,
  * globalThis.CheeseSpanner.utils(shared/data.js가 채움).
- * 통신: chrome.storage.local 키 "betterChzzkLiveWatchHistory"는 읽기와 변경 감지에만 사용한다.
+ * 통신: chrome.storage.local의 기록과 빈 화면 안내용 sync의 저장 여부·최소 시청 시간은 읽기와 변경 감지에만 사용한다.
  * 삭제·초기화·다시보기 캐시는 runtime 메시지로 background 단일 writer에 요청한다.
  * api.chzzk.naver.com의 채널 영상 목록/영상 상세 API를 호출해 다시보기 videoNo를 찾는다.
  * 화면에 보이는 목록 줄의 채널마다 페이지 수명 동안 한 번 공개 채널 정보를 로그인 정보 없이 조회해
@@ -1858,22 +1858,50 @@ function cancelChannelIconLookups() {
     }
 }
 
+const recordingKeys = ["liveWatchHistoryEnabled", "liveWatchHistoryMinMinutes"];
+const recordingHintFallback = "설정에서 기록 저장 여부와 최소 시청 시간 확인.";
+let recordingRead = null;
+
+async function showRecordingHint(hint) {
+    hint.textContent = recordingHintFallback;
+    const sync = globalThis.chrome?.storage?.sync;
+    if (!sync || !globalThis.CheeseSpannerSettings) return;
+    // Share a read across empty-list renders. A later sync change invalidates even an in-flight read.
+    const request = (recordingRead ??= storageGet(sync, recordingKeys));
+    try {
+        const raw = await request;
+        if (recordingRead !== request || !hint.isConnected) return;
+        const { liveWatchHistoryEnabled, liveWatchHistoryMinMinutes } = CheeseSpannerSettings.normalizeOptions(raw);
+        if (!liveWatchHistoryEnabled) {
+            hint.textContent = "라이브 시청 기록 저장이 꺼져 있음.";
+            return;
+        }
+        const duration = document.createElement("strong");
+        duration.textContent = `${liveWatchHistoryMinMinutes}분 이상`;
+        hint.replaceChildren("라이브를 ", duration, " 시청하면 여기에 표시.");
+    } catch (_) {
+        if (recordingRead === request) recordingRead = null;
+    }
+}
+
 function buildHistoryEmptyState() {
     const empty = document.createElement("div");
     empty.className = "history-empty";
     const headline = document.createElement("p");
-    headline.textContent = entries.length ? "조건에 맞는 시청 기록 없음" : "저장된 시청 기록 없음";
+    headline.textContent = entries.length ? "조건에 맞는 시청 기록 없음" : "아직 시청 기록 없음";
     const hint = document.createElement("p");
     hint.className = "history-empty-hint";
+    empty.append(headline, hint);
     if (entries.length) {
         hint.textContent = "다른 검색어·기간·날짜로 다시 확인";
     } else {
+        empty.classList.add("history-first-visit");
+        void showRecordingHint(hint);
         const link = document.createElement("a");
-        link.href = "options.html";
-        link.textContent = "설정";
-        hint.append("라이브를 일정 시간 이상 시청하면 기록. 저장 여부는 ", link, "에서 변경 가능.");
+        link.href = "options.html#update-guide-history";
+        link.textContent = "시청 기록 설정 보기";
+        empty.append(link);
     }
-    empty.append(headline, hint);
     return empty;
 }
 
@@ -2247,8 +2275,7 @@ function hasActivityCounts(entry, bounds) {
     return counts.chatCount > 0 || counts.donationCount > 0;
 }
 
-function getDonationView() {
-    const bounds = getHistoryScopeBounds();
+function getDonationView(matching, bounds, { includeRows = false } = {}) {
     const query = compactSpaces(historySearchEl.value).toLowerCase();
     const rows = [];
     const groups = new Map();
@@ -2263,6 +2290,7 @@ function getDonationView() {
     for (const [month, imported] of Object.entries(importedDonations?.months || {})) {
         // Older saved snapshots may also include purchases made during the request.
         cutoffs.set(month, Math.max(importedDonations.monthStartedAt[month] || 0, ...imported.map((row) => row.at)));
+        // Imported purchases have a channel but no broadcast ID. A title cannot identify their broadcast.
         for (const row of imported) {
             if (
                 row.at < bounds.startMs ||
@@ -2270,15 +2298,16 @@ function getDonationView() {
                 (query && !row.channelName.toLowerCase().includes(query))
             )
                 continue;
-            rows.push(row);
+            if (includeRows) rows.push(row);
             add(row.channelId, 1, row.amount);
         }
     }
-    for (const entry of entries) {
-        if (query && !entry.channelName.toLowerCase().includes(query)) continue;
+    for (const entry of matching) {
         const id = entry.channelId || `entry:${entry.id}`;
         const retained = new Map();
-        for (const activity of getEntryActivitiesForScope(entry, "donation", bounds)) {
+        // Without a purchase import the daily totals already cover a summary-only view.
+        const details = includeRows || cutoffs.size ? getEntryActivitiesForScope(entry, "donation", bounds) : [];
+        for (const activity of details) {
             if (!Number.isSafeInteger(activity.amount) || activity.amount <= 0) continue;
             const date = getKstDateKey(activity.at);
             const cutoff = cutoffs.get(date.slice(0, 7));
@@ -2291,7 +2320,8 @@ function getDonationView() {
                 daily.coveredCount++;
                 daily.coveredAmount += activity.amount;
             } else {
-                rows.push({ ...activity, entry, channelId: entry.channelId, channelName: entry.channelName });
+                if (includeRows)
+                    rows.push({ ...activity, entry, channelId: entry.channelId, channelName: entry.channelName });
                 daily.count++;
                 daily.amount += activity.amount;
             }
@@ -2329,13 +2359,13 @@ function formatDonationTotals({ amount, count, unknownAmount, unknownCount }) {
     return `${summary} · 계정 미확인 실시간 집계 ${unknownAmount.toLocaleString()}치즈 (${unknownCount.toLocaleString()}회)`;
 }
 
-function renderRanking(donations) {
+function renderRanking() {
     if (!beginHistoryViewRender("ranking")) return;
-    donations ||= getDonationView();
     const bounds = getHistoryScopeBounds();
     const groups = new Map();
-    for (const entry of entries) {
-        if (!matchesHistoryQuery(entry)) continue;
+    // 최소 시청 시간 전의 후원도 합산하되, 시청 시간이 있는 방송만 순위와 방송 수에 반영해요.
+    const matching = entries.filter(matchesHistoryQuery);
+    for (const entry of matching) {
         const seconds = getStoredWatchSecondsForScope(entry, bounds.startMs, bounds.endMs);
         if (seconds <= 0) continue;
         const id = entry.channelId || `entry:${entry.id}`;
@@ -2346,16 +2376,16 @@ function renderRanking(donations) {
                 count: 0,
                 ranges: [],
                 residual: 0,
-                ...getActivityCounts({}),
+                chatCount: 0,
             });
         const group = groups.get(id);
         const ranges = getRecordedEntryRangesForScope(entry, bounds.startMs, bounds.endMs);
         group.ranges.push(...ranges);
         group.residual += Math.max(0, seconds - sumWatchRanges(ranges, 0));
         group.count += 1;
-        const counts = getActivityCounts(entry, bounds);
-        for (const key of Object.keys(counts)) group[key] += counts[key];
+        group.chatCount += getActivityCounts(entry, bounds).chatCount;
     }
+    const donations = getDonationView(matching, bounds);
     const ranked = Array.from(groups.values())
         .map((group) => ({ ...group, seconds: sumWatchRanges(group.ranges, 0) + group.residual }))
         .sort((a, b) => b.seconds - a.seconds || a.name.localeCompare(b.name, "ko") || a.id.localeCompare(b.id));
@@ -2447,16 +2477,17 @@ function syncDonationImportVisibility() {
     document.getElementById("donationImportDescription").hidden = !isDonation;
 }
 
-function renderActivity(donations) {
+function renderActivity() {
     syncDonationImportVisibility();
     if (!beginHistoryViewRender("activity")) return;
-    donations ||= getDonationView();
     const bounds = getHistoryScopeBounds();
     const isDonation = activityTypeEl.value === "donation";
+    const matching = entries.filter(matchesHistoryQuery);
+    const donations = getDonationView(matching, bounds, { includeRows: isDonation });
     if (isDonation) {
         document.getElementById("donationImportDescription").textContent = donations.unknownCount
             ? "상세가 정리된 실시간 집계는 계정과 중복 여부를 확인할 수 없어 별도 표시."
-            : "갱신한 내역과 이후 새 후원을 중복 없이 표시. 채널명으로 검색 가능.";
+            : "갱신한 내역과 이후 새 후원을 중복 없이 표시. 갱신한 내역은 채널명으로만 검색 가능.";
         activitySummaryEl.textContent = formatDonationTotals(donations);
         const fragment = document.createDocumentFragment();
         appendActivityRows(
@@ -2484,16 +2515,8 @@ function renderActivity(donations) {
         updateActivityList(fragment);
         return;
     }
-    const matching = entries.filter(matchesHistoryQuery);
-    const totals = matching.reduce(
-        (sum, entry) => {
-            const counts = getActivityCounts(entry, bounds);
-            for (const key of Object.keys(sum)) sum[key] += counts[key];
-            return sum;
-        },
-        { chatCount: 0, donationCount: 0, donationCheese: 0 }
-    );
-    activitySummaryEl.textContent = `수집된 내 채팅 ${totals.chatCount.toLocaleString()}개 · ${formatDonationTotals(donations)}`;
+    const chatCount = matching.reduce((sum, entry) => sum + getActivityCounts(entry, bounds).chatCount, 0);
+    activitySummaryEl.textContent = `수집된 내 채팅 ${chatCount.toLocaleString()}개 · ${formatDonationTotals(donations)}`;
     const rows = matching
         .flatMap((entry) =>
             getEntryActivitiesForScope(entry, activityTypeEl.value, bounds).map((activity) => ({ entry, activity }))
@@ -2611,6 +2634,7 @@ function scheduleStorageChangeReload() {
 }
 
 async function refreshHistory() {
+    recordingRead = null;
     if (await loadHistory({ silent: false })) {
         showMessage("시청 기록 새로고침 완료");
     }
@@ -2759,8 +2783,17 @@ clearSelectionButton.addEventListener("click", () => {
     (selectVisibleHistoryEl.disabled ? historySearchEl : selectVisibleHistoryEl).focus({ preventScroll: true });
 });
 
+function refreshRecordingHint() {
+    recordingRead = null;
+    const hint = historyListEl.querySelector(".history-first-visit .history-empty-hint");
+    if (hint) void showRecordingHint(hint);
+}
+
 if (globalThis.chrome?.storage?.onChanged) {
     chrome.storage.onChanged.addListener((changes, areaName) => {
+        if (areaName === "sync" && recordingKeys.some((key) => Object.hasOwn(changes, key))) {
+            refreshRecordingHint();
+        }
         if (areaName !== "local" || !changes[STORAGE_KEY]) return;
         scheduleStorageChangeReload();
     });
@@ -2852,6 +2885,7 @@ donationImportCancel.addEventListener("click", () => {
 window.addEventListener("pagehide", () => donationImportPort?.disconnect());
 window.addEventListener("pagehide", cancelChannelIconLookups);
 window.addEventListener("pageshow", (event) => {
+    if (event.persisted) refreshRecordingHint();
     if (!event.persisted || !channelIconAbortController.signal.aborted) return;
     channelIconAbortController = new AbortController();
     requestChannelIcons(document.getElementById(`${activeHistoryView}Panel`));

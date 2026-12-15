@@ -31,6 +31,7 @@
     const VIDEO_BRIGHTNESS_DEFAULT = 100;
     const VIDEO_BRIGHTNESS_MIN = 50;
     const VIDEO_BRIGHTNESS_MAX = 200;
+    const EFFECT_SLIDER_STEP = 5;
     const CHAT_TOOLS_MIN_MODERATOR_MESSAGES = 20;
     const CHAT_TOOLS_MAX_MODERATOR_MESSAGES = 200;
     const CHAT_TOOLS_DEFAULT_MODERATOR_BOX_HEIGHT = 420;
@@ -343,6 +344,21 @@
         const parsed = Number(value);
         if (!Number.isFinite(parsed)) return fallback;
         return Math.min(Math.max(Math.round(parsed), min), max);
+    }
+
+    // Chromium snaps range values on assignment. A restored integer between five-percent
+    // stops needs a finer step until the user actually adjusts the effect.
+    function getEffectSliderStep(value) {
+        return value % EFFECT_SLIDER_STEP === 0 ? EFFECT_SLIDER_STEP : 1;
+    }
+
+    function snapEffectSliderEdit(value, previous) {
+        if (value === previous) return value;
+        const snapped = Math.round(value / EFFECT_SLIDER_STEP) * EFFECT_SLIDER_STEP;
+        // The first arrow press from between stops must move in the requested direction.
+        if (value > previous && snapped < previous) return snapped + EFFECT_SLIDER_STEP;
+        if (value < previous && snapped > previous) return snapped - EFFECT_SLIDER_STEP;
+        return snapped;
     }
 
     function normalizeNumber(value, fallback, min, max, step) {
@@ -729,6 +745,8 @@
         STORAGE_OPTION_KEYS,
         FEATURE_KEYS,
         DOWNLOAD_FOLDER_MAX_LENGTH,
+        getEffectSliderStep,
+        snapEffectSliderEdit,
         normalizeSkipSeconds,
         normalizeDownloadFolder,
         normalizeChatKeywordFilterWords,

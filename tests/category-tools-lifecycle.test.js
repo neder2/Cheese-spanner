@@ -140,6 +140,38 @@ async function settle() {
     for (let i = 0; i < 40; i++) await Promise.resolve();
 }
 
+test("supplemental live thumbnails share the last successful list refresh across rebuilds only on global lives", (t) => {
+    const { dom, hooks, advance } = createFixture(t);
+    const { window } = dom;
+    dom.reconfigure({ url: "https://chzzk.naver.com/lives" });
+    hooks.options({ categoryToolsFollowerBadgesEnabled: false, categoryToolsLiveElapsedEnabled: false });
+    const template = window.document.createElement("article");
+    template.innerHTML = '<a href="/live/channel-a"><img width="320" height="180"></a>';
+    const base =
+        "https://livecloud-thumb.akamaized.net/chzzk/livecloud/KR/stream/1/live/2/record/3/thumbnail/image_720.jpg";
+    const image = (thumb = base, scope = "global-lives") =>
+        hooks.buildCard({ scope, tab: "lives" }, template, { id: "channel-b", thumb }).querySelector("img").src;
+    const refresh = () => window.dispatchEvent(new window.Event("cheese-spanner:live-list-refreshed"));
+    assert.equal(image(), base);
+    refresh();
+    const first = window.Date.now();
+    advance(5000);
+    assert.equal(image(base.replace("720", "{type}")), base + "?date=" + first);
+    assert.equal(image(base + "?date=" + (first - 5)), base + "?date=" + first);
+    assert.equal(image(base + "?date=" + (first + 5)), base + "?date=" + (first + 5));
+    assert.equal(image(base + "?date=unknown"), base + "?date=unknown");
+    assert.equal(image(base, "category"), base);
+    for (const other of [
+        base.replace("/thumbnail/", "/blind/"),
+        base.replace("livecloud-thumb.akamaized.net", "img.pstatic.net"),
+    ]) {
+        assert.equal(image(other), other);
+    }
+    refresh();
+    assert.equal(image(), base + "?date=" + window.Date.now());
+    hooks.disable();
+});
+
 test("global search without count never walks extra pages solely for the aggregate", async (t) => {
     const { dom, hooks, requests } = createFixture(t);
     dom.reconfigure({ url: "https://chzzk.naver.com/lives" });

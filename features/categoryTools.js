@@ -101,6 +101,7 @@
     let applyGeneration = 0;
     let lastUrl = location.href;
     let lastRouteKey = "";
+    let liveListRefreshedAt = 0;
     let orderCounter = 0;
     let lastFollowerRefreshRouteKey = "";
     let lastFollowerRefreshRows = [];
@@ -1388,6 +1389,10 @@
   overflow:visible !important;
 }
 [${INJECTED_ATTR}="1"] .bcgt-injected-tag{display:inline-flex;align-items:center;margin-right:4px;}
+[${INJECTED_ATTR}="1"] .bcgt-video-label{
+  padding:2px 5px;border-radius:var(--bct-radius-sm);background:var(--bct-surface-base);
+  color:var(--bct-text);font-size:12px;line-height:16px;font-style:normal;
+}
 [${INJECTED_ATTR}="1"] .bcgt-injected-tag-label{display:inline-block;border-radius:4px;padding:0 5px;font-size:11px;line-height:18px;background:var(--bct-surface-weak);color:var(--bct-text-muted);}
 [${INJECTED_ATTR}="1"] .bcgt-injected-tag-label:is(.bcgt-tag-highlight,.bcgt-tag-prime){color:var(--bct-brand-text);background:var(--bct-brand-weak);}
 [${GLOBAL_SORT_ATTR}="1"], [${CATEGORY_SUMMARY_HOST_ATTR}="1"]{
@@ -1604,6 +1609,12 @@
 }
 #${APPLIED_CONDITIONS_ID} .bcgt-applied-clear:hover{color:var(--bct-text);}
 #${APPLIED_CONDITIONS_ID} .bcgt-status{margin-left:auto;font-variant-numeric:tabular-nums;white-space:nowrap;}
+#${APPLIED_CONDITIONS_ID} .bcgt-more{
+  height:26px;padding:0 10px;border:1px solid var(--bct-brand-text-base);border-radius:var(--bct-radius-full);
+  background:var(--bct-brand-weak);color:var(--bct-text);font:inherit;font-weight:700;cursor:pointer;
+}
+#${APPLIED_CONDITIONS_ID} .bcgt-more:hover{background:var(--bct-hover);}
+#${APPLIED_CONDITIONS_ID} .bcgt-more[aria-disabled="true"]{opacity:.65;cursor:progress;}
 #${APPLIED_CONDITIONS_ID} button:focus-visible{outline:2px solid var(--bct-focus-ring);outline-offset:2px;}
 #${BAR_ID} .bcgt-spinner{
   width:12px;height:12px;border-radius:50%;
@@ -2236,6 +2247,8 @@
         clearFollowerHydrationTimer();
         clearLoading();
         lastListStateKey = "";
+        appliedStatusText = "";
+        syncAppliedConditions();
         scheduleApply();
     }
 
@@ -3382,12 +3395,16 @@
         return Number.isInteger(compact) ? String(compact) : compact.toFixed(1);
     }
 
-    function formatFollowerBadgeCount(count) {
+    function formatCompactCount(count) {
         const value = Math.floor(Number(count) || 0);
-        if (value <= 0) return "";
         if (value >= 10000) return `${formatCompactFollowerUnit(value / 10000)}만`;
         if (value >= 1000) return `${formatCompactFollowerUnit(value / 1000)}천`;
-        return `${value.toLocaleString("ko-KR")}명`;
+        return value.toLocaleString("ko-KR");
+    }
+
+    function formatFollowerBadgeCount(count) {
+        if (!(count > 0)) return "";
+        return formatCompactCount(count) + (count < 1000 ? "명" : "");
     }
 
     function replaceViewerCountText(value, countText) {
@@ -4027,6 +4044,25 @@
         }
     }
 
+    // 보충 목록은 원본 카드와 달리 date가 없다. 한 번의 새로고침으로 만든 카드는 같은 시각을 쓴다.
+    function injectedLiveThumbnail(route, thumb) {
+        if (!liveListRefreshedAt || route.scope !== "global-lives") return thumb;
+        const src = normalizeImageUrl(thumb);
+        if (!src) return "";
+        const url = new URL(src);
+        if (
+            url.origin !== "https://livecloud-thumb.akamaized.net" ||
+            !/^\/chzzk\/livecloud\/KR\/stream\/\d+\/live\/\d+\/record\/\d+\/thumbnail\/image_\d+\.jpg$/.test(
+                url.pathname
+            )
+        )
+            return src;
+        const previous = url.searchParams.get("date");
+        if (previous !== null && (!/^\d{13}$/.test(previous) || Number(previous) >= liveListRefreshedAt)) return src;
+        url.searchParams.set("date", String(liveListRefreshedAt));
+        return url.href;
+    }
+
     function buildInjectedLiveCard(route, template, meta) {
         const card = template instanceof HTMLElement ? template.cloneNode(true) : document.createElement("article");
         syncInjectedVerifiedMark(card, meta);
@@ -4079,7 +4115,7 @@
             pickThumbnailImage(imagePairs, card) ||
             itemAnchors.map((anchor) => anchor.querySelector("img")).find(Boolean) ||
             card.querySelector("img");
-        setImageSource(thumbImg, meta.thumb, meta.title);
+        setImageSource(thumbImg, injectedLiveThumbnail(route, meta.thumb), meta.title);
         const previewHost =
             (thumbImg && itemAnchors.find((anchor) => anchor.contains(thumbImg))) ||
             thumbImg?.closest?.("a[href]") ||
@@ -4130,12 +4166,78 @@
         root.querySelectorAll(`[${INJECTED_ATTR}="1"]`).forEach((card) => card.remove());
     }
 
-    function buildInjectedCard(route, template, meta) {
+    function clipThumbnail(card) {
+        return card.querySelector('a[href^="/clips/"] > [class*="_container_"][style*="background-image"]');
+    }
+
+    function syncClipCard(card, meta) {
+        const background = clipThumbnail(card);
+        if (background) {
+            const url = normalizeImageUrl(meta.thumb);
+            background.style.backgroundImage = url ? `url("${url}")` : "";
+        }
+        const title = card.querySelector('strong[class*="_title_"]');
+        if (title) title.textContent = meta.title;
+        const owner = card.querySelector('span[class*="_information_"]:not([class*="_-play_"])');
+        if (owner) owner.textContent = meta.channelName;
+        const plays = card.querySelector('span[class*="_-play_"]');
+        if (plays) {
+            for (const child of Array.from(plays.childNodes)) {
+                if (child.nodeType === Node.TEXT_NODE) child.remove();
+            }
+            plays.append(formatCompactCount(meta.views));
+        }
+    }
+
+    function syncVideoCard(card, meta, badgeClasses) {
+        // 조회수 0인 원본에는 날짜 한 칸만 있다. 복제된 칸 수와 무관하게 이 영상의 값으로 채운다.
+        const info = card.querySelector('[class*="_information_"]:not([class*="_link_"])');
+        const item = info?.querySelector('span[class*="_item_"]');
+        if (item) {
+            const fields = [
+                meta.views > 0 ? `조회수 ${meta.views.toLocaleString("ko-KR")}회` : "",
+                formatDate(meta.publishDate),
+            ];
+            info.replaceChildren(
+                ...fields.filter(Boolean).map((value) => {
+                    const field = document.createElement("span");
+                    field.className = item.className;
+                    field.textContent = value;
+                    return field;
+                })
+            );
+        }
+        const badge = card.querySelector('[class*="_badge_"]');
+        if (badge) {
+            badge.replaceChildren();
+            if (meta.videoType === "REPLAY") {
+                const replay = document.createElement("em");
+                replay.className = badgeClasses?.replay || "bcgt-video-label";
+                replay.textContent = "다시보기";
+                badge.append(replay);
+                if (meta.livePv) {
+                    const count = document.createElement("span");
+                    count.className = badgeClasses?.count || "bcgt-video-label";
+                    count.textContent = `${formatCompactCount(meta.livePv)}회 시청된 라이브`;
+                    badge.append(count);
+                }
+            }
+        }
+        for (const label of card.querySelectorAll('a[href^="/video/"] .blind')) {
+            if (/동영상 엔드로 이동$/.test(label.textContent))
+                label.textContent = `${meta.channelName || meta.title}동영상 엔드로 이동`;
+        }
+        for (const state of card.querySelectorAll('[class*="_progress_"], [role="progressbar"], progress'))
+            state.remove();
+    }
+
+    function buildInjectedCard(route, template, meta, badgeClasses) {
         if (route.tab === "lives") return buildInjectedLiveCard(route, template, meta);
 
         const card = template.cloneNode(true);
         syncInjectedVerifiedMark(card, meta);
         replaceTemplateIdentity(card, readTemplateIdentity(card, "a[class*='title']"), meta);
+        removeFollowerBadge(card);
         applyCardAttrs(card, meta);
 
         const itemHref = contentHref(route, meta);
@@ -4173,20 +4275,24 @@
             itemAnchors.map((anchor) => anchor.querySelector("img")).find(Boolean) ||
             card.querySelector("img");
         setImageSource(thumbImg, meta.thumb, meta.title);
-        if (!updateProfileImage(imagePairs, card, thumbImg, meta)) updateProfileBackgroundImage(card, meta);
-        if (route.tab === "lives") updateLiveViewerCount(card, meta.views);
+        if (!updateProfileImage(imagePairs, card, thumbImg, meta) && route.tab === "videos")
+            updateProfileBackgroundImage(card, meta);
 
-        setText(card.querySelector("a[class*='title']"), meta.title);
-        setText(card.querySelector("[class*='name_text']"), meta.channelName);
+        const title = card.querySelector("a[class*='title']");
+        if (title) title.textContent = meta.title || "";
         const channelAnchor = card.querySelector("a[class*='channel']");
-        if (channelAnchor && !card.querySelector("[class*='name_text']")) setText(channelAnchor, meta.channelName);
+        const name =
+            card.querySelector("[class*='name_text']") ||
+            channelAnchor?.querySelector("[class*='ellipsis'] > [class*='text']") ||
+            channelAnchor;
+        if (name) name.textContent = meta.channelName || "";
 
+        const time = card.querySelector("[class*='time']");
         const duration = formatDuration(meta.duration);
-        if (duration) setText(card.querySelector("[class*='time']"), duration);
-
-        const date = formatDate(meta.publishDate);
-        const infoItem = card.querySelector("[class*='information'] [class*='item']");
-        if (date) setText(infoItem, date);
+        if (time && duration) time.textContent = duration;
+        else time?.remove();
+        if (route.tab === "clips") syncClipCard(card, meta);
+        else syncVideoCard(card, meta, badgeClasses);
 
         const tagContainer = card.querySelector("[class*='information'][class*='link']");
         if (tagContainer && Array.isArray(meta.tags)) {
@@ -4283,12 +4389,16 @@
         return getImageArea(img) >= 120 * 68 && !/(adult|age[_-]?limit|restricted)/i.test(src);
     }
 
-    function pickInjectedCardTemplate(entries) {
+    function pickInjectedCardTemplate(entries, route) {
         return (
             entries
                 .filter((entry) => entry.card.getAttribute(INJECTED_ATTR) !== "1")
                 .map((entry) => entry.card)
-                .find((card) => !isRestrictedTemplateCard(card) && hasUsableTemplateThumbnail(card)) || null
+                .find(
+                    (card) =>
+                        !isRestrictedTemplateCard(card) &&
+                        ((route.tab === "clips" && clipThumbnail(card)) || hasUsableTemplateThumbnail(card))
+                ) || null
         );
     }
 
@@ -4298,8 +4408,17 @@
 
         if (!canUseMetadataForCurrentList(route)) return [];
 
-        const template = pickInjectedCardTemplate(entries);
+        const template = pickInjectedCardTemplate(entries, route);
         if (!template) return [];
+
+        // 첫 카드가 업로드 영상일 때도 같은 목록에서 다시보기 배지의 모양만 읽는다.
+        const badgeClasses =
+            route.tab === "videos"
+                ? {
+                      replay: grid.querySelector('[class*="_badge_"] > em[class*="_replay_"]')?.className,
+                      count: grid.querySelector('[class*="_badge_"] > span[class*="_container_"]')?.className,
+                  }
+                : null;
 
         const renderedIds = new Set(entries.map((entry) => entry.id));
         const fragment = document.createDocumentFragment();
@@ -4309,13 +4428,13 @@
 
         for (const meta of metadata.values()) {
             const href = contentHref(route, meta);
-            if (!meta.id || renderedIds.has(meta.id) || !href) continue;
+            if (!meta.id || renderedIds.has(meta.id) || !href || meta.restricted) continue;
             if (!passesMetaFilters(meta, terms)) continue;
             if (existingCount + builtCount >= injectedRenderLimit) {
                 pendingInjectedRender = true;
                 break;
             }
-            const card = buildInjectedCard(route, template, meta);
+            const card = buildInjectedCard(route, template, meta, badgeClasses);
             fragment.appendChild(card);
             injectedEntries.push(createCardEntry(card, meta.id, card.querySelector(`a[href="${href}"]`), meta));
             renderedIds.add(meta.id);
@@ -5561,7 +5680,9 @@
                       ? "조건에 맞는 결과 없음. 등급을 확인하지 못한 채널은 제외했어요."
                       : followerLookupFailed
                         ? "팔로워 정보 확인 실패."
-                        : "조건에 맞는 결과 없음."
+                        : route.scope === "global-lives" && !canUseMetadata
+                          ? "지금까지 불러온 방송 중 조건에 맞는 결과 없음."
+                          : "조건에 맞는 결과 없음."
             );
         restoreScrollAnchor(scrollAnchor);
         updateStatus(visible.length, Math.max(rows.length, metadata.size));
@@ -5888,6 +6009,7 @@
 
     function handleLiveListRefreshed() {
         if (getRoute()?.scope !== "global-lives") return;
+        liveListRefreshedAt = Date.now();
         resetMetadata("", { invalidateLiveCount: true });
         clearInjectedCards();
         document.querySelectorAll(`[${CARD_ATTR}="1"]`).forEach(invalidateCardText);
@@ -5912,6 +6034,7 @@
 
     function handlePageChange() {
         if (location.href !== lastUrl) {
+            if (!["/lives", "/videos"].includes(location.pathname)) liveListRefreshedAt = 0;
             scheduleThrottledApply.cancel?.();
             lastUrl = location.href;
             removeToolsIfMounted();
@@ -5929,6 +6052,7 @@
     }
 
     function handleDocumentEnd(event) {
+        liveListRefreshedAt = 0;
         if (event.persisted) {
             closeMenu();
             return;

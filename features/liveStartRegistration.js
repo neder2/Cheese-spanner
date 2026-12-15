@@ -65,7 +65,7 @@
         },
         {
             key: "autoOpen",
-            label: "자동 입장",
+            label: "자동 탭 열기",
             kind: "set-auto-open",
             option: "liveStartAutoOpenEnabled",
             icon:
@@ -499,12 +499,18 @@
         const data = target.following ? filtered.slice(0, target.limit) : filtered;
         target.more.hidden = !target.following || data.length === filtered.length;
         if (target.currentRow) updateRow(target.currentRow, target.current);
-        target.heading.textContent = target.following ? "팔로잉 채널" : keyword ? "검색 결과" : "등록 채널";
+        const registered = ready && !loadError ? `등록 채널 ${channels.length}개` : "등록 채널";
+        target.heading.textContent = target.following ? "팔로잉 채널" : keyword ? "검색 결과" : registered;
         const disabled = ACTIONS.filter((action) => !options[action.option]).map((action) => action.label);
-        target.hint.textContent = disabled.length
-            ? "전체 " + disabled.join("·") + " 기능 꺼짐. 설정 ‘방송 알림’ 탭에서 켜고 저장 필요."
-            : "데스크톱 알림·자동 입장 개별 선택. (기본 60초 주기)";
-        if (channels.length >= MAX_CHANNELS) target.hint.textContent += ` 등록 한도 ${MAX_CHANNELS}개에 도달했어요.`;
+        if (disabled.length) {
+            target.hint.replaceChildren(
+                el("strong", "", `${disabled.join("·")} 꺼짐`),
+                "설정 → 방송 알림에서 원하는 기능을 켠 뒤 ‘설정 저장’ 선택."
+            );
+        } else {
+            target.hint.textContent = "채널별로 데스크톱 알림과 자동 탭 열기 선택. 기본 약 1분마다 확인.";
+        }
+        if (channels.length >= MAX_CHANNELS) target.hint.append(` 등록 한도 ${MAX_CHANNELS}개에 도달했어요.`);
         if (fastWait) {
             const channel = channels.find((item) => item.channelId === fastWait.channelId);
             const until = new Date(fastWait.expiresAt).toLocaleTimeString("ko-KR", {
@@ -512,7 +518,9 @@
                 minute: "2-digit",
             });
             const retry = fastWait.retryAt > Date.now();
-            target.hint.textContent += ` ${channel?.channelName || "선택한 채널"} 빠른 대기 중 · ${until}까지.${retry ? " 조회 실패로 잠시 쉬어요." : ""}`;
+            target.hint.append(
+                ` ${channel?.channelName || "선택한 채널"} 빠른 대기 중 · ${until}까지.${retry ? " 조회 실패로 잠시 쉬어요." : ""}`
+            );
         }
         target.submit.disabled = target.searching || (!target.following && !keyword);
         target.list.setAttribute("aria-busy", String(target.searching));
@@ -529,7 +537,7 @@
                       (target.results.length ? "일치하는 팔로잉 채널이 없어요." : "팔로잉한 채널이 없어요.")
                     : keyword
                       ? target.searchError || (target.searched ? "검색 결과 없음." : "채널명 입력 후 검색 클릭.")
-                      : "등록 채널 없음. 채널명을 검색해 추가.");
+                      : "채널을 검색하거나 팔로잉에서 추가.");
         target.empty.hidden = data.length > 0 && !loadError;
         const ids = new Set(data.map((item) => item.channelId));
         for (const [id, row] of target.rows) {
@@ -620,7 +628,7 @@
         close.innerHTML = CheeseSpanner.utils.panelCloseIcon;
         close.addEventListener("click", () => closePanel(true));
         top.append(title, close);
-        const hint = el("p", "bcls-hint"),
+        const hint = el("p", "bcls-hint bcls-settings"),
             form = el("form", "bcls-search");
         const label = el("label", "", "채널명 검색"),
             input = el("input");
@@ -646,7 +654,7 @@
         currentStatus.setAttribute("role", "status");
         currentSection.append(el("h3", "", "현재 채널"), currentStatus, currentList);
         const modes = el("div", "bcls-modes"),
-            searchMode = button("검색"),
+            searchMode = button("채널 검색"),
             followingMode = button("팔로잉"),
             more = button("더 보기");
         modes.setAttribute("role", "group");
@@ -938,15 +946,18 @@
 #${PANEL_ID} h3{font-size:13px;margin:16px 0 8px}
 #${PANEL_ID} .bcls-top{display:flex;align-items:center;justify-content:space-between;gap:12px}
 #${PANEL_ID} .bcls-top button{display:inline-grid;place-items:center;width:28px;height:28px;min-height:28px;padding:0;border:0;border-radius:var(--bct-radius-sm);background:transparent}
-#${PANEL_ID} .bcls-hint,#${PANEL_ID} .bcls-message{font-size:12px;overflow-wrap:anywhere;margin-top:10px;color:var(--bct-text-body)}
+#${PANEL_ID} .bcls-hint,#${PANEL_ID} .bcls-message{font-size:12px;word-break:keep-all;overflow-wrap:anywhere;margin-top:10px;color:var(--bct-text-body)}
+#${PANEL_ID} .bcls-settings{padding:11px 12px;margin-top:16px;border-radius:var(--bct-radius-md);background-color:var(--bct-surface-weak);line-height:1.75}
+#${PANEL_ID} .bcls-settings strong{display:block;font-weight:600;font-size:13px;color:var(--bct-text)}
 #${PANEL_ID} .bcls-message:empty{display:none}
 #${PANEL_ID} .bcls-modes{display:flex;gap:4px;margin-top:16px;padding:3px;border-radius:var(--bct-radius-md);background:var(--bct-surface-weak)}
 #${PANEL_ID} .bcls-modes button{flex:1;min-width:0;min-height:30px;padding:4px 8px;border:1px solid transparent;border-radius:var(--bct-radius-sm);background:transparent;color:var(--bct-text-muted);font-size:13px;font-weight:400}
 #${PANEL_ID} .bcls-modes button[aria-pressed="true"]{border-color:var(--bct-brand-text);background-color:var(--bct-brand-weak);color:var(--bct-text);font-weight:700}
-#${PANEL_ID} .bcls-search{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px;margin-top:8px}
-#${PANEL_ID} .bcls-search label{grid-column:1/-1;font-size:13px;font-weight:600}
+#${PANEL_ID} .bcls-search{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px;margin-top:13px}
+#${PANEL_ID} .bcls-search label{position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden}
+#${PANEL_ID} .bcls-search input::placeholder{color:var(--bct-text-muted);opacity:1}
 #${PANEL_ID} .bcls-search input{box-sizing:border-box;min-width:0;width:100%;height:36px;padding:6px 8px;border:1px solid var(--bct-border-strong);border-radius:var(--bct-radius-sm);background:var(--bct-surface-weak);color:inherit;font:inherit;font-size:12px}
-#${PANEL_ID} .bcls-search button{min-height:30px;padding:4px 8px;border-radius:var(--bct-radius-sm);font-size:12px}
+#${PANEL_ID} .bcls-search button{min-width:54px;min-height:30px;padding:4px 8px;border-radius:var(--bct-radius-sm);font-size:13px}
 #${PANEL_ID} .bcls-search button[type="submit"]{border:0;background:var(--bct-brand);color:var(--bct-on-brand);font-weight:600}
 #${PANEL_ID} .bcls-search button[type="submit"]:not(:disabled):hover{background:var(--bct-brand-hover)}
 #${PANEL_ID} .bcls-list{box-sizing:content-box;list-style:none;margin:-4px;padding:4px;max-height:245px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin}
@@ -954,13 +965,15 @@
 #${PANEL_ID} .bcls-row{display:grid;grid-template-columns:auto minmax(0,1fr) 28px auto 26px;grid-template-areas:"avatar info wait actions remove";align-items:center;gap:5px;padding:7px 0;border-bottom:1px solid var(--bct-border-alpha-weaker);anchor-scope:--bcls-wait-button,--bcls-notify-button,--bcls-open-button,--bcls-remove-button}
 #${PANEL_ID} .bcls-row:last-child{border-bottom:0}
 #${PANEL_ID} .bcls-actions{grid-area:actions;display:flex;align-items:center;gap:4px}
-#${PANEL_ID} .bcls-actions button,#${PANEL_ID} .bcls-fast,#${PANEL_ID} .bcls-remove{position:relative;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;min-height:28px;padding:0;border:1px solid transparent;border-radius:var(--bct-radius-sm);background-color:var(--bct-surface-weak);color:var(--bct-text-muted);transition:background-color .12s ease,border-color .12s ease,color .12s ease,transform .09s ease}
-#${PANEL_ID} :is(.bcls-actions button,.bcls-fast,.bcls-remove):active:not(:disabled):not([aria-disabled="true"]){transform:scale(.96)}
+#${PANEL_ID} .bcls-actions button,#${PANEL_ID} .bcls-fast,#${PANEL_ID} .bcls-remove{position:relative;display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;min-height:28px;padding:0;border:1px solid transparent;border-radius:var(--bct-radius-sm);background-color:var(--bct-surface-weak);color:var(--bct-text-muted);transition:background-color .12s ease,border-color .12s ease,color .12s ease}
+/* Transforming the button would make it the containing block for the fixed tooltip. */
+#${PANEL_ID} .bcls-row button>svg{transition:transform .09s ease}
+#${PANEL_ID} .bcls-row button:active:not(:disabled):not([aria-disabled="true"])>svg{transform:scale(.96)}
 #${PANEL_ID} :is(.bcls-actions button,.bcls-fast):not(:disabled):not([aria-disabled="true"]):hover{border-color:var(--bct-border-strong);color:var(--bct-text)}
 #${PANEL_ID} .bcls-actions button[aria-pressed="true"],#${PANEL_ID} .bcls-fast[aria-pressed="true"]{color:var(--bct-brand-text);border-color:var(--bct-brand-border);background-color:var(--bct-brand-weak)}
 #${PANEL_ID} .bcls-actions button[aria-pressed="true"]:not(:disabled):hover,#${PANEL_ID} .bcls-fast[aria-pressed="true"]:not([aria-disabled="true"]):hover{border-color:var(--bct-brand-text);color:var(--bct-brand-text)}
 #${PANEL_ID} :is(.bcls-actions button,.bcls-fast)[aria-pressed="true"] svg.bcls-fill{fill:currentColor}
-@media(prefers-reduced-motion:reduce){#${PANEL_ID} :is(.bcls-actions button,.bcls-fast,.bcls-remove){transition:none}}
+@media(prefers-reduced-motion:reduce){#${PANEL_ID} .bcls-row :is(button,button>svg){transition:none}}
 #${PANEL_ID} .bcls-fast{grid-area:wait;background-color:transparent;anchor-name:--bcls-wait-button}
 #${PANEL_ID} .bcls-fast[aria-disabled="true"]{color:var(--bct-text-dim);opacity:.45;cursor:default}
 #${PANEL_ID} .bcls-actions button[data-action="notify"]{anchor-name:--bcls-notify-button}
@@ -969,14 +982,16 @@
 #${PANEL_ID} .bcls-remove:not(:disabled):hover{color:var(--bct-danger);background-color:color-mix(in srgb,var(--bct-danger) 14%,transparent)}
 #${PANEL_ID} .bcls-tip{position:absolute;z-index:1;left:50%;bottom:calc(100% + 4px);transform:translateX(-50%);visibility:hidden;pointer-events:none;padding:4px 8px;border:1px solid var(--bct-border-alpha);border-radius:var(--bct-radius-sm);background:var(--bct-surface-base);color:var(--bct-text-cool-stronger);box-shadow:var(--bct-shadow);font-size:12px;font-weight:500;line-height:1.4;white-space:nowrap}
 #${PANEL_ID} .bcls-remove .bcls-tip{left:auto;right:0;transform:none}
-@supports (anchor-scope:--bcls-wait-button) and (position-visibility:anchor-visible){
+/* Chrome 151 supports scoped anchors but not the newer anchor-visible keyword. */
+@supports (anchor-scope:--bcls-wait-button){
     #${PANEL_ID} .bcls-tip{position:fixed;position-visibility:anchor-visible;inset:auto;left:anchor(center);bottom:anchor(top);transform:translate(-50%,-4px)}
     #${PANEL_ID} .bcls-fast .bcls-tip{position-anchor:--bcls-wait-button}
     #${PANEL_ID} .bcls-actions button[data-action="notify"] .bcls-tip{position-anchor:--bcls-notify-button}
     #${PANEL_ID} .bcls-actions button[data-action="autoOpen"] .bcls-tip{position-anchor:--bcls-open-button}
     #${PANEL_ID} .bcls-remove .bcls-tip{position-anchor:--bcls-remove-button;left:auto;right:anchor(right);transform:translateY(-4px)}
 }
-#${PANEL_ID} :is(.bcls-fast,.bcls-actions button,.bcls-remove):is(:hover,:focus-visible) .bcls-tip{visibility:visible}
+#${PANEL_ID} .bcls-row button:hover .bcls-tip,
+#${PANEL_ID} .bcls-row:not(:has(button:hover)) button:focus-visible .bcls-tip{visibility:visible}
 #${PANEL_ID} .bcls-avatar{grid-area:avatar;width:28px;height:28px;border-radius:50%;overflow:hidden;background-color:var(--bct-surface-weak);outline:1px solid var(--bct-border-alpha-weaker);outline-offset:-1px}
 #${PANEL_ID} .bcls-avatar img{display:block;width:100%;height:100%;object-fit:cover}
 #${PANEL_ID} .bcls-info{grid-area:info;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}

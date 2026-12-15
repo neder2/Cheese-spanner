@@ -36,6 +36,28 @@
         COMMENT_PHOTO_VIEWER_SELECTOR;
     const ROUTE_CHECK_DELAYS_MS = [0, 80, 250, 800];
     const RECONNECT_CHECK_THROTTLE_MS = 160;
+    // A virtual row can acquire another message without changing its text or replacing any child.
+    const CHAT_ROW_REUSE_ATTRIBUTES = Object.freeze([
+        "data-chat-id",
+        "data-message-id",
+        "data-id",
+        "data-key",
+        "data-index",
+        "data-position",
+        "data-virtual-key",
+        "data-virtual-index",
+        "data-virtual-position",
+        "data-row-key",
+        "data-row-index",
+        "data-row-position",
+        "data-item-key",
+        "data-item-index",
+        "data-item-position",
+        "data-list-key",
+        "data-list-index",
+        "data-list-position",
+        "aria-posinset",
+    ]);
     const videoViewportTransforms = new WeakMap();
     let routeDetectionUsers = 0;
     let routeDetectionInstalled = false;
@@ -455,18 +477,23 @@
         shouldSchedule,
         schedule,
         onObserved,
+        onTargetLost,
         onBodyReady,
         isCurrentTarget,
         targetAttributeFilter,
     } = {}) {
         let bodyObserver = null;
         let reconnectObserver = null;
-        let reconnectCheckScheduled = false;
+        let reconnectTimer = 0;
         let observedNode = null;
         let disconnectedAll = false;
+        const selector = typeof target === "string" ? target : null;
+        // 선택자로 지정한 단일 영역은 역할이 바뀌거나 분리되기 전까지 현재 노드에서만 확인해요.
+        // 채팅이 추가될 때마다 문서 조회나 재연결 타이머를 예약하지 않아요.
+        const matchesTarget = () => observedNode?.isConnected && (!selector || observedNode.matches(selector));
         const observer = new MutationObserver((mutations) => {
-            if (disconnectedAll) return;
-            onMutations?.(mutations);
+            if (disconnectedAll || (selector && !matchesTarget())) return;
+            onMutations?.(mutations, observedNode);
             if (!schedule) return;
             if (shouldIgnoreMutations?.(mutations)) return;
             if (shouldSchedule && !shouldSchedule(mutations)) return;
@@ -475,6 +502,8 @@
         const disconnectObserver = observer.disconnect.bind(observer);
 
         const stopReconnectWatch = () => {
+            if (reconnectTimer) window.clearTimeout(reconnectTimer);
+            reconnectTimer = 0;
             if (reconnectObserver) {
                 reconnectObserver.disconnect();
                 reconnectObserver = null;
@@ -495,25 +524,25 @@
             observer.disconnect();
         };
 
-        const resolveTarget = () => (typeof target === "function" ? target() : target);
+        const resolveTarget = () => {
+            if (selector) return document.querySelector(selector);
+            return typeof target === "function" ? target() : target;
+        };
         const resolveOptions = () => (typeof options === "function" ? options() : options);
 
-        // 재연결 감시는 target이 함수로 주어져(동적으로 노드가 교체될 수 있음) 관찰
-        // 대상이 body/documentElement 같은 상시 노드가 아닐 때만 켠다. 상시 노드는
-        // 분리되지 않으므로 감시 비용을 들일 이유가 없다.
         const shouldWatchForReconnect = (node) =>
-            typeof target === "function" && node !== document.body && node !== document.documentElement;
+            (selector || typeof target === "function") && node !== document.body && node !== document.documentElement;
 
-        // Recheck after child-list changes or requested attributes. A caller may also reject a
-        // still-connected node that lost ownership. Use a timer because a hidden tab may pause rAF.
+        // A caller may also reject a still-connected node that lost ownership.
         const checkReconnect = () => {
-            reconnectCheckScheduled = false;
+            reconnectTimer = 0;
             if (disconnectedAll || !observedNode) return;
-            if (isCurrentTarget ? isCurrentTarget(observedNode) : observedNode.isConnected) return;
+            if (isCurrentTarget ? isCurrentTarget(observedNode) : matchesTarget()) return;
             disconnectObserver();
             const previous = observedNode;
             observedNode = null;
             stopReconnectWatch();
+            onTargetLost?.(previous);
             const readyTarget = resolveTarget();
             if (readyTarget) {
                 observeTarget(readyTarget);
@@ -524,9 +553,15 @@
             startBodyWatch();
         };
         const scheduleReconnectCheck = () => {
-            if (reconnectCheckScheduled || disconnectedAll || (!isCurrentTarget && observedNode?.isConnected)) return;
-            reconnectCheckScheduled = true;
-            window.setTimeout(checkReconnect, RECONNECT_CHECK_THROTTLE_MS);
+            if (reconnectTimer || disconnectedAll) return;
+            // Clear a lost role before the same element can reappear with different content.
+            if (selector) {
+                checkReconnect();
+                return;
+            }
+            if (!isCurrentTarget && observedNode?.isConnected) return;
+            // A hidden tab may pause rAF. Defer the more expensive function-based discovery.
+            reconnectTimer = window.setTimeout(checkReconnect, RECONNECT_CHECK_THROTTLE_MS);
         };
 
         const startReconnectWatch = () => {
@@ -589,6 +624,15 @@
         return tooltip;
     }
 
+    // Native bars and menus can be cloned with extension markup but without its listeners.
+    // Pass an ID when remounting, or the live node to keep when it may already be in this bar.
+    function removeClonedPlayerControls(container, ...controls) {
+        for (const child of Array.from(container.children)) {
+            if (!child.id) continue;
+            if (controls.some((control) => control !== child && (control.id ?? control) === child.id)) child.remove();
+        }
+    }
+
     function syncPlayerButtonTooltip(button, label) {
         if (!button.hasAttribute("data-bc-player-tooltip")) button.setAttribute("data-bc-player-tooltip", "");
         let tooltip = button.querySelector(":scope > .cheese-spanner-player-tooltip");
@@ -636,6 +680,7 @@
         startPageChangeDetection,
         injectStyleOnce,
         createPlayerTooltip,
+        removeClonedPlayerControls,
         syncPlayerButtonTooltip,
         isLastPage,
         getLiveChannelIdFromPath,
@@ -644,6 +689,7 @@
         isVodRoute,
         getVodVideoNoFromPath,
         setLoadingReason,
+        CHAT_ROW_REUSE_ATTRIBUTES,
         createMutationObserverSync,
         bindFeatureOptions,
     };

@@ -25,7 +25,7 @@ test("nickname display saves independently and describes the verified streamer e
     option.checked = true;
     dispatch(dom, option, "change");
     document.getElementById("save").click();
-    await waitForCondition(() => document.getElementById("message").textContent === "옵션 저장 완료.");
+    await waitForCondition(() => document.getElementById("message").textContent === "설정 저장 완료.");
     assert.equal(chrome.testState.sync.chatNicknameHidden, true);
     assert.equal(chrome.testState.sync.chatDonationMessagesHidden, true);
 });
@@ -51,7 +51,7 @@ test("VOD comment controls save split mode and automatic chapters independently 
     dispatch(dom, top, "change");
     dispatch(dom, automaticChapters, "change");
     document.getElementById("save").click();
-    await waitForCondition(() => document.getElementById("message").textContent === "옵션 저장 완료.");
+    await waitForCondition(() => document.getElementById("message").textContent === "설정 저장 완료.");
     assert.equal(chrome.testState.sync.vodCommentLayout, "split");
     assert.equal(chrome.testState.sync.vodCommentSplitTop, "comments");
     assert.equal(chrome.testState.sync.vodCommentAutoChaptersEnabled, false);

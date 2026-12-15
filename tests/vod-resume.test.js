@@ -34,16 +34,25 @@ function fixture(
     const timers = new Map();
     const writes = [];
     const trace = [];
-    t.after(() => {
+    const errors = [];
+    dom.virtualConsole.on("jsdomError", (error) => errors.push(error));
+    t.after(async () => {
+        for (const listener of w.chrome?.testState.storageChangeListeners ?? []) {
+            listener({ skipControlEnabled: { oldValue: true, newValue: false } }, "sync");
+        }
         setQualityState(false);
         timers.clear();
         dom.window.close();
+        // Closing a window queues child removals. Include errors from that last observer delivery.
+        await flush();
+        assert.deepEqual(errors, []);
     });
     const epoch = Date.parse("2026-10-01T12:00:00+09:00");
     let now = 1 + clockOffset;
     let nextTimer = 1;
     let position = time;
     let readyState = ready;
+    let seeking = false;
     let paused = false;
     w.setTimeout = (callback, delay = 0) => {
         const id = nextTimer++;
@@ -66,7 +75,7 @@ function fixture(
         readyState: { get: () => readyState },
         duration: { get: () => 10000 },
         paused: { get: () => paused },
-        seeking: { get: () => false },
+        seeking: { get: () => seeking },
     });
     video.getBoundingClientRect = () => ({ width: 640, height: 360, left: 0, top: 0, right: 640, bottom: 360 });
     video.play = () => {
@@ -164,6 +173,9 @@ function fixture(
         setReady: (value) => {
             readyState = value;
         },
+        setSeeking: (value) => {
+            seeking = value;
+        },
         resetTrack: () => {
             trackIndex = 0;
         },
@@ -189,6 +201,67 @@ for (const query of ["", "?currentTime=0", "?currentTime=12", "?currentTime=600"
         assert.equal(f.w.location.href, `https://chzzk.naver.com/video/123${query}`);
     });
 }
+
+for (const source of ["URL", "comment"]) {
+    test(`${source} seek correction waits for current data and yields to an in-flight native seek`, async (t) => {
+        const f = fixture(t, {
+            url: "https://chzzk.naver.com/video/123" + (source === "URL" ? "?currentTime=944" : ""),
+            ready: 0,
+        });
+        f.loadQuality();
+        if (source === "comment") {
+            f.w.document.body.insertAdjacentHTML("beforeend", '<button id="timeline">15:44</button>');
+            f.w.document.getElementById("timeline").click();
+        }
+        await f.advance(510);
+        assert.deepEqual(f.writes, [], "do not set the default seek position before media is attached");
+        f.setReady(1);
+        f.media("loadedmetadata");
+        await f.advance(500);
+        assert.deepEqual(f.writes, [], "metadata alone does not establish playable data");
+        f.setReady(2);
+        f.setSeeking(true);
+        f.media("seeking", 12);
+        await f.advance(710);
+        assert.deepEqual(f.writes, [], "do not replace a native seek in progress");
+        f.setSeeking(false);
+        f.media("seeked", 12);
+        await f.advance(1010);
+        assert.deepEqual(f.writes, [944], "a missed target can still be corrected on ready media");
+    });
+}
+
+test("a URL seek on SPA back waits for the old stream to leave and respects the new native position", async (t) => {
+    const f = fixture(t, { time: 41 });
+    f.loadQuality();
+    f.navigate("/video/456?currentTime=944");
+    f.requestQuality();
+    await f.advance(760);
+    assert.deepEqual(f.writes, [], "the URL must never seek the earlier stream");
+    f.setReady(0);
+    f.media("emptied", 0);
+    await f.advance(500);
+    f.setReady(1);
+    f.media("loadedmetadata");
+    await f.advance(800);
+    f.setReady(4);
+    f.media("seeked", 944.1);
+    await f.advance(10500);
+    assert.deepEqual(f.writes, []);
+    assert.equal(f.video.currentTime, 944.1);
+});
+
+test("a URL seek correction does not reposition the VOD ad and is cancelled when quality is disabled", async (t) => {
+    const f = fixture(t, { url: "https://chzzk.naver.com/video/123?currentTime=944", time: 20 });
+    f.video.parentElement.className = "pzp-pc pzp-pc--adbreak";
+    f.loadQuality();
+    await f.advance(850);
+    assert.deepEqual(f.writes, []);
+    f.setQualityState(false);
+    f.video.parentElement.classList.remove("pzp-pc--adbreak");
+    await f.advance(12500);
+    assert.deepEqual(f.writes, []);
+});
 
 test("URL restoration does not rearm after a user seek and a saved quality change", async (t) => {
     const f = fixture(t, { url: "https://chzzk.naver.com/video/123?currentTime=12", time: 12 });

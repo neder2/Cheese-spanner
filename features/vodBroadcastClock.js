@@ -652,7 +652,7 @@
 #${CLOCK_ID}[data-bcbc-above-controls]{
   position:absolute;
   right:0;
-  bottom:calc(100% + 24px);
+  bottom:calc(100% + 24px + var(--bcvc-chapter-height, 0px) + var(--bcvc-chapter-rail-gap, 0px));
   margin:0;
 }
 #${CLOCK_ID} .bcbc-label{

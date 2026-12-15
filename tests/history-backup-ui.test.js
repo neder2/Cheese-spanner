@@ -533,9 +533,20 @@ test("backup controls keep keyboard/status semantics, local script order and res
         assert.equal(h.element(`historyBackup${suffix}`).type, "button");
         assert.equal(h.element(`historyBackup${suffix}`).tabIndex, 0);
     }
-    assert.match(h.element("historyBackupScope").textContent, /화면 조건과 무관하게 전체 시청 기록·내 채팅/);
-    assert.match(h.element("historyBackupScope").textContent, /수집을 꺼도/);
-    assert.match(h.element("historyBackupPrivacy").textContent, /암호화 없이/);
+    assert.match(h.element("historyBackupScope").textContent, /필터와 관계없이 전체 시청 기록과 내 채팅을 JSON/);
+    assert.match(h.element("historyBackupScope").querySelector("strong").textContent, /후원은 제외/);
+    assert.match(h.element("historyBackupLocal").textContent, /기록 저장을 꺼도.*이 기기에서만 처리/);
+    assert.match(h.element("historyBackupPrivacy").querySelector("strong").textContent, /암호화되지 않음/);
+    assert.equal(
+        h.element("historyBackupPrivacy").textContent.replace(/\s+/g, " ").trim(),
+        "백업 파일은 암호화되지 않음. 작성자 식별 정보가 담길 수 있으니 안전한 곳에 보관."
+    );
+    for (const action of ["Export", "Import"]) {
+        assert.equal(
+            h.element("historyBackup" + action).getAttribute("aria-describedby"),
+            "historyBackupScope historyBackupLocal historyBackupPrivacy"
+        );
+    }
     assert.match(document.querySelector(".history-storage-guide").textContent, /Local Extension Settings/);
     const scripts = Array.from(document.scripts, (script) => script.getAttribute("src"));
     for (const [before, after] of [

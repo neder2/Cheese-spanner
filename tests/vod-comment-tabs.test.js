@@ -250,6 +250,7 @@ function createFixture({
     };
     evalRepoScript(dom, "shared", "data.js");
     evalRepoScript(dom, "content.js");
+    const fetchPage = window.CheeseSpanner.utils.fetchChzzkCommentPage;
     window.CheeseSpanner = {
         utils: {
             ...window.CheeseSpanner.utils,
@@ -260,7 +261,7 @@ function createFixture({
             },
             async fetchChzzkCommentPage(request) {
                 requests.push(request);
-                if (fetchComments) return fetchComments(request, requests.length - 1);
+                if (fetchComments) return fetchComments(request, requests.length - 1, fetchPage);
                 return apiContent();
             },
             getMainVideoElement: () => document.querySelector("video"),
@@ -2146,6 +2147,75 @@ test("VOD comment pagination coalesces observer requests and appends without rep
     assert.equal(mirroredRowScans, 1, "appending a page must sync native assets once for the new rows");
 });
 
+test("a malformed comment cursor keeps the page and waits for a manual retry of its actual offset", async (t) => {
+    for (const [failureOffset, badNext] of [
+        [0, 0.5],
+        [900, "900.5"],
+    ]) {
+        await t.test(String(badNext), async (t) => {
+            const fixture = createFixture({
+                withIntersectionObserver: true,
+                fetchComments: (request, index, fetchPage) => fetchPage(request),
+            });
+            t.after(() => {
+                fixture.emitOptions({ vodCommentTabsEnabled: false });
+                fixture.window.close();
+            });
+            let repaired = false;
+            const { document, window } = fixture;
+            const sent = [];
+            window.fetch = async (url) => {
+                const offset = Number(new URL(url).searchParams.get("offset"));
+                sent.push(offset);
+                const start = { 0: 0, 900: 10, 780: 20 }[offset];
+                const rows = Array.from({ length: start === 20 ? 1 : 10 }, (_, i) => apiComment(start + i + 1, "표본"));
+                const next = offset === failureOffset && !repaired ? badNext : { 0: 900, 900: 780, 780: null }[offset];
+                return {
+                    ok: true,
+                    json: async () => ({ code: 200, content: apiContent({ rows, next, totalCount: 21 }) }),
+                };
+            };
+            const panel = document.getElementById("cheese-spanner-vod-comment-panel");
+            const active = () => fixture.intersectionObservers.find((observer) => observer.targets.length);
+            const loaded = () => panel.getAttribute("aria-busy") === "false";
+            clickCommentTab(document);
+            await waitForCondition(() => loaded() && panel.querySelector("[data-bcvc-comment-key]"));
+            let stale;
+            if (failureOffset) {
+                const observer = active();
+                const [target] = observer.targets;
+                stale = () => observer.callback([{ isIntersecting: true, target }]);
+                observer.trigger();
+                await waitForCondition(() => sent.length === 2 && loaded());
+            }
+            const first = panel.querySelector("[data-bcvc-comment-key]");
+            assert.equal(panel.querySelectorAll("[data-bcvc-comment-key]").length, failureOffset ? 20 : 10);
+            assert.equal(panel.querySelector("[data-bcvc-action='load-more']"), null);
+            assert.equal(active(), undefined);
+            const retry = panel.querySelector("[data-bcvc-action='retry-more']");
+            assert.ok(retry);
+            stale?.();
+            assert.equal(retry.isConnected, true);
+            repaired = true;
+            retry.click();
+            await waitForCondition(() => loaded() && active());
+            for (let i = 0; i < (failureOffset ? 1 : 2); i++) {
+                active().trigger();
+                await waitForCondition(loaded);
+            }
+            const expected = failureOffset ? [0, 900, 900, 780] : [0, 0, 900, 780];
+            assert.deepEqual(sent, expected);
+            assert.deepEqual(
+                fixture.requests.map(({ offset }) => offset),
+                expected
+            );
+            assert.equal(panel.querySelector("[data-bcvc-comment-key]"), first);
+            assert.equal(panel.querySelectorAll("[data-bcvc-comment-key]").length, 21);
+            assert.equal(panel.querySelector(".bcvc-more-button"), null);
+        });
+    }
+});
+
 test("VOD comment stickers use the native width and retain their source aspect ratio and URL", async (t) => {
     const sticker = {
         attachType: "STICKER",
@@ -2238,6 +2308,8 @@ test("VOD photo rows keep native thumbnail sizes, count badges and the source ph
     assert.ok(attachments(3).firstElementChild.matches('img[data-type="STICKER"]'));
     assert.equal(attachments(3).querySelector("button").getAttribute("aria-label"), "첨부 사진 1/5 크게 보기");
     assert.equal(attachments(5).querySelector("img").style.aspectRatio, "240 / 1200");
+    assert.equal(fixture.window.getComputedStyle(attachments(2).querySelector("img")).aspectRatio, "1 / 1");
+    assert.equal(fixture.window.getComputedStyle(attachments(1).querySelector("img")).height, "103px");
 
     const strip = attachments(2);
     Object.defineProperties(strip, { clientWidth: { value: 293 }, scrollWidth: { value: 547 } });
@@ -2441,6 +2513,153 @@ test("VOD comment sorts cache loaded rows while refresh reloads only the active 
     await waitForCondition(() => document.activeElement === document.querySelector("[data-bcvc-action='refresh']"));
     assert.equal(fixture.requests[2].orderType, "POPULAR");
     assert.equal(fixture.requests[2].offset, 0);
+});
+
+test("returning to a comment order restores the first readable row after estimated heights settle", async (t) => {
+    const rows = Array.from({ length: 63 }, (_, i) => apiComment(i + 1, `본문 ${i + 1}`));
+    const earlier = { attaches: [{ attachType: "PHOTO", attachValue: "https://nng-phinf.pstatic.net/earlier.jpg" }] };
+    rows[27] = apiComment(28, "사진이 있는 앞 댓글", earlier);
+    rows[28].replyComments = [
+        apiComment(290, "사진이 있는 답글", {
+            attaches: [{ attachType: "PHOTO", attachValue: "https://nng-phinf.pstatic.net/reply.jpg" }],
+        }),
+    ];
+    rows[32] = apiComment(33, "아래에 있는 사진", earlier);
+    rows[29] = apiComment(30, "긴 댓글 ".repeat(80), {
+        attaches: [{ attachType: "PHOTO", attachValue: "https://nng-phinf.pstatic.net/sample.jpg" }],
+    });
+    rows[29].replyComments = [apiComment(300, "답글 ".repeat(110))];
+    const f = createFixture({
+        fetchComments: ({ orderType }) =>
+            apiContent({ rows: orderType === "POPULAR" ? rows : [apiComment(90, "다른 정렬")] }),
+    });
+    t.after(() => {
+        f.emitOptions({ vodCommentTabsEnabled: false });
+        f.window.close();
+    });
+    const { document, window } = f;
+    const panel = document.getElementById("cheese-spanner-vod-comment-panel");
+    const target = () => panel.querySelector("[data-bcvc-comment-key='id:30']");
+    const sort = (order) => panel.querySelector(`[data-bcvc-action='sort'][data-bcvc-order='${order}']`).click();
+    const frame = () => new Promise((resolve) => window.requestAnimationFrame(resolve));
+    clickCommentTab(document);
+    await waitForCondition(target);
+    target().querySelector(".bcvc-message-toggle").click();
+    target().querySelector(".bcvc-reply-toggle").click();
+    target().querySelector(".bcvc-replies .bcvc-message-toggle").click();
+
+    const firstList = panel.querySelector(".bcvc-list");
+    const originalRect = window.HTMLElement.prototype.getBoundingClientRect;
+    let measuredExtra = 0;
+    let restoredHeight = 93;
+    panel.getBoundingClientRect = () => ({ top: 100, bottom: 635, height: 535 });
+    window.HTMLElement.prototype.getBoundingClientRect = function () {
+        if (this.matches(".bcvc-toolbar")) return { top: 100, bottom: 177, height: 77 };
+        if (!this.matches(".bcvc-list > .bcvc-comment")) return originalRect.call(this);
+        const index = Number(this.getAttribute("data-bcvc-comment-id")) - 1;
+        const oldList = this.parentNode === firstList;
+        const estimate = oldList ? 143 : 93;
+        const height = !oldList && index === 29 ? restoredHeight : estimate;
+        const shift = oldList ? 0 : (index > 0 ? measuredExtra : 0) + (index > 29 ? restoredHeight - estimate : 0);
+        const top = 177 + index * estimate + shift - panel.scrollTop;
+        return { top, bottom: top + height, height };
+    };
+    // The previous row is still behind the 77px sticky toolbar. Row 30 is the first readable row.
+    panel.scrollTop = 4200;
+    panel.dispatchEvent(new window.Event("scroll"));
+    assert.equal(target().getBoundingClientRect().top, 124);
+    sort("DESC");
+    await waitForCondition(() => panel.querySelector("[data-bcvc-comment-key='id:90']"));
+    window.requestAnimationFrame(() => {
+        measuredExtra = 160;
+    });
+    sort("POPULAR");
+    await frame();
+    await frame();
+    assert.equal(target().getBoundingClientRect().top, 124, "the same row is still 53px under the toolbar");
+    assert.equal(panel.scrollTop, 2910);
+    assert.equal(target().querySelector(".bcvc-replies").hidden, false);
+    assert.equal(target().querySelector(".bcvc-message-toggle"), null);
+    assert.equal(document.activeElement.getAttribute("data-bcvc-order"), "POPULAR");
+    assert.equal(f.requests.length, 2);
+
+    // A row can be scrolled deeper than its initial intrinsic size. Simulate Chromium adjusting the
+    // scroll position as offscreen rows get measured, unless native anchoring is suspended for restoration.
+    restoredHeight = 250;
+    panel.scrollTop += 59.3;
+    const deepTop = target().getBoundingClientRect().top;
+    sort("DESC");
+    measuredExtra = 0;
+    restoredHeight = 93;
+    window.requestAnimationFrame(() => {
+        measuredExtra = 160;
+        restoredHeight = 250;
+        if (panel.style.getPropertyValue("overflow-anchor") !== "none") panel.scrollTop += 88.8;
+    });
+    sort("POPULAR");
+    await frame();
+    await frame();
+    assert.ok(
+        Math.abs(target().getBoundingClientRect().top - deepTop) < 1,
+        "preserve deep offsets after native anchoring"
+    );
+    assert.equal(panel.style.getPropertyValue("overflow-anchor"), "");
+
+    // A previously viewed photo may still be waiting for its lazy load after both animation frames.
+    const attachment = (id) => panel.querySelector(`[data-bcvc-comment-id="${id}"] img.bcvc-attachment`);
+    for (const id of [28, 290]) {
+        Object.defineProperties(attachment(id), { naturalWidth: { value: 430 }, naturalHeight: { value: id } });
+    }
+    const photo = target().querySelector("img.bcvc-attachment");
+    Object.defineProperties(photo, { naturalWidth: { value: 500 }, naturalHeight: { value: 281 } });
+    sort("DESC");
+    restoredHeight = 69;
+    sort("POPULAR");
+    const restoredPhoto = target().querySelector("img.bcvc-attachment");
+    assert.notEqual(restoredPhoto, photo);
+    assert.equal(restoredPhoto.width, 500, "the same attachment reserves its intrinsic dimensions");
+    assert.equal(restoredPhoto.height, 281);
+    assert.equal(restoredPhoto.loading, "lazy");
+    assert.equal(attachment(28).height, 28, "reserve the preceding photo before the first layout");
+    assert.equal(attachment(290).height, 290, "a reply above the reading line can also shift it");
+    assert.equal(attachment(33).hasAttribute("width"), false, "later rows do not affect the anchor");
+    // An author CSS rule of aspect-ratio:auto would override the HTML width/height ratio before decoding.
+    const sheet = document.getElementById("cheese-spanner-vod-comment-tabs-style").sheet;
+    const overrides = [...sheet.cssRules].filter(
+        (rule) => rule.style?.getPropertyValue("aspect-ratio") && restoredPhoto.matches(rule.selectorText)
+    );
+    assert.equal(overrides.length, 0, "single photos use the intrinsic attribute ratio until loaded");
+    await frame();
+    restoredHeight = 250;
+    await frame();
+    assert.ok(Math.abs(target().getBoundingClientRect().top - deepTop) < 1);
+
+    // The layout from the previous picture must not be applied to a different source.
+    restoredPhoto.src = "https://nng-phinf.pstatic.net/different.jpg";
+    Object.defineProperties(restoredPhoto, { naturalWidth: { value: 10 }, naturalHeight: { value: 40 } });
+    sort("DESC");
+    sort("POPULAR");
+    assert.equal(target().querySelector("img.bcvc-attachment").hasAttribute("width"), false);
+    assert.equal(attachment(28).height, 28, "preserve measurements across another sort before decoding");
+    panel.scrollTop = 700;
+    panel.dispatchEvent(new window.Event("scroll"));
+    measuredExtra = 270;
+    await frame();
+    await frame();
+    assert.equal(panel.scrollTop, 700, "a user scroll cancels any pending correction");
+    assert.equal(panel.style.getPropertyValue("overflow-anchor"), "");
+    sort("DESC");
+    sort("POPULAR");
+    document.getElementById("cheese-spanner-vod-comment-chat-tab").click();
+    assert.equal(panel.style.getPropertyValue("overflow-anchor"), "", "hiding a panel restores native scrolling");
+    clickCommentTab(document);
+    panel.scrollTop = 0;
+    sort("DESC");
+    sort("POPULAR");
+    await frame();
+    await frame();
+    assert.equal(panel.scrollTop, 0, "a return to the top discards the old anchor");
+    assert.equal(f.requests.length, 2);
 });
 
 test("VOD comment tabs abort stale VOD work and clean up on route exit or disable", async (t) => {

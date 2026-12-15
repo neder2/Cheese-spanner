@@ -1,6 +1,6 @@
 /** Main-player recording (isolated world).
  * A record button sits at the start of the player's bottom-right buttons. Pressing it records the main
- * <video> through captureStream() + MediaRecorder (MP4 when Chrome can encode it, otherwise WebM) until the
+ * <video> through MediaRecorder (MP4 when Chrome can encode it, otherwise WebM) until the
  * button is pressed again. Each chunk is streamed through our worker to a chosen directory or Chrome download.
  * - There is no duration limit. Only pending chunks stay in memory; stalled delivery stops further capture.
  * - An active main recording follows the same video into PiP. It stops and saves on other playback routes,
@@ -586,13 +586,23 @@
         }
         if (entryRequest) stopRecording(entryRequest);
         if (!auxiliary && targetVideo !== getMainVideoElement()) return;
+        // Chromium에서 MediaStream을 다시 captureStream() 하면 재생 중인 원본 트랙까지 종료될 수 있어요.
+        // 검증된 원본 스트림은 녹화기에 빌려 주고, 직접 만든 캡처 트랙만 종료해요.
+        const sourceStream =
+            typeof MediaStream === "function" && targetVideo.srcObject instanceof MediaStream
+                ? targetVideo.srcObject
+                : null;
+        const trackListeners = new AbortController();
         let stream = null;
         let input = null;
         let fixedSize = null;
         let recorder = null;
         function releaseCapture() {
+            trackListeners.abort();
             fixedSize?.stop();
-            for (const track of input?.getTracks() || []) track.stop();
+            if (!sourceStream) {
+                for (const track of input?.getTracks() || []) track.stop();
+            }
         }
         function createEncoder(mimeType) {
             return new MediaRecorder(stream, {
@@ -602,7 +612,15 @@
             });
         }
         try {
-            input = targetVideo.captureStream();
+            if (
+                sourceStream &&
+                (targetVideo.mediaKeys ||
+                    sourceStream.getVideoTracks().length !== 1 ||
+                    sourceStream.getAudioTracks().length > 1)
+            ) {
+                throw new Error("unsupported stream");
+            }
+            input = sourceStream || targetVideo.captureStream();
             if (!input.getVideoTracks().length) throw new Error("no video track");
             if (adaptiveVod && format.extension === "mp4")
                 fixedSize = fixedSizeVodCapture(input, targetVideo.videoWidth, targetVideo.videoHeight);
@@ -718,8 +736,14 @@
         void fixedSize?.ended.then((interrupted) => {
             if (interrupted) stopRecording(session, "녹화용 영상 트랙이 종료됐어요.");
         });
+        const onTrackEnd = () => stopRecording(session, "녹화 트랙이 종료됐어요.");
         for (const track of input.getTracks())
-            track.addEventListener("ended", () => stopRecording(session, "녹화 트랙이 종료됐어요."));
+            track.addEventListener("ended", onTrackEnd, { signal: trackListeners.signal });
+        if (sourceStream) {
+            const onTrackChange = () => stopRecording(session, "영상 소스가 바뀌었어요.");
+            for (const type of ["addtrack", "removetrack"])
+                sourceStream.addEventListener(type, onTrackChange, { signal: trackListeners.signal });
+        }
         for (const name of SOURCE_EVENTS) targetVideo.addEventListener(name, onSourceChange);
         recording = session;
         renderRecording();
@@ -1017,7 +1041,8 @@
         if (button) buttons.unshift([video, button]);
         for (const [target, control] of buttons) {
             const ownRecording = on && recording.video === target;
-            control.disabled = !ownRecording && (on || finishing.size > 0);
+            const disabled = !ownRecording && (on || finishing.size > 0);
+            if (control.disabled !== disabled) control.disabled = disabled;
             const label = ownRecording
                 ? recording.preparing
                     ? "녹화 시작 취소"
@@ -1053,9 +1078,10 @@
 
     function mountButton() {
         const container = player?.querySelector(CONTROLS) || null;
-        if (button && button.parentElement === container) return;
+        if (container && button?.parentElement === container) return;
         removeButton();
         if (!container) return;
+        root.utils.removeClonedPlayerControls(container, BUTTON_ID);
         button = document.createElement("button");
         button.id = BUTTON_ID;
         button.type = "button";
@@ -1084,6 +1110,7 @@
             if (auxiliaryButtons.has(video)) continue;
             const container = player.querySelector(CONTROLS);
             if (!container) continue;
+            container.querySelector(":scope > button[data-bcvm-recorder]")?.remove();
             const control = document.createElement("button");
             control.type = "button";
             control.className = "pzp-button";
@@ -1203,6 +1230,7 @@
     }
 
     function buildMenu(container) {
+        root.utils.removeClonedPlayerControls(container, ROW_ID);
         menu = container;
         menuRow = document.createElement("div");
         menuRow.setAttribute("role", "none");
@@ -1326,6 +1354,10 @@
     }
 
     function relevantMutations(rows) {
+        if ((button && !button.isConnected) || (menuRow && !menuRow.isConnected)) return true;
+        for (const control of auxiliaryButtons.values()) {
+            if (!control.isConnected) return true;
+        }
         const owned = [button, badge, status, menuRow];
         return rows.some((row) => {
             if (!(row.target instanceof Node)) return false;

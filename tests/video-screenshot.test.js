@@ -609,6 +609,174 @@ test("re-enabling on route B rejects A's drawable source and an unverified repla
     assert.match(h.downloads[0], /라이브 another/);
 });
 
+test("a cloned controls bar keeps one working camera and leaves no inert copy after OFF", async (t) => {
+    const h = await fixture(t, { videoScreenshotEnabled: true });
+    const previous = h.button();
+    const bar = previous.parentElement;
+    const next = bar.cloneNode(true);
+    const copy = next.querySelector("#" + ID);
+    bar.replaceWith(next);
+    await waitForCondition(() => !copy.isConnected && h.button()?.parentElement === next);
+    assert.equal(next.querySelectorAll("#" + ID).length, 1);
+    dispatchTrusted(previous, new h.w.MouseEvent("click", { bubbles: true }));
+    h.button().click();
+    assert.equal(h.draws.length, 0);
+    h.click();
+    await waitForCondition(() => h.downloads.length === 1);
+    assert.equal(h.draws.length, 1);
+    await h.options({ videoScreenshotEnabled: false });
+    assert.equal(h.button(), null);
+});
+
+test("capture remounts on native class changes without a new controls tree or an unverified frame", async (t) => {
+    const h = await fixture(t, { videoScreenshotEnabled: true });
+    const host = h.doc.querySelector("main");
+    const controls = h.button().parentElement;
+    for (const [node, token] of [
+        [host, "miniplayer"],
+        [host, "pip_mode"],
+        [host, "type_live"],
+        [host, "chzzk_player"],
+        [h.video, "webplayer-internal-video"],
+        [h.video.closest(".pzp-pc"), "pzp-pc"],
+        [controls, "pzp-pc__bottom-buttons-right"],
+    ]) {
+        const previous = h.button();
+        node.classList.toggle(token);
+        await waitForCondition(() => !h.button());
+        dispatchTrusted(previous, new h.w.MouseEvent("click", { bubbles: true }));
+        assert.equal(h.draws.length, 0);
+        node.classList.toggle(token);
+        await waitForCondition(() => h.button()?.parentElement === controls);
+        assert.equal(h.doc.querySelectorAll("#" + ID).length, 1);
+    }
+    h.click();
+    await waitForCondition(() => h.downloads.length === 1);
+    h.button().remove();
+    await waitForCondition(() => h.button()?.parentElement === controls);
+    h.video.classList.remove("webplayer-internal-video");
+    h.media("emptied");
+    h.video.classList.add("webplayer-internal-video");
+    h.click();
+    assert.equal(h.draws.length, 1, "a load without the native class invalidates the old frame");
+    h.loadFrame();
+    h.click();
+    await waitForCondition(() => h.downloads.length === 2);
+});
+
+test("capture rechecks temporary ad and preview owners without a new video or a click", async (t) => {
+    const h = await fixture(t, { videoScreenshotEnabled: true });
+    const wrapper = h.doc.createElement("div");
+    h.video.replaceWith(wrapper);
+    wrapper.append(h.video);
+    const bar = h.button().parentElement;
+    for (const [key, value] of [
+        ["id", "preAdPlayerWrapper"],
+        ["id", "midAdPlayerWrapper"],
+        ["data-role", "imaAdContainerEl"],
+        ["data-role", "gvAdContainerEl"],
+        ["data-bcfp-player-mount", ""],
+        ["data-bcfp-tooltip", "1"],
+        ["data-bcmv-video", "1"],
+        ["class", "bcfp-player"],
+    ]) {
+        const previous = h.button();
+        wrapper.setAttribute(key, value);
+        await waitForCondition(() => !h.button());
+        dispatchTrusted(previous, new h.w.MouseEvent("click", { bubbles: true }));
+        assert.equal(h.draws.length, 0);
+        wrapper.removeAttribute(key);
+        await waitForCondition(() => h.button()?.parentElement === bar);
+        assert.equal(bar.querySelectorAll("#" + ID).length, 1);
+    }
+    h.click();
+    await waitForCondition(() => h.downloads.length === 1);
+    assert.equal(h.draws.length, 1);
+});
+
+test("capture follows a retained native video through a full class reset and outside wrapper changes", async (t) => {
+    const h = await fixture(t, { videoScreenshotEnabled: true });
+    const host = h.doc.querySelector("main");
+    const player = h.video.closest(".pzp-pc");
+    const wrapper = h.doc.createElement("section");
+    host.replaceWith(wrapper);
+    wrapper.append(host);
+    host.removeAttribute("id");
+    host.removeAttribute("class");
+    player.removeAttribute("class");
+    await waitForCondition(() => !h.button());
+    host.className = "chzzk_player type_live";
+    player.className = "pzp-pc";
+    await waitForCondition(() => h.button());
+    host.removeAttribute("class");
+    player.removeAttribute("class");
+    h.video.removeAttribute("class");
+    await waitForCondition(() => !h.button());
+    host.className = "chzzk_player type_live";
+    player.className = "pzp-pc";
+    h.video.className = "webplayer-internal-video";
+    await waitForCondition(() => h.button());
+    wrapper.setAttribute("data-role", "imaAdContainerEl");
+    await waitForCondition(() => !h.button());
+    wrapper.removeAttribute("data-role");
+    await waitForCondition(() => h.button());
+    assert.equal(h.doc.querySelectorAll("#" + ID).length, 1);
+    assert.deepEqual(h.draws, []);
+});
+
+test("capture watches a late VOD host and video but ignores chat, unrelated options and class changes after OFF", async (t) => {
+    const h = await fixture(t, {}, "/video/123");
+    const host = h.doc.querySelector("main");
+    host.classList.remove("type_vod");
+    h.video.classList.remove("webplayer-internal-video");
+    await h.options({ videoScreenshotEnabled: true });
+    assert.equal(h.button(), null);
+    host.classList.add("type_vod");
+    h.video.classList.add("webplayer-internal-video");
+    await waitForCondition(() => h.button());
+    host.id = "old-layout";
+    await waitForCondition(() => !h.button());
+    host.id = "player_layout";
+    await waitForCondition(() => h.button());
+    h.currentSrc = "blob:verified";
+    h.loadFrame();
+    h.click();
+    await waitForCondition(() => h.downloads.length === 1);
+    const query = h.doc.querySelectorAll.bind(h.doc);
+    let scans = 0;
+    h.doc.querySelectorAll = (selector) => {
+        if (selector.includes(".chzzk_player")) scans++;
+        return query(selector);
+    };
+    const aside = h.doc.querySelector("aside");
+    aside.classList.add("chat");
+    aside.append(h.doc.createElement("button"));
+    await h.options({ skipSeconds: 12 });
+    await new Promise((resolve) => setTimeout(resolve, 240)); // Two capture synchronization windows.
+    assert.equal(scans, 0);
+    await h.options({ videoScreenshotEnabled: false });
+    host.classList.add("miniplayer");
+    host.classList.remove("miniplayer");
+    await new Promise((resolve) => setTimeout(resolve, 240));
+    assert.equal(h.button(), null);
+    assert.equal(scans, 0);
+});
+
+test("capture recovers from an empty duplicate player or host without waiting for new media", async (t) => {
+    const h = await fixture(t, { videoScreenshotEnabled: true });
+    const host = h.doc.querySelector("main");
+    for (const source of [host, h.video.closest(".pzp-pc")]) {
+        const duplicate = source.cloneNode(false);
+        source.after(duplicate);
+        h.click();
+        assert.equal(h.button(), null);
+        duplicate.remove();
+        await waitForCondition(() => h.button());
+        assert.equal(h.doc.querySelectorAll("#" + ID).length, 1);
+        assert.deepEqual(h.draws, []);
+    }
+});
+
 test("only the unique native player, main video and its own controls can host the button", async (t) => {
     const h = await fixture(t, { videoScreenshotEnabled: true });
     const native = h.doc.querySelector("main");

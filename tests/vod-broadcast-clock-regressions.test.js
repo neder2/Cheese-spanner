@@ -156,6 +156,50 @@ for (const placement of ["right-controls", "left-controls", "time-inline"]) {
     });
 }
 
+test("the raised VOD clock reserves the chapter rail and gap only in the player that owns them", async () => {
+    const { dom, document } = await createFixture({ detail: B_DETAIL });
+    evalRepoScript(dom, "features", "vodComments", "model.js");
+    evalRepoScript(dom, "features", "vodComments", "chapters.js");
+    const { utils, vodComments } = dom.window.CheeseSpanner;
+    const chapters = vodComments.chapters.createCommentChapters({
+        getMainVideoElement: utils.getMainVideoElement,
+        getVideoNo: () => VIDEO_NO,
+        injectStyleOnce: utils.injectStyleOnce,
+    });
+    chapters.refresh(VIDEO_NO);
+    try {
+        const player = document.querySelector("main");
+        player.className = "pzp-pc pzp-pc--controls pzp-pc--seekable";
+        const bottom = document.createElement("div");
+        bottom.className = "pzp-pc__bottom";
+        player.append(bottom);
+        const other = bottom.cloneNode();
+        player.append(other);
+        const rail = document.createElement("div");
+        rail.setAttribute("data-bcvc-chapter-controls", "");
+        const reserved = (node) => {
+            const style = dom.window.getComputedStyle(node);
+            return ["--bcvc-chapter-height", "--bcvc-chapter-rail-gap"].reduce(
+                (sum, name) => sum + (parseFloat(style.getPropertyValue(name)) || 0),
+                0
+            );
+        };
+        assert.equal(reserved(bottom), 0);
+        bottom.append(rail);
+        assert.ok(reserved(bottom) > 13, "the measured 13px intersection must be fully cleared");
+        assert.equal(reserved(other), 0);
+        const clock = document.getElementById(CLOCK_ID);
+        clock.setAttribute("data-bcbc-above-controls", "");
+        const raised = dom.window.getComputedStyle(clock).bottom;
+        assert.match(raised, /--bcvc-chapter-height/);
+        assert.match(raised, /--bcvc-chapter-rail-gap/);
+        rail.remove();
+        assert.equal(reserved(bottom), 0);
+    } finally {
+        chapters.refresh(null);
+    }
+});
+
 test("VOD clock clears overflowing time controls and returns inline when the paused player widens", async () => {
     const { chrome, dom, document } = await createFixture({ detail: B_DETAIL });
     const clock = document.getElementById(CLOCK_ID);

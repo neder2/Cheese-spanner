@@ -599,7 +599,10 @@ test("registered channels synchronize with settings and keep global options and 
     const saved = { ...channel(), notify: true, autoOpen: true };
     const f = fixture(t, { enabled: false, channels: [saved] });
     await f.open();
-    assert.match(f.panel().textContent, /전체 데스크톱 알림·자동 입장 기능 꺼짐/);
+    assert.match(f.panel().textContent, /데스크톱 알림·자동 탭 열기 꺼짐/);
+    assert.equal(f.panel().querySelector(".bcls-modes button").textContent, "채널 검색");
+    assert.equal(f.panel().querySelector(":scope > h3").textContent, "등록 채널 1개");
+    assert.match(f.panel().querySelector(".bcls-settings").textContent, /설정 → 방송 알림.*‘설정 저장’/);
     f.trustedClick(f.action());
     assert.equal(f.action().getAttribute("aria-pressed"), "false");
     assert.equal(f.action(CHANNEL, "autoOpen").getAttribute("aria-pressed"), "true");
@@ -892,6 +895,26 @@ test("the header entry and panel use the shared theme and the shared bundled Pre
         assert.equal(value(f.panel(), "box-shadow"), value(root, "--bct-shadow"), `${label} shares the popover shadow`);
     }
 });
+test("channel tooltips escape the scrolling list without requiring the new visibility keyword", async (t) => {
+    const f = fixture(t, { autoOpenEnabled: true, channels: [{ ...channel(), notify: true, autoOpen: true }] });
+    await f.open();
+    // Chrome 151 supports scoped anchors but rejects position-visibility:anchor-visible.
+    const { cssRules } = f.w.document.getElementById(ID + "-style").sheet;
+    const scoped = Array.from(cssRules).find((rule) => rule.conditionText?.includes("anchor-scope"));
+    assert.ok(scoped);
+    assert.doesNotMatch(scoped.conditionText, /position-visibility/);
+    for (const action of ["fastWait", "notify", "autoOpen", "remove"]) {
+        const button = f.action(CHANNEL, action);
+        const tip = button.querySelector(".bcls-tip");
+        const rules = Array.from(scoped.cssRules).filter((rule) => tip.matches(rule.selectorText));
+        const anchor = f.w.getComputedStyle(button).getPropertyValue("anchor-name");
+        assert.ok(anchor && rules.some((rule) => rule.style.getPropertyValue("position-anchor") === anchor), action);
+        assert.ok(
+            rules.some((rule) => rule.style.position === "fixed"),
+            action
+        );
+    }
+});
 test("the open panel stacks above the native in-page PiP instead of under it", async (t) => {
     const f = fixture(t, { channels: [{ ...channel(), notify: true }] });
     await f.open();
@@ -946,7 +969,7 @@ test("header entry renders an accessible broadcast icon button that reflects fas
     assert.ok(autoOpenToggle.querySelector('svg[aria-hidden="true"]:not(.bcls-fill)'));
     assert.ok(removeButton.querySelector('svg[aria-hidden="true"]'));
     assert.equal(notifyToggle.querySelector('.bcls-tip[aria-hidden="true"]').textContent, "데스크톱 알림");
-    assert.equal(autoOpenToggle.querySelector('.bcls-tip[aria-hidden="true"]').textContent, "자동 입장");
+    assert.equal(autoOpenToggle.querySelector('.bcls-tip[aria-hidden="true"]').textContent, "자동 탭 열기");
     assert.equal(removeButton.querySelector('.bcls-tip[aria-hidden="true"]').textContent, "등록 해제");
     assert.equal(notifyToggle.querySelector(".bcls-switch"), null);
     assert.equal(autoOpenToggle.querySelector(".bcls-switch"), null);

@@ -209,6 +209,52 @@ test("malformed comment pages are rejected instead of being treated as empty", (
     );
 });
 
+test("comment cursors accept safe decimal positions in either direction and preserve terminal pages", (t) => {
+    const fixture = createModelFixture();
+    t.after(() => fixture.dom.window.close());
+    const parse = (next, rows = [apiComment(1)]) =>
+        fixture.model.parseCommentPage(apiContent({ next, rows }), { offset: 900, pageSize: 1 });
+
+    for (const next of [780, "780", 950, "950", String(Number.MAX_SAFE_INTEGER)]) {
+        const page = parse(next);
+        assert.equal(page.hasMore, true, String(next));
+        assert.equal(page.nextOffset, Number(next));
+    }
+    for (const page of [parse(null), parse(0), parse("0"), parse(950, [])]) {
+        assert.equal(page.hasMore, false);
+        assert.ok(!page.paginationError);
+    }
+    const unsafeFallback = fixture.model.parseCommentPage(
+        { comments: { data: [apiComment(1)] } },
+        { offset: Number.MAX_SAFE_INTEGER, pageSize: 1 }
+    );
+    assert.equal(unsafeFallback.hasMore, false);
+    assert.ok(unsafeFallback.paginationError);
+});
+
+test("comment cursors never round, coerce or send malformed offsets", async (t) => {
+    const fixture = createModelFixture();
+    const { window } = fixture.dom;
+    t.after(() => window.close());
+    const offsets = [];
+    window.fetch = async (url) => {
+        offsets.push(new URL(url).searchParams.get("offset"));
+        return { ok: true, json: async () => ({ code: 200, content: apiContent() }) };
+    };
+    const request = (offset) => window.CheeseSpanner.utils.fetchChzzkCommentPage({ objectId: "123", offset });
+    for (const next of [0.5, 900.5, "900.5", -1, "1e2", "0x10", true, [], {}, "", "wrong", "9007199254740993"]) {
+        const page = fixture.model.parseCommentPage(apiContent({ next, rows: [apiComment(1)] }));
+        assert.equal(page.hasMore, false, String(next));
+        assert.ok(page.paginationError, String(next));
+        assert.equal(page.rows.length, 1);
+        await assert.rejects(request(next), /댓글/);
+    }
+    await request(0);
+    await request("780");
+    await request(Number.MAX_SAFE_INTEGER);
+    assert.deepEqual(offsets, ["0", "780", String(Number.MAX_SAFE_INTEGER)]);
+});
+
 test("comment pages without a comments key parse as an empty or disabled list like the native VOD page", (t) => {
     const fixture = createModelFixture();
     t.after(() => fixture.dom.window.close());

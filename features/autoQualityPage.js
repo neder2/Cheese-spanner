@@ -110,7 +110,7 @@
         "[class^='pzp']",
         "[class*=' pzp']",
     ]);
-    const PLAYER_MUTATION_SELECTOR = `video, ${PLAYER_DISCOVERY_SELECTORS.join(", ")}`;
+    const PLAYER_MUTATION_SELECTOR = `video, :is(${PLAYER_DISCOVERY_SELECTORS.join(", ")}):not(.cheese-spanner-player-tooltip)`;
     const EXTENSION_PREVIEW_VIDEO_SELECTOR =
         "[data-bcfp-player-mount], .bcfp-player, [data-bcfp-tooltip], [data-bcmv-video]";
     // MAIN world라 content.js를 쓸 수 없어 같은 이름·같은 문자열 사본을 둔다(release-safety 테스트가 일치 확인).
@@ -408,6 +408,17 @@
         urlStartSeekSeq += 1;
     }
 
+    function canCorrectVodPosition(video) {
+        // 로드 전 currentTime 쓰기는 새 소스의 기본 시작점이 되어 네이티브 첫 탐색을 막을 수 있어요.
+        return (
+            video instanceof HTMLVideoElement &&
+            video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+            !video.seeking &&
+            !isStaleRouteMedia(video) &&
+            !isNativeAdBreakActive(video)
+        );
+    }
+
     function enforceUrlStartSeek(targetSeconds, seq, startedAt) {
         const state = activeUrlStartSeek;
         if (!state || state.seq !== seq || seq !== urlStartSeekSeq || !isVodRoute()) return;
@@ -417,7 +428,7 @@
         }
 
         const video = getMainVideo();
-        if (!(video instanceof HTMLVideoElement)) return;
+        if (!canCorrectVodPosition(video)) return;
         if (Number.isFinite(video.duration) && video.duration > 0 && targetSeconds > video.duration + 1) {
             finishUrlStartSeek(seq);
             return;
@@ -427,7 +438,7 @@
         const now = performance.now();
         if (isUrlStartSeekSatisfied(video, currentTime, targetSeconds, startedAt)) {
             state.satisfiedAt = state.satisfiedAt || now;
-            if (!video.seeking && now - state.satisfiedAt >= URL_START_SEEK_STABLE_MS) {
+            if (now - state.satisfiedAt >= URL_START_SEEK_STABLE_MS) {
                 finishUrlStartSeek(seq);
             }
             return;
@@ -483,7 +494,7 @@
         }
 
         const video = getMainVideo();
-        if (!(video instanceof HTMLVideoElement)) return;
+        if (!canCorrectVodPosition(video)) return;
         if (Number.isFinite(video.duration) && video.duration > 0 && targetSeconds > video.duration + 1) return;
 
         const currentTime = Number(video.currentTime);
@@ -1091,11 +1102,11 @@
 
     // content.js isNativeAdBreakActive의 MAIN world 사본: 라이브 프리롤 wrapper 마운트, 미드롤 wrapper 표시,
     // 다시보기 본영상 pzp 루트의 pzp-pc--adbreak 중.
-    function isNativeAdBreakActive() {
+    function isNativeAdBreakActive(video = null) {
         if (document.getElementById("preAdPlayerWrapper")) return true;
         const mid = document.getElementById("midAdPlayerWrapper");
         if (mid instanceof HTMLElement && getComputedStyle(mid).display !== "none") return true;
-        const root = getMainVideo()?.closest(".pzp-pc");
+        const root = (video || getMainVideo())?.closest(".pzp-pc");
         return Boolean(root && (root.matches(".pzp-pc--adbreak") || root.querySelector(".pzp-pc--adbreak")));
     }
 
@@ -2704,12 +2715,24 @@
         if (pageObserver || !document.documentElement) return;
 
         pageObserver = new MutationObserver((mutations) => {
-            if (liveQualityBinding && !isCurrentLiveQualityBinding(liveQualityBinding)) detachLiveQualityBinding();
             if (!isPlaybackRoute()) {
+                detachLiveQualityBinding();
                 clearPageAutoApply();
                 return;
             }
-            if (mutations.some(mutationCouldAffectPlayer)) startPageAutoApply(TRACK_RECOVERY_WINDOW_MS);
+            const playerChanged = mutations.some(mutationCouldAffectPlayer);
+            const binding = liveQualityBinding;
+            // A detached player must be released even for removal-only mutations. Keep full ownership
+            // checks on player changes and immediately before native actions, not on every chat row.
+            if (
+                binding &&
+                (binding.route !== location.pathname ||
+                    !binding.host.isConnected ||
+                    !binding.host.contains(binding.video) ||
+                    (playerChanged && !isCurrentLiveQualityBinding(binding)))
+            )
+                detachLiveQualityBinding();
+            if (playerChanged) startPageAutoApply(TRACK_RECOVERY_WINDOW_MS);
         });
 
         pageObserver.observe(document.documentElement, {

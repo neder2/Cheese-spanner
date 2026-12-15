@@ -27,21 +27,9 @@
     const VOD_CHAT_LOG_SELECTOR = "aside#vod-aside [role='log']";
     const MESSAGE_CONTAINER_SELECTOR = "[class*='chatting_message'], [class*='chat-message']";
     const USER_HASH_RE = /^[A-Za-z0-9_-]{1,128}$/;
-    // 채팅 행은 가상 목록에서 재사용돼요. 같은 노드에 다른 메시지가 들어오는 신호를 받아 다시 비교해요.
-    const OBSERVED_ATTRIBUTES = [
-        "data-chat-id",
-        "data-message-id",
-        "data-id",
-        "data-key",
-        "data-index",
-        "data-virtual-key",
-        "data-virtual-index",
-        "data-row-key",
-        "data-row-index",
-        "data-item-key",
-        "data-item-index",
-        "aria-posinset",
-    ];
+    const OBSERVED_ATTRIBUTES = ["class", ...root.utils.CHAT_ROW_REUSE_ATTRIBUTES];
+    const MARKER_SELECTOR = `[${OWN_ATTR}], [${SOURCE_USER_ATTR}]`;
+    const CANDIDATE_SELECTOR = `${MESSAGE_CONTAINER_SELECTOR}, ${MARKER_SELECTOR}`;
 
     let enabled = false;
     let userId = "";
@@ -55,8 +43,14 @@
     }
 
     function syncContainer(container) {
-        if (!userId) {
+        // A group and its message can both match the selector. A group must not inherit a child's author.
+        if (
+            !userId ||
+            !container.matches(MESSAGE_CONTAINER_SELECTOR) ||
+            container.querySelector(MESSAGE_CONTAINER_SELECTOR)
+        ) {
             container.removeAttribute(OWN_ATTR);
+            container.removeAttribute(SOURCE_USER_ATTR);
             return;
         }
         container.dispatchEvent(new Event(USER_REQUEST_EVENT, { bubbles: true }));
@@ -71,22 +65,28 @@
     function collect(node, chatLog, containers, { descendants = true } = {}) {
         const element = node instanceof Element ? node : node?.parentElement;
         if (!(element instanceof Element) || !chatLog.contains(element)) return;
-        const closest = element.closest(MESSAGE_CONTAINER_SELECTOR);
+        const closest = element.closest(CANDIDATE_SELECTOR);
         if (closest && chatLog.contains(closest)) containers.add(closest);
         if (!descendants) return;
-        for (const container of element.querySelectorAll(MESSAGE_CONTAINER_SELECTOR)) containers.add(container);
+        for (const container of element.querySelectorAll(CANDIDATE_SELECTOR)) containers.add(container);
     }
 
     function syncAll(chatLog = getChatLog()) {
         if (!(chatLog instanceof Element)) return;
-        for (const container of chatLog.querySelectorAll(MESSAGE_CONTAINER_SELECTOR)) syncContainer(container);
+        for (const container of chatLog.querySelectorAll(CANDIDATE_SELECTOR)) syncContainer(container);
     }
 
-    function handleMutations(mutations) {
-        const chatLog = getChatLog();
-        if (!(chatLog instanceof Element)) return;
+    function handleMutations(mutations, chatLog) {
+        if (!isVodRoute()) return;
         const containers = new Set();
         for (const mutation of mutations) {
+            if (mutation.attributeName === "class") {
+                if (mutation.target.matches(CANDIDATE_SELECTOR) && chatLog.contains(mutation.target)) {
+                    containers.add(mutation.target);
+                    collect(mutation.target.parentElement, chatLog, containers, { descendants: false });
+                }
+                continue;
+            }
             collect(mutation.target, chatLog, containers, { descendants: mutation.type === "attributes" });
             if (mutation.type === "childList") {
                 for (const node of mutation.addedNodes) collect(node, chatLog, containers);
@@ -95,8 +95,8 @@
         for (const container of containers) syncContainer(container);
     }
 
-    function clearMarkers() {
-        for (const container of document.querySelectorAll(`[${OWN_ATTR}], [${SOURCE_USER_ATTR}]`)) {
+    function clearMarkers(root = document) {
+        for (const container of root.querySelectorAll(MARKER_SELECTOR)) {
             container.removeAttribute(OWN_ATTR);
             container.removeAttribute(SOURCE_USER_ATTR);
         }
@@ -146,7 +146,9 @@
         stopRoute();
         if (!enabled || !isVodRoute()) return;
         observer = createMutationObserverSync({
-            target: getChatLog,
+            target: VOD_CHAT_LOG_SELECTOR,
+            targetAttributeFilter: ["role", "id"],
+            onTargetLost: clearMarkers,
             options: {
                 childList: true,
                 subtree: true,

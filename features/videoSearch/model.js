@@ -37,6 +37,7 @@
                     commentTexts: [],
                     commentNorm: "",
                     commentFetched: v.commentActive === false,
+                    commentLimitReached: false,
                     commentLoading: false,
                     commentError: null,
                 };

@@ -28,6 +28,64 @@
     const initialRoute = routeKey(location.pathname);
     let loads = new WeakMap();
     const schedule = u.createThrottledDomSync(sync, 120);
+    const candidateClasses = [
+        "chzzk_player",
+        "type_live",
+        "type_vod",
+        "miniplayer",
+        "pip_mode",
+        "pzp-pc",
+        "pzp-pc__bottom-buttons-right",
+        "webplayer-internal-video",
+        "bcfp-player",
+    ];
+    const eligibility = new MutationObserver((records) => {
+        const changed = records.some(({ target, attributeName, oldValue }) => {
+            if (attributeName !== "class") return oldValue !== target.getAttribute(attributeName);
+            const before = (oldValue || "").split(/\s+/);
+            return candidateClasses.some((token) => before.includes(token) !== target.classList.contains(token));
+        });
+        if (changed) schedule();
+    });
+
+    function watchEligibility(key) {
+        eligibility.disconnect();
+        if (!key) return;
+        // Watch the native player subtree, but only the ancestor path outside it. A retained
+        // video can lose both container classes before it becomes the main player again.
+        const hosts = ".chzzk_player, #player_layout, #live_player_layout";
+        const attributes = {
+            attributeFilter: [
+                "class",
+                "id",
+                "data-role",
+                "data-bcfp-player-mount",
+                "data-bcfp-tooltip",
+                "data-bcmv-video",
+            ],
+            attributeOldValue: true,
+        };
+        const watched = new Set();
+        for (const candidate of document.querySelectorAll(`${hosts}, .pzp-pc, video`)) {
+            const host = candidate.matches(hosts);
+            if (!host && candidate.closest(hosts)) continue;
+            if (
+                candidate instanceof HTMLVideoElement &&
+                !candidate.matches(MEDIA) &&
+                candidate !== binding?.video &&
+                !loads.has(candidate)
+            )
+                continue;
+            for (
+                let node = candidate;
+                node && node !== document.body && !watched.has(node);
+                node = node.parentElement
+            ) {
+                eligibility.observe(node, host && node === candidate ? { ...attributes, subtree: true } : attributes);
+                watched.add(node);
+            }
+        }
+    }
 
     function clearStatus() {
         clearTimeout(statusTimer);
@@ -125,8 +183,8 @@
     // load and its first decoded frame under the same route and player rather than adopting it on click.
     function onMedia(event) {
         const video = event.target;
-        if (!event.isTrusted || !(video instanceof HTMLVideoElement) || !video.matches(MEDIA)) return;
-        if (hidden || !options.videoScreenshotEnabled) {
+        if (!event.isTrusted || !(video instanceof HTMLVideoElement)) return;
+        if (hidden || !options.videoScreenshotEnabled || !video.matches(MEDIA)) {
             loads.delete(video);
             if (suspendedFrame?.video === video) suspendedFrame = null;
             return;
@@ -163,6 +221,7 @@
         }
         if (!claimSourceForRoute(video, key)) return;
         loads.set(video, { ...load, src, stream, ready: true });
+        if (binding?.video !== video && observer) schedule();
     }
 
     function hasOwnedFrame(target) {
@@ -190,6 +249,7 @@
     function sync() {
         const path = location.pathname;
         const key = routeKey(path);
+        watchEligibility(key);
         const video = nativeVideo(key);
         markUnobservedSource(video);
         const player = video?.closest(".pzp-pc");
@@ -204,6 +264,7 @@
             return;
         unmount(key);
         if (!controls) return;
+        u.removeClonedPlayerControls(controls, ID);
         const button = document.createElement("button");
         button.id = ID;
         button.type = "button";
@@ -402,13 +463,16 @@
             observer = u.createMutationObserverSync({
                 target: () => document.body,
                 options: { subtree: true, childList: true },
-                shouldSchedule: (rows) => rows.some((r) => u.mutationMatchesSelector(r, `video, ${CONTROLS}`)),
+                shouldSchedule: (rows) =>
+                    (binding && !binding.button.isConnected) ||
+                    rows.some((r) => u.mutationMatchesSelector(r, `video, .chzzk_player, .pzp-pc, ${CONTROLS}`)),
                 schedule,
             });
             stopRoutes = u.startPageChangeDetection(sync);
             sync();
         } else if (observer) {
             observer.disconnectAll();
+            eligibility.disconnect();
             observer = null;
             stopRoutes();
             stopRoutes = null;

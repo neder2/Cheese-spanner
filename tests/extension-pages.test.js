@@ -296,6 +296,65 @@ test("createMutationObserverSync re-resolves a function target after it is detac
     observer.disconnect();
 });
 
+test("a selector observer follows roles without polling for each message and cancels a pending handoff", async (t) => {
+    const dom = createPageDom(
+        '<!doctype html><body><aside><div role="log"></div><div></div></aside></body>',
+        "https://chzzk.naver.com/",
+        createFakeChrome()
+    );
+    evalContentScripts(dom);
+    const { CheeseSpanner, document } = dom.window;
+    const [first, next] = document.querySelectorAll("aside > div");
+    const timers = new Set();
+    const timeout = dom.window.setTimeout.bind(dom.window);
+    const cancel = dom.window.clearTimeout.bind(dom.window);
+    dom.window.setTimeout = (callback, ms, ...args) => {
+        const timer = timeout(() => {
+            timers.delete(timer);
+            callback(...args);
+        }, ms);
+        timers.add(timer);
+        return timer;
+    };
+    dom.window.clearTimeout = (timer) => {
+        timers.delete(timer);
+        cancel(timer);
+    };
+    const observed = [];
+    const lost = [];
+    const received = [];
+    t.after(() => dom.window.close());
+    const observer = CheeseSpanner.utils.createMutationObserverSync({
+        target: "aside [role=log]",
+        targetAttributeFilter: ["role"],
+        onObserved: (_observer, node) => observed.push(node),
+        onTargetLost: (node) => lost.push(node),
+        onMutations: (_mutations, node) => received.push(node),
+    });
+    first.append(document.createElement("button"));
+    first.firstChild.setAttribute("role", "button");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(timers.size, 0);
+    first.removeAttribute("role");
+    first.append("no longer chat");
+    next.setAttribute("role", "log");
+    await waitForCondition(() => observed.length === 2);
+    assert.deepEqual(observed, [first, next]);
+    assert.deepEqual(lost, [first]);
+    next.append("new chat");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(received, [first, next]);
+    const deferred = CheeseSpanner.utils.createMutationObserverSync({ target: () => next });
+    next.remove();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(lost, [first, next]);
+    assert.equal(timers.size, 1);
+    deferred.disconnectAll();
+    assert.equal(timers.size, 0);
+    observer.disconnectAll();
+    assert.deepEqual(lost, [first, next]);
+});
+
 test("startPageChangeDetection detects pushState without a DOM mutation through the page route bridge", async () => {
     const dom = createPageDom("<!doctype html><body></body>", "https://chzzk.naver.com/", createFakeChrome());
     evalRepoScript(dom, "features", "routeBridgePage.js");
@@ -3224,11 +3283,29 @@ test("volume wheel keeps muted playback unchanged outside actual volume controls
 });
 
 test("audio compressor button yields to an existing external cheese-knife compressor", async () => {
-    const { dom, document } = createAudioCompressorFixture({ withExternalCompressor: true });
-
+    const { dom, document, chrome } = createAudioCompressorFixture({ withExternalCompressor: true });
+    const external = document.querySelector(".knife-comp");
+    const button = () => document.getElementById("cheese-spanner-audio-compressor");
+    let reply;
+    const send = chrome.runtime.sendMessage;
+    chrome.runtime.sendMessage = (message, callback) => {
+        if (message.type === "cheese-spanner:audio-compressor-state" && message.kind === "get") {
+            reply = callback;
+            return;
+        }
+        return send(message, callback);
+    };
     await loadAudioCompressorFeature(dom);
-
-    assert.equal(document.getElementById("cheese-spanner-audio-compressor"), null);
+    // Absence alone could pass before the tab state arrived and leave a pending restore after close.
+    await waitForCondition(() => reply);
+    assert.equal(button(), null);
+    reply({ ok: true, state: { active: false, volume: 1 } });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(button(), null);
+    external.remove();
+    await waitForCondition(button);
+    document.body.append(external);
+    await waitForCondition(() => !button());
 });
 
 test("audio compressor has its own control after the native volume control", async () => {
@@ -6250,7 +6327,7 @@ test("VOD skip control follows the adjacent native time fade through control upd
     assert.equal(dom.window.getComputedStyle(pill).opacity, "0");
 });
 
-test("live fast-forward button seeks to the buffered live edge", async () => {
+test("live fast-forward button seeks to the buffered live edge", async (t) => {
     const chrome = createFakeChrome({
         sync: {
             skipLivePauseResumeEnabled: false,
@@ -6271,6 +6348,7 @@ test("live fast-forward button seeks to the buffered live edge", async () => {
     );
     const { document } = dom.window;
     const video = document.getElementById("video");
+    video.play = t.mock.fn(async () => {});
     const controls = document.getElementById("controls");
     const play = document.getElementById("play");
     document.body.classList.add("pzp-pc");
@@ -6347,6 +6425,7 @@ test("live fast-forward button seeks to the buffered live edge", async () => {
         button.click();
 
         assert.equal(video.currentTime, 42);
+        assert.equal(video.play.mock.callCount(), 1);
     } finally {
         for (const listener of chrome.testState.storageChangeListeners) {
             listener({ skipControlEnabled: { newValue: false } }, "sync");
@@ -6356,7 +6435,7 @@ test("live fast-forward button seeks to the buffered live edge", async () => {
     }
 });
 
-test("live fast-forward button jumps to the seekable live edge on a time-machine channel", async () => {
+test("live fast-forward button jumps to the seekable live edge on a time-machine channel", async (t) => {
     const chrome = createFakeChrome({
         sync: {
             skipLivePauseResumeEnabled: false,
@@ -6377,6 +6456,7 @@ test("live fast-forward button jumps to the seekable live edge on a time-machine
     );
     const { document } = dom.window;
     const video = document.getElementById("video");
+    video.play = t.mock.fn(async () => {});
     const controls = document.getElementById("controls");
     const play = document.getElementById("play");
 
@@ -6430,6 +6510,7 @@ test("live fast-forward button jumps to the seekable live edge on a time-machine
         button.click();
 
         assert.equal(video.currentTime, 200);
+        assert.equal(video.play.mock.callCount(), 1);
     } finally {
         for (const listener of chrome.testState.storageChangeListeners) {
             listener({ skipControlEnabled: { newValue: false } }, "sync");
@@ -7397,6 +7478,83 @@ test("volume tooltip covers main volume controls while staying anchored to the s
     const secondaryWheel = new dom.window.WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -100 });
     document.getElementById("secondary-volume").dispatchEvent(secondaryWheel);
     assert.equal(secondaryWheel.defaultPrevented, false);
+});
+
+test("one speaker hover shows the percentage when the slider opens, but stale expansion must not reopen it", async (t) => {
+    const { dom, document, hover, tooltip, video, chrome } = await createVolumeTooltipPage(t);
+    const slider = document.getElementById("slider");
+    const rect = slider.getBoundingClientRect;
+    let width = 0;
+    slider.getBoundingClientRect = () => ({ ...rect(), width, right: 200 + width });
+    const watching = new Set();
+    let deliver;
+    let subscriptions = 0;
+    dom.window.ResizeObserver = class {
+        constructor(callback) {
+            deliver = callback;
+            subscriptions++;
+        }
+        observe(target) {
+            watching.add(target);
+        }
+        disconnect() {
+            watching.clear();
+        }
+    };
+    video.volume = 0.98;
+    hover("speaker");
+    assert.equal(tooltip(), null);
+    hover("speaker-icon");
+    assert.equal(subscriptions, 1, "the same expanding slider needs only one size observation");
+    assert.deepEqual([...watching], [slider]);
+    deliver();
+    assert.equal(tooltip(), null);
+    width = 8;
+    deliver();
+    assert.equal(tooltip().textContent, "98%");
+    assert.equal(tooltip().style.left, "240px");
+    assert.equal(watching.size, 0);
+    hover("unrelated");
+    for (const leave of [
+        () => hover("unrelated"),
+        () => changePlayerDisplayOptions(chrome, { volumeTooltipEnabled: false }),
+        () => video.remove(),
+    ]) {
+        changePlayerDisplayOptions(chrome, { volumeTooltipEnabled: true });
+        width = 0;
+        hover("speaker-icon");
+        assert.equal(watching.size, 1);
+        leave();
+        await waitForAsyncCallbacks();
+        width = 72;
+        deliver();
+        assert.equal(tooltip(), null);
+        assert.equal(watching.size, 0);
+    }
+});
+
+test("stationary volume percentage leaves with its native controls and ignores unrelated player classes", async (t) => {
+    const { document, hover, tooltip } = await createVolumeTooltipPage(t, "/video/123");
+    const player = document.querySelector(".pzp-pc");
+    player.classList.add("pzp-pc--controls");
+    hover("speaker");
+    assert.ok(tooltip());
+    player.classList.add("pzp-pc--muted");
+    await waitForAsyncCallbacks();
+    assert.ok(tooltip());
+    player.classList.remove("pzp-pc--controls");
+    await waitForAsyncCallbacks();
+    assert.equal(tooltip(), null);
+    player.classList.add("pzp-pc--controls");
+    hover("speaker");
+    assert.ok(tooltip());
+    const next = player.cloneNode(false);
+    player.after(next);
+    next.append(document.getElementById("main-video"), document.getElementById("volume-area"));
+    await waitForAsyncCallbacks();
+    next.classList.remove("pzp-pc--controls");
+    await waitForAsyncCallbacks();
+    assert.equal(tooltip(), null, "a reused volume control must not keep observing the abandoned player");
 });
 
 test("volume percentage stays fixed as the volume bar expands", async (t) => {

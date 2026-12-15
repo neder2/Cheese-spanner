@@ -993,34 +993,46 @@
         walk(rows);
     }
 
-    function parseChzzkCommentPage(content, { offset = 0, pageSize = 10 } = {}) {
+    function parseCommentOffset(value) {
+        const number = typeof value === "string" && /^\d+$/.test(value) ? Number(value) : value;
+        return Number.isSafeInteger(number) && number >= 0 ? number : null;
+    }
+
+    function parseChzzkCommentPage(content, { offset = 0, pageSize = 10, visitedOffsets } = {}) {
         validateChzzkCommentResponse(content);
         const comments = isCommentListOmitted(content) ? { data: [] } : content.comments;
         const rows = [...comments.data];
-        const normalizedOffset = Number.isFinite(Number(offset)) ? Math.max(0, Math.trunc(offset)) : 0;
+        const normalizedOffset = parseCommentOffset(offset);
+        if (normalizedOffset === null) throw new Error("댓글 조회 위치 확인 불가.");
         const bestRows = normalizedOffset === 0 && Array.isArray(content.bestComments) ? [...content.bestComments] : [];
         const normalizedPageSize = Number.isFinite(Number(pageSize)) ? Math.max(1, Math.trunc(pageSize)) : 10;
         const totalCountValue = Number(comments.totalCount ?? comments.commentCount);
         const totalCount = Number.isFinite(totalCountValue) && totalCountValue >= 0 ? totalCountValue : null;
         const page = comments.page;
-        const next = Number(page?.next);
-        let hasMore;
-        let nextOffset;
+        let nextOffset = normalizedOffset + rows.length;
+        let hasMore = rows.length >= normalizedPageSize;
+        let paginationError = "";
 
+        // 인기순·최신순의 다음 위치는 앞쪽 숫자로도 이동해요. 빠진 필드에만 행 수를 더하는 대체 계산을 써요.
         if (page && Object.hasOwn(page, "next")) {
-            hasMore = Number.isFinite(next) && next > normalizedOffset;
-            nextOffset = hasMore ? next : normalizedOffset + rows.length;
-        } else {
-            nextOffset = normalizedOffset + rows.length;
-            hasMore = rows.length >= normalizedPageSize;
+            nextOffset = page.next === null ? 0 : parseCommentOffset(page.next);
+            hasMore = rows.length > 0 && nextOffset !== 0;
         }
-        if (!rows.length) hasMore = false;
+        if (
+            hasMore &&
+            (!Number.isSafeInteger(nextOffset) || nextOffset === normalizedOffset || visitedOffsets?.has(nextOffset))
+        ) {
+            paginationError = "댓글 다음 페이지 확인 불가.";
+            hasMore = false;
+            nextOffset = normalizedOffset;
+        }
 
         return {
             bestRows,
             commentActive: content.commentActive !== false,
             hasMore,
             nextOffset,
+            paginationError,
             rows,
             totalCount,
         };
@@ -1037,11 +1049,13 @@
     } = {}) {
         const normalizedObjectId = compactSpaces(objectId);
         if (!normalizedObjectId) throw new Error("댓글 대상 없음.");
+        const normalizedOffset = parseCommentOffset(offset);
+        if (normalizedOffset === null) throw new Error("댓글 조회 위치 확인 불가.");
 
         const deviceId = await getCommentDeviceId();
         const params = new URLSearchParams({
             limit: String(Math.max(1, Math.trunc(Number(limit) || 10))),
-            offset: String(Math.max(0, Math.trunc(Number(offset) || 0))),
+            offset: String(normalizedOffset),
             orderType: compactSpaces(orderType) || "ASC",
         });
         if (originalLoungeId) params.set("originalLoungeId", compactSpaces(originalLoungeId));

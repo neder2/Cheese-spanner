@@ -560,6 +560,53 @@ test("a manual live choice after the entry apply survives later track and player
     assert.deepEqual(p.selections, ["muxed-1080"]);
 });
 
+test("volume tooltip changes do not restart live quality in either world, while a simultaneous player change does", async (t) => {
+    const f = fixture(t);
+    const setOptions = await f.loadIsolated();
+    await drainBothWorlds(f);
+    const { document } = f.w;
+    const records = [];
+    const observer = new f.w.MutationObserver((entries) => records.push(...entries));
+    observer.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["data-cheese-spanner-auto-quality-status", "data-cheese-spanner-auto-quality-request"],
+    });
+    t.after(() => observer.disconnect());
+    const tip = f.w.CheeseSpanner.utils.createPlayerTooltip("98%");
+    tip.id = "cheese-spanner-volume-tooltip";
+    const query = document.querySelectorAll.bind(document);
+    let videoScans = 0;
+    document.querySelectorAll = (selector) => {
+        if (selector === "video") videoScans++;
+        return query(selector);
+    };
+    const log = document.createElement("aside");
+    log.setAttribute("role", "log");
+    document.body.append(log);
+    for (let index = 0; index < 14; index++) {
+        log.append(document.createElement("button"));
+        await flush();
+    }
+    document.body.append(tip);
+    await drainBothWorlds(f);
+    tip.remove();
+    await drainBothWorlds(f);
+    assert.equal(records.length, 0);
+    setOptions({ optionsTheme: "dark" });
+    await drainBothWorlds(f);
+    assert.equal(records.length, 0, "unrelated preferences must not trigger playback work");
+    assert.equal(videoScans, 0, "a stable binding must not scan all videos on each chat update");
+
+    f.initial.host.remove();
+    document.body.append(tip);
+    const replacement = f.mount();
+    await drainBothWorlds(f);
+    assert.ok(records.some((entry) => entry.attributeName.endsWith("-request")));
+    assert.ok(records.some((entry) => entry.attributeName.endsWith("-status")));
+    assert.deepEqual(replacement.selections, ["muxed-1080"]);
+    assert.ok(videoScans > 0);
+});
+
 test("player mutations during the first-playback wait still lead to one entry apply", async (t) => {
     const f = fixture(t, { started: false, paused: true, readyState: 0 }),
         p = f.initial;

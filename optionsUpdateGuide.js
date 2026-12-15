@@ -2,6 +2,8 @@
 (() => {
     "use strict";
     const button = document.getElementById("updateGuideReplay");
+    const route = document.getElementById("updateGuideRoute");
+    const actions = document.getElementById("updateGuideActions");
     const status = document.getElementById("updateGuideStatus");
     const catalog = globalThis.CheeseSpannerUpdateGuide;
     if (!button || !catalog || button.dataset.bcugBound) return;
@@ -30,6 +32,25 @@
     function showStatus(message) {
         if (!closed) status.textContent = message;
     }
+    // A standalone settings tab cannot send a replay request to a different tab.
+    async function showReplayControl() {
+        const tabs = globalThis.chrome?.tabs;
+        try {
+            if (tabs?.getCurrent && tabs.query && tabs.sendMessage) {
+                const ownTab = await call((done) => tabs.getCurrent(done));
+                if (closed) return;
+                if (!ownTab) {
+                    actions.hidden = false;
+                    button.disabled = false;
+                    return;
+                }
+            }
+        } catch (_) {
+            // If the context is unavailable, keep the instructions and never guess an active tab.
+        }
+        if (!closed) route.hidden = false;
+    }
+    void showReplayControl();
     function chzzkTab(tab) {
         if (!Number.isInteger(tab?.id) || tab.id < 0) return false;
         try {
@@ -40,22 +61,11 @@
         }
     }
     button.addEventListener("click", async () => {
-        if (busy || closed) return;
+        if (busy || closed || actions.hidden) return;
         busy = true;
         button.disabled = true;
         showStatus("치지직 화면에서 안내 여는 중");
         try {
-            // Only an action popup has no owning tab. A normal options tab never selects another tab.
-            if (!globalThis.chrome?.tabs?.getCurrent || !chrome.tabs.query || !chrome.tabs.sendMessage) {
-                showStatus("치지직 탭에서 확장 아이콘을 열고 다시 시도");
-                return;
-            }
-            const ownTab = await call((done) => chrome.tabs.getCurrent(done));
-            if (closed) return;
-            if (ownTab) {
-                showStatus("치지직 탭에서 확장 아이콘을 열고 다시 시도");
-                return;
-            }
             const tabs = await call((done) => chrome.tabs.query({ active: true, currentWindow: true }, done));
             if (closed) return;
             const tab = Array.isArray(tabs) && tabs.length === 1 ? tabs[0] : null;

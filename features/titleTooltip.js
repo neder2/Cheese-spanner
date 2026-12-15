@@ -188,7 +188,22 @@
         activeTitleEl = titleEl;
         titleEl.setAttribute(ACTIVE_ATTR, "1");
         titleObserver?.disconnect();
-        titleObserver = new MutationObserver(handleTitleChange);
+        titleObserver = new MutationObserver((records) => {
+            if (!titleEl.isConnected) {
+                hideTooltip();
+                return;
+            }
+            // A title update and a move to another list can arrive in either order in the same batch.
+            let changed = false;
+            for (const record of records) {
+                if (Array.from(record.removedNodes).some((node) => node.contains(titleEl))) {
+                    hideTooltip();
+                    return;
+                }
+                if (record.type !== "childList" || titleEl.contains(record.target)) changed = true;
+            }
+            if (changed) handleTitleChange();
+        });
         titleObserver.observe(titleEl, {
             childList: true,
             characterData: true,
@@ -196,9 +211,15 @@
             attributes: true,
             attributeFilter: ["aria-label", "aria-hidden", "class", "hidden", "href", "style", "title"],
         });
+        // A removed card or whole grid does not receive pointerout. Watch only its direct ancestry.
         const parentLink = titleEl.parentElement?.closest("a");
-        if (parentLink) {
-            titleObserver.observe(parentLink, { attributes: true, attributeFilter: ["aria-label", "href", "title"] });
+        for (let parent = titleEl.parentElement; parent; parent = parent.parentElement) {
+            titleObserver.observe(
+                parent,
+                parent === parentLink
+                    ? { childList: true, attributes: true, attributeFilter: ["aria-label", "href", "title"] }
+                    : { childList: true }
+            );
         }
         positionTooltip(titleEl);
         tip.setAttribute("data-show", "1");
@@ -206,6 +227,7 @@
 
     function hideTooltip() {
         clearOpenTimer();
+        cancelScheduledTooltipPosition();
         titleObserver?.disconnect();
         titleObserver = null;
         refreshTitle = false;

@@ -1175,7 +1175,7 @@
             { preserveAcrossEmptyScan = false, ordered = false } = {}
         ) {
             const addedRoots = Array.from(addedNodes || []);
-            if (!addedRoots.length) return;
+            if (!addedRoots.length && root) return;
 
             // 한 번의 재마운트(제거·추가 또는 root 교체)에서 나온 후보 묶음이에요. 행 순서 대기와 앞선 후보 정리는
             // 같은 묶음 안에서만 비교해요. 비운 목록은 행을 하나씩 지워 제거 레코드가 여러 개(호출도 여러 번)로
@@ -1237,17 +1237,18 @@
 
         function adoptObservedChatRoot(node) {
             const rootChanged = chatRoot !== node;
+            // 새 목록이 늦게 붙으면 그동안 root와 addedRoots를 비운 후보만 유지한다.
+            const detachedBindings = !chatRoot && node ? pendingModeratorRemounts : [];
             if (rootChanged) {
                 clearOriginalMessages();
                 clearModeratorTransitions();
                 clearModeratorTransitionOwnerships();
                 pendingModeratorRemounts = [];
             }
-            const detachedBindings = [];
             // 밀려난 기록도 원본 행 binding을 유지하므로 오래된 순서대로 함께 후보로 넘겨요.
             for (const message of [...evictedModeratorMessages, ...moderatorMessages]) {
                 for (const row of message.nodes) {
-                    if (!node.contains(row)) {
+                    if (!node?.contains(row)) {
                         const binding = detachModeratorRowBinding(row);
                         if (binding && !message.nodes.size) detachedBindings.push(binding);
                         continue;
@@ -1268,7 +1269,7 @@
             // 첫 hydration에서 안정화를 기다리는 행(과 그 뒤에서 순서를 기다리는 행)이 맡은
             // 후보만 그 행의 transition과 함께 최종 확인까지 남고, 취소 때 함께 사라진다.
             if (rootChanged && detachedBindings.length) {
-                queueModeratorRemounts(detachedBindings, [node], node, {
+                queueModeratorRemounts(detachedBindings, node ? [node] : [], node, {
                     preserveAcrossEmptyScan: true,
                 });
             }
@@ -1356,6 +1357,7 @@
             maxModeratorMessages = Number.isFinite(maximum) && maximum > 0 ? maximum : DEFAULT_MAX_MODERATOR_MESSAGES;
             trimModeratorMessages();
             if (!moderatorEnabled) {
+                pendingModeratorRemounts = [];
                 nativeObservationOrders.clear();
                 rowObservationOrders = new WeakMap();
                 clearModeratorTransitions();

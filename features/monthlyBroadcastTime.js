@@ -280,10 +280,7 @@
   top:100%;
   height:10px;
 }
-#${WIDGET_ID}:hover::after,
-#${WIDGET_ID}:focus::after,
-#${WIDGET_ID}:focus-within::after,
-#${WIDGET_ID}[data-open="1"]::after{
+#${WIDGET_ID}[aria-expanded="true"]::after{
   display:block;
 }
 #${WIDGET_ID} .bcmb-icon{
@@ -341,10 +338,7 @@
   z-index:var(--bct-z-popover);
   cursor:default;
 }
-#${WIDGET_ID}:hover .bcmb-calendar,
-#${WIDGET_ID}:focus .bcmb-calendar,
-#${WIDGET_ID}:focus-within .bcmb-calendar,
-#${WIDGET_ID}[data-open="1"] .bcmb-calendar{
+#${WIDGET_ID} .bcmb-calendar:not([hidden]){
   display:block;
 }
 #${WIDGET_ID} .bcmb-calendar-head{
@@ -634,9 +628,6 @@ ${CALENDAR_LEVELS.map(
 #${WIDGET_ID}[data-state="loading"] .bcmb-icon svg{
   animation:bcmb-spin 0.8s linear infinite;
 }
-#${WIDGET_ID}[data-state="loading"]:not([data-open="1"]):not(:hover):not(:focus):not(:focus-within) .bcmb-calendar{
-  display:none !important;
-}
 #${WIDGET_ID}[data-calendar-disabled="1"] .bcmb-calendar{
   display:none !important;
 }
@@ -679,7 +670,7 @@ ${CALENDAR_LEVELS.map(
   <span class="bcmb-value">계산 중</span>
   <span class="bcmb-meta">다시보기 기준</span>
 </span>
-<span class="bcmb-calendar" aria-hidden="true">
+<span class="bcmb-calendar" aria-hidden="true" hidden>
   <span class="bcmb-calendar-head">
     <button type="button" class="bcmb-nav" data-bcmb-nav="-1" aria-label="이전 달"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M15 18l-6-6 6-6"/></svg></button>
     <span class="bcmb-calendar-title">
@@ -766,15 +757,27 @@ ${CALENDAR_LEVELS.map(
                 setCalendarOpen(widget, widget.getAttribute("data-open") !== "1");
                 return;
             }
-            if (event.key === "Escape") setCalendarOpen(widget, false);
+            if (event.key === "Escape" && isCalendarInteractionActive(widget)) {
+                event.preventDefault();
+                widget.focus({ preventScroll: true });
+                setCalendarOpen(widget, false);
+            }
         });
 
-        const prepareCalendar = () => {
-            positionCalendar(widget);
-            flushDeferredCalendarRerender(widget);
+        // data-open pins the calendar. A hover or focus preview ends when both leave.
+        const preview = () => {
+            if (isCalendarEnabled() && !isCalendarInteractionActive(widget)) showCalendar(widget, true);
         };
-        widget.addEventListener("mouseenter", prepareCalendar);
-        widget.addEventListener("focusin", prepareCalendar);
+        widget.addEventListener("mouseenter", preview);
+        widget.addEventListener("focusin", preview);
+        widget.addEventListener("mouseleave", () => {
+            if (widget.dataset.open !== "1" && !widget.contains(document.activeElement)) showCalendar(widget, false);
+        });
+        widget.addEventListener("focusout", (event) => {
+            if (widget.dataset.open !== "1" && !widget.contains(event.relatedTarget) && !widget.matches(":hover")) {
+                showCalendar(widget, false);
+            }
+        });
 
         installCalendarCloseListener();
     }
@@ -782,7 +785,7 @@ ${CALENDAR_LEVELS.map(
     function handleCalendarDocumentClick(event) {
         const current = document.getElementById(WIDGET_ID);
         if (!current || current.contains(event.target)) return;
-        if (current.getAttribute("data-open") !== "1") return;
+        if (!isCalendarInteractionActive(current)) return;
         setCalendarOpen(current, false);
     }
 
@@ -801,19 +804,23 @@ ${CALENDAR_LEVELS.map(
     function setCalendarOpen(widget, open) {
         if (!widget) return;
         if (!isCalendarEnabled()) open = false;
-        if (open) positionCalendar(widget);
-        const wasOpen = widget.getAttribute("data-open") === "1";
         widget.setAttribute("data-open", open ? "1" : "0");
+        showCalendar(widget, open);
+    }
+
+    function showCalendar(widget, open) {
+        const wasOpen = isCalendarInteractionActive(widget);
+        if (open) positionCalendar(widget);
         widget.setAttribute("aria-expanded", open ? "true" : "false");
         const calendar = widget.querySelector(".bcmb-calendar");
-        if (calendar) calendar.setAttribute("aria-hidden", open ? "false" : "true");
+        calendar.hidden = !open;
+        calendar.setAttribute("aria-hidden", open ? "false" : "true");
         if (open) flushDeferredCalendarRerender(widget);
-        if (!open && wasOpen) resetCalendarToCurrentMonth(widget);
+        else if (wasOpen) resetCalendarToCurrentMonth(widget);
     }
 
     function isCalendarInteractionActive(widget) {
-        if (!widget) return false;
-        return widget.getAttribute("data-open") === "1" || widget.matches(":hover, :focus, :focus-within");
+        return widget?.getAttribute("aria-expanded") === "true";
     }
 
     function flushDeferredCalendarRerender(widget) {
@@ -827,7 +834,7 @@ ${CALENDAR_LEVELS.map(
 
         const now = getKstParts();
         const selected = getSelectedCalendarMonth(widget);
-        if (selected && selected.year === now.year && selected.month === now.month) return;
+        if (!selected || (selected.year === now.year && selected.month === now.month)) return;
 
         setSelectedCalendarMonth(widget, now.year, now.month);
         cancelCalendarLoad(currentChannelId);
@@ -1519,11 +1526,17 @@ ${CALENDAR_LEVELS.map(
         const loading = widget.querySelector(".bcmb-calendar")?.getAttribute("data-loading") === "1";
         const prev = widget.querySelector('[data-bcmb-nav="-1"]');
         const next = widget.querySelector('[data-bcmb-nav="1"]');
-        if (prev) prev.disabled = loading;
-        if (next) {
-            const shifted = shiftMonth(year, month, 1);
-            next.disabled = loading || isFutureMonth(shifted.year, shifted.month);
+        const shifted = shiftMonth(year, month, 1);
+        const disableNext = loading || isFutureMonth(shifted.year, shifted.month);
+        // 버튼을 먼저 비활성화하면 초점이 본문으로 빠져 달력에서 Escape를 받을 수 없어요.
+        if (
+            isCalendarInteractionActive(widget) &&
+            ((loading && document.activeElement === prev) || (disableNext && document.activeElement === next))
+        ) {
+            widget.focus({ preventScroll: true });
         }
+        if (prev) prev.disabled = loading;
+        if (next) next.disabled = disableNext;
     }
 
     function renderBlankCalendarDays(daysEl, month, status = "조회 중") {

@@ -45,7 +45,7 @@
         list.replaceChildren();
         if (!channels.length) {
             const empty = document.createElement("li");
-            empty.textContent = "등록한 채널 없음";
+            empty.textContent = "등록 채널 없음";
             list.append(empty);
         }
         for (const channel of channels) {
@@ -62,7 +62,7 @@
             actions.className = "live-start-channel-actions";
             for (const [action, text] of [
                 ["notify", "알림"],
-                ["autoOpen", "자동 열기"],
+                ["autoOpen", "자동 탭 열기"],
             ]) {
                 const label = document.createElement("label");
                 const checkbox = document.createElement("input");
@@ -96,7 +96,7 @@
             error ||
             (value?.activeChannels > 0 && value.checkedAt > 0
                 ? `${value.activeChannels}개 채널 확인 · 마지막 확인 ${new Date(value.checkedAt).toLocaleTimeString("ko-KR")}`
-                : "채널을 등록하고 위 옵션을 켠 뒤 ‘옵션 저장’ 선택");
+                : "");
     }
 
     async function updatePermission() {
@@ -218,7 +218,7 @@
             });
             if (disposed) return;
             input.value = "";
-            tell("채널 추가 완료. 위 옵션을 켜고 저장하면 다음 새 방송부터 적용.");
+            tell("채널 등록 완료. 원하는 기능을 켜고 ‘설정 저장’을 누르면 다음 새 방송부터 적용.");
         } catch (error) {
             const detail = String(error?.message || "");
             if (!disposed)
@@ -256,8 +256,8 @@
             if (disposed) return;
             tell(
                 !error && granted
-                    ? "알림 권한 허용 완료. 위 알림 옵션을 켠 뒤 저장."
-                    : "알림 권한 미허용. 자동 열기는 별도 사용 가능.",
+                    ? "알림 권한 허용 완료. 데스크톱 알림을 켠 뒤 ‘설정 저장’ 선택."
+                    : "알림 권한 미허용. 자동 탭 열기는 별도 사용 가능.",
                 Boolean(error) || !granted
             );
             void updatePermission();
@@ -271,7 +271,7 @@
             tell(
                 !error && granted
                     ? "치지직 API 접근 허용 완료. 채널 추가와 방송 확인 가능."
-                    : "치지직 API 접근 미허용. 방송 알림과 자동 열기에 접근 권한 필요.",
+                    : "치지직 API 접근 미허용. 방송 알림과 자동 탭 열기에 접근 권한 필요.",
                 Boolean(error) || !granted
             );
             void updateHostAccess();

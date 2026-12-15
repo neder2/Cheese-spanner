@@ -1010,6 +1010,9 @@ test("most watched with online inclusion fills collapsed list from live followin
     );
     list.insertAdjacentHTML("afterend", '<button aria-label="더보기">더보기</button>');
     // All 7 first channels are live; ids[7] is offline. /followings omits liveInfo, /followings/live provides it.
+    let now = dom.window.Date.now();
+    dom.window.Date.now = () => now;
+    const calls = [];
     const followingRows = ids.map((id, i) => ({
         channelId: id,
         channel: { channelId: id, channelName: "채널 " + i },
@@ -1027,6 +1030,7 @@ test("most watched with online inclusion fills collapsed list from live followin
     dom.window.fetch = async (url) => {
         const p = new URL(url).pathname;
         let content;
+        if (p.includes("/followings")) calls.push(p);
         if (p.endsWith("/followings/live")) content = { followingList: liveRows };
         else if (p.endsWith("/followings"))
             content = { followingList: followingRows, totalCount: followingRows.length };
@@ -1058,6 +1062,34 @@ test("most watched with online inclusion fills collapsed list from live followin
     assert.ok(supplemented);
     assert.equal(supplemented.querySelector("[class*='description']").textContent, "카테고리 6");
     assert.equal(supplemented.querySelector("em").textContent, "1,666");
+
+    const refresh = document.getElementById("followingRefresh");
+    let nativeClicks = 0;
+    refresh.addEventListener("click", () => nativeClicks++);
+    const frame = () => new Promise((resolve) => dom.window.requestAnimationFrame(resolve));
+    assert.equal(calls.length, 2);
+    dispatchClick(dom, refresh);
+    refresh.click();
+    await frame();
+    await frame();
+    assert.equal(nativeClicks, 2);
+    assert.equal(calls.length, 2, "manual and automatic clicks reuse fresh supplemental data");
+    assert.equal(supplemented.isConnected, true);
+    const first = list.querySelector("li:not([data-bcsf-source-row]) a");
+    dispatchClick(dom, refresh);
+    await frame();
+    followingRows[0].streamer.openLive = false;
+    first.href = "/" + ids[0];
+    await waitForCondition(() => calls.length === 4 && shown().includes(ids[6]) && !shown().includes(ids[0]));
+    await frame();
+    assert.equal(calls.length, 4, "reused native rows with a different live state trigger one new lookup");
+    followingRows[0].streamer.openLive = true;
+    first.href = "/live/" + ids[0];
+    now += 60_001;
+    dispatchClick(dom, refresh);
+    await waitForCondition(() => calls.length === 6 && shown().includes(ids[0]) && shown().includes(ids[6]));
+    assert.deepEqual(shown(), [ids[6], ids[5], ids[2], ids[0], ids[1]]);
+    assert.equal(calls.length, 6, "manual refresh must not extend the cache lifetime");
 
     // Toggling online inclusion OFF restores the native 5 live rows and cleans supplemented rows.
     const title = document.querySelector("#followingSection strong");

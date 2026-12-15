@@ -37,32 +37,14 @@
     const VOD_CHAT_LOG_SELECTOR = "aside#vod-aside [role='log']";
     const NICKNAME_BUTTON_SELECTOR = "button[aria-haspopup='true']";
     const MESSAGE_CONTAINER_SELECTOR = "[class*='chatting_message'], [class*='chat-message']";
+    // A detached row can return as a notice without its old message class.
+    const TIMESTAMP_TARGET_SELECTOR = `${MESSAGE_CONTAINER_SELECTOR}, [${TIMESTAMP_ATTR}], [${SOURCE_TIME_ATTR}]`;
     const EARLIEST_MESSAGE_TIME_MS = Date.UTC(2020, 0, 1);
     // 서버 시각은 기기 시계와 무관하게 맞는 값이에요. 기기 시계가 늦은 PC(동기화 꺼짐, 듀얼 부팅의 시간대만큼
     // 어긋난 시계 등)에서도 방금 온 채팅을 버리지 않도록 기기 시각보다 12시간 넘게 앞선 값만 잘못된 값으로 봐요.
     // MAIN 브리지(features/chatTimestampPage.js)의 같은 상한과 맞춰요.
     const MAX_FUTURE_SKEW_MS = 12 * 60 * 60 * 1000;
-    const OBSERVED_ATTRIBUTES = [
-        "data-chat-id",
-        "data-message-id",
-        "data-id",
-        "data-key",
-        "data-index",
-        "data-position",
-        "data-virtual-key",
-        "data-virtual-index",
-        "data-virtual-position",
-        "data-row-key",
-        "data-row-index",
-        "data-row-position",
-        "data-item-key",
-        "data-item-index",
-        "data-item-position",
-        "data-list-key",
-        "data-list-index",
-        "data-list-position",
-        "aria-posinset",
-    ];
+    const OBSERVED_ATTRIBUTES = ["aria-haspopup", "class", ...root.utils.CHAT_ROW_REUSE_ATTRIBUTES];
     const STYLE_TEXT = `
 [${TIMESTAMP_ATTR}]::before {
     content: attr(${TIMESTAMP_ATTR});
@@ -110,16 +92,10 @@
         return "";
     }
 
-    function getChatLog() {
-        const selector = getChatLogSelector();
-        return selector ? document.querySelector(selector) : null;
-    }
-
-    function isNicknameButton(button, messageContainer = button?.parentElement) {
+    function isNicknameButton(button, messageContainer) {
         if (!(button instanceof HTMLButtonElement) || button.getAttribute("aria-haspopup") !== "true") return false;
-        if (!(messageContainer instanceof Element) || !messageContainer.matches(MESSAGE_CONTAINER_SELECTOR)) {
-            return false;
-        }
+        // A surrounding group can also match the message selector. Only the nearest message owns this button.
+        if (button.parentElement?.closest(MESSAGE_CONTAINER_SELECTOR) !== messageContainer) return false;
 
         const ownClass = typeof button.className === "string" ? button.className : "";
         if (/nickname/i.test(ownClass)) return true;
@@ -139,27 +115,24 @@
 
         collectClosestMessageContainer(element, chatLog, containers);
 
-        for (const button of element.querySelectorAll(NICKNAME_BUTTON_SELECTOR)) {
-            const messageContainer = button.parentElement;
-            if (isNicknameButton(button, messageContainer) && chatLog.contains(messageContainer)) {
-                containers.add(messageContainer);
-            }
-        }
+        for (const container of element.querySelectorAll(TIMESTAMP_TARGET_SELECTOR)) containers.add(container);
     }
 
     function collectClosestMessageContainer(node, chatLog, containers) {
         const element = node instanceof Element ? node : node?.parentElement;
         if (!(element instanceof Element) || !chatLog.contains(element)) return;
 
-        const closestContainer = element.closest(MESSAGE_CONTAINER_SELECTOR);
-        if (closestContainer && chatLog.contains(closestContainer) && getNicknameButton(closestContainer)) {
-            containers.add(closestContainer);
-        }
+        const closestContainer = element.closest(TIMESTAMP_TARGET_SELECTOR);
+        if (closestContainer && chatLog.contains(closestContainer)) containers.add(closestContainer);
     }
 
     function syncMessageContainer(messageContainer, chatLog) {
         if (!(messageContainer instanceof Element) || !chatLog.contains(messageContainer)) return;
-        if (!getNicknameButton(messageContainer)) return;
+        if (!getNicknameButton(messageContainer)) {
+            messageContainer.removeAttribute(TIMESTAMP_ATTR);
+            messageContainer.removeAttribute(SOURCE_TIME_ATTR);
+            return;
+        }
 
         messageContainer.dispatchEvent(new Event(SOURCE_REQUEST_EVENT, { bubbles: true }));
         const messageTime = normalizeSourceTime(messageContainer.getAttribute(SOURCE_TIME_ATTR));
@@ -179,14 +152,21 @@
         for (const messageContainer of containers) syncMessageContainer(messageContainer, chatLog);
     }
 
-    function handleChatMutations(mutations) {
-        const chatLog = getChatLog();
-        if (!(chatLog instanceof Element)) return;
-
+    function handleChatMutations(mutations, chatLog) {
         const containers = new Set();
         for (const mutation of mutations) {
             if (mutation.type === "attributes") {
-                collectMessageContainers(mutation.target, chatLog, containers);
+                const target = mutation.target;
+                if (mutation.attributeName === "class" || mutation.attributeName === "aria-haspopup") {
+                    // A message or nickname can lose its native role without a row or text change.
+                    // Don't walk the backlog for class updates on a wrapper or scroll container.
+                    if (target.matches(TIMESTAMP_TARGET_SELECTOR)) containers.add(target);
+                    if (containers.has(target) || target.closest("button")) {
+                        collectClosestMessageContainer(target.parentElement, chatLog, containers);
+                    }
+                    continue;
+                }
+                collectMessageContainers(target, chatLog, containers);
                 continue;
             }
 
@@ -202,9 +182,12 @@
     }
 
     function startObserver() {
-        if (!getChatLogSelector()) return;
+        const selector = getChatLogSelector();
+        if (!selector) return;
         observer = createMutationObserverSync({
-            target: getChatLog,
+            target: selector,
+            targetAttributeFilter: ["role", "id"],
+            onTargetLost: clearTimestampMarkers,
             options: {
                 childList: true,
                 subtree: true,
@@ -212,7 +195,9 @@
                 characterData: true,
                 attributeFilter: OBSERVED_ATTRIBUTES,
             },
-            onMutations: handleChatMutations,
+            onMutations: (mutations, chatLog) => {
+                if (selector === getChatLogSelector()) handleChatMutations(mutations, chatLog);
+            },
             onObserved: (_observer, chatLog) => syncChatLog(chatLog),
         });
     }
@@ -222,8 +207,8 @@
         observer = null;
     }
 
-    function clearTimestampMarkers() {
-        for (const messageContainer of document.querySelectorAll(`[${TIMESTAMP_ATTR}], [${SOURCE_TIME_ATTR}]`)) {
+    function clearTimestampMarkers(root = document) {
+        for (const messageContainer of root.querySelectorAll(`[${TIMESTAMP_ATTR}], [${SOURCE_TIME_ATTR}]`)) {
             messageContainer.removeAttribute(TIMESTAMP_ATTR);
             messageContainer.removeAttribute(SOURCE_TIME_ATTR);
         }
@@ -265,13 +250,12 @@
     }
 
     function applyOptions(options) {
-        const changed =
-            featureOptions.chatTimestampEnabled !== options.chatTimestampEnabled ||
-            featureOptions.vodChatTimestampEnabled !== options.vodChatTimestampEnabled;
+        const previousSelector = getChatLogSelector();
         featureOptions = options;
-        if (!isEnabled()) teardownRuntime();
-        else if (!removePageChangeDetection) installRuntime();
-        else if (changed) restartRuntime();
+        if (!isEnabled()) {
+            if (removePageChangeDetection || installPending) teardownRuntime();
+        } else if (!removePageChangeDetection) installRuntime();
+        else if (previousSelector !== getChatLogSelector()) restartRuntime();
     }
 
     window.addEventListener(PAGE_READY_EVENT, () => {

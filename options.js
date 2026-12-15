@@ -21,7 +21,13 @@
  */
 const form = document.getElementById("optionsForm");
 const optionInputs = Array.from(document.querySelectorAll("[data-option]"));
-const dependencyGroups = Array.from(document.querySelectorAll("[data-depends-on]"));
+const optionByKey = new Map(optionInputs.map((input) => [input.dataset.option, input]));
+// These groups and their option controls are static. Per-phrase selectors are created separately below.
+const dependencyGroups = Array.from(document.querySelectorAll("[data-depends-on]"), (group) => ({
+    group,
+    keys: group.dataset.dependsOn.split(/\s+/).filter(Boolean),
+    controls: group.querySelectorAll("[data-option], button"),
+}));
 const resetButton = document.getElementById("reset");
 const resetPanelSizesButton = document.getElementById("resetPanelSizes");
 const shortcutResetButton = document.getElementById("resetPlaybackSpeedShortcuts");
@@ -39,6 +45,8 @@ const {
     DEFAULT_OPTIONS,
     OPTION_KEYS,
     STORAGE_OPTION_KEYS,
+    getEffectSliderStep,
+    snapEffectSliderEdit,
     getPlaybackSpeedShortcutLabel,
     isPlaybackSpeedShortcutCode,
     normalizeOptions,
@@ -67,14 +75,17 @@ const NOTICE_STATE_LABELS = {
     saved: "저장됨",
     error: "저장 실패",
 };
+const CAPTURE_ACTION_HELP = {
+    file: "Chrome 다운로드 위치에 PNG 파일 저장.",
+    clipboard: "클립보드에만 복사하고 파일은 저장하지 않음.",
+    both: "Chrome 다운로드 위치에 PNG 파일 저장 및 클립보드 복사.",
+};
 
 // 팔로잉 미리보기 영상(HLS)은 pstatic.net에서 내려오므로 선택 권한으로 두고,
 // 기능을 켜는 순간에만 요청한다. 이미 허용된 상태의 request는 팝업 없이 승인된다.
 const PREVIEW_HOST_PERMISSION = { origins: ["https://*.pstatic.net/*"] };
-const PREVIEW_PERMISSION_DENIED_MESSAGE = "권한 거부로 팔로잉 미리보기 켜기 실패";
 // 녹화 파일을 다운로드 폴더 안의 하위 폴더로 보낼 때만 쓰는 선택 권한(shared/recordingDownloads.js).
 const DOWNLOADS_PERMISSION = { permissions: ["downloads"] };
-const RECORDER_FOLDER_DENIED_MESSAGE = "다운로드 권한 거부로 저장 중단. 녹화 저장 폴더를 비우면 다른 옵션 저장 가능.";
 const SHORTCUT_KEY_UNAVAILABLE_MESSAGE = "기존 재생 단축키와 겹치는 키";
 const SHORTCUT_KEY_DUPLICATE_MESSAGE = "배속 감소·증가·초기화는 서로 다른 키로 지정";
 
@@ -100,9 +111,20 @@ function isShortcutCodeInput(input) {
 function syncRangeLabel(input) {
     if (input.type !== "range") return;
     const text = `${input.value}%`;
-    input.setAttribute("aria-valuetext", text);
+    if (input.getAttribute("aria-valuetext") !== text) input.setAttribute("aria-valuetext", text);
     const output = input.id ? form.querySelector(`output[for="${input.id}"]`) : null;
-    if (output) output.textContent = text;
+    if (output && output.textContent !== text) output.textContent = text;
+}
+
+function setRangeValue(input, value) {
+    const step = String(getEffectSliderStep(value));
+    if (input.step !== step) input.step = step;
+    if (input.valueAsNumber !== value) input.valueAsNumber = value;
+}
+
+function resumeRangeStep(input) {
+    if (input.type !== "range" || input.step !== "1") return;
+    setRangeValue(input, snapEffectSliderEdit(input.valueAsNumber, savedOptions[input.dataset.option]));
 }
 
 const compressorPreset = document.getElementById("compressorPreset");
@@ -131,8 +153,12 @@ function setInputValue(input, value) {
         input.value = getPlaybackSpeedShortcutLabel(value);
         return;
     }
+    if (input.type === "range") {
+        setRangeValue(input, value);
+        syncRangeLabel(input);
+        return;
+    }
     input.value = String(value);
-    syncRangeLabel(input);
 }
 
 function getInputValue(input) {
@@ -142,9 +168,8 @@ function getInputValue(input) {
 }
 
 function setOptionValue(key, value) {
-    for (const input of optionInputs) {
-        if (input.dataset.option === key) setInputValue(input, value);
-    }
+    const input = optionByKey.get(key);
+    if (input) setInputValue(input, value);
 }
 
 function markOptionsTouched(keys) {
@@ -164,8 +189,7 @@ function isUserOwnedOption(key, draft) {
 function readOptionsFromForm() {
     const raw = {};
 
-    for (const input of optionInputs) {
-        const key = input.dataset.option;
+    for (const [key, input] of optionByKey) {
         // 입력 중 잠깐 비워진 숫자 칸은 기본값 대신 마지막 저장값을 유지한다. 빈 값이 뜻을 갖는 칸(녹화 폴더)은 예외다.
         if (
             input.type !== "checkbox" &&
@@ -191,26 +215,20 @@ function countChangedOptions(options) {
     return savedOptions ? OPTION_KEYS.filter((key) => options[key] !== savedOptions[key]).length : 0;
 }
 
-function dependenciesMet(group, options) {
-    const keys = String(group.dataset.dependsOn || "")
-        .split(/\s+/)
-        .filter(Boolean);
-    return keys.every((key) => Boolean(options[key]));
-}
-
-function setGroupDisabled(group, disabled) {
-    group.classList.toggle("is-disabled", disabled);
-    group.setAttribute("aria-disabled", disabled ? "true" : "false");
-}
-
 function applyDependencies(options) {
-    for (const group of dependencyGroups) {
-        setGroupDisabled(group, !dependenciesMet(group, options));
+    const disabledControls = new Set();
+    for (const { group, keys, controls } of dependencyGroups) {
+        const disabled = keys.some((key) => !options[key]);
+        if (disabled) for (const control of controls) disabledControls.add(control);
+        if (group.getAttribute("aria-disabled") === String(disabled)) continue;
+        group.classList.toggle("is-disabled", disabled);
+        group.setAttribute("aria-disabled", String(disabled));
     }
+    return disabledControls;
 }
 
-function isDisabledByDependency(control, options) {
-    return dependencyGroups.some((group) => group.contains(control) && !dependenciesMet(group, options));
+function setControlDisabled(control, disabled) {
+    if (control.disabled !== disabled) control.disabled = disabled;
 }
 
 function hasInvalidChatKeywords() {
@@ -218,11 +236,46 @@ function hasInvalidChatKeywords() {
     return !!input && CheeseSpannerSettings.normalizeChatKeywordFilterWords(input.value) === null;
 }
 
-function renderChatKeywordRules(options, disabled) {
+function setHelpText(id, text) {
+    const note = document.getElementById(id);
+    if (note.textContent !== text) note.textContent = text;
+}
+
+function renderPlayerHelp(options) {
+    setHelpText("captureActionHelp", CAPTURE_ACTION_HELP[options.videoScreenshotAction]);
+    const shortcut = options.playerZoomMode === "shortcut";
+    const row = document.getElementById("zoomShortcutRow");
+    const hint = document.getElementById("zoomShortcutHelp");
+    if (row.hidden === shortcut) row.hidden = !shortcut;
+    if (hint.hidden === shortcut) hint.hidden = !shortcut;
+    if (shortcut) {
+        setHelpText(
+            "zoomShortcutHelp",
+            options.playerZoomShortcutKey === "ctrl"
+                ? "영상 위에서 Ctrl+휠로 영상만 확대. 키를 놓으면 페이지 스크롤."
+                : "지정한 키를 누른 채 휠로 확대. 키를 놓으면 페이지 스크롤."
+        );
+    }
+}
+
+function renderChatKeywordRules(options, disabled, invalid) {
     const individual = options.chatKeywordFilterApplyMode === "individual";
-    document.getElementById("chatKeywordGlobalMatch").hidden = individual;
-    document.querySelector('[data-option="chatKeywordFilterMatchMode"]').disabled = disabled || individual;
-    document.getElementById("chatKeywordIndividual").hidden = !individual;
+    setHelpText(
+        "chat-keyword-mode-help",
+        individual ? "문구마다 ‘포함’ 또는 ‘완전 일치’ 선택." : "모든 문구에 같은 조건 적용."
+    );
+    setHelpText(
+        "chat-keyword-match-help",
+        individual
+            ? "‘포함’은 문구가 들어간 채팅을, ‘완전 일치’는 내용 전체가 같은 채팅만 숨김."
+            : options.chatKeywordFilterMatchMode === "exact"
+              ? "채팅 내용 전체가 문구와 같으면 숨김."
+              : "채팅 내용에 문구가 있으면 숨김."
+    );
+    const globalRow = document.getElementById("chatKeywordGlobalMatch");
+    const individualRow = document.getElementById("chatKeywordIndividual");
+    if (globalRow.hidden !== individual) globalRow.hidden = individual;
+    if (individualRow.hidden === individual) individualRow.hidden = !individual;
     const list = document.getElementById("chatKeywordRules");
     // Keep the last valid list while an oversized phrase is being corrected.
     const rules = CheeseSpannerSettings.getChatKeywordFilterRules({
@@ -230,7 +283,7 @@ function renderChatKeywordRules(options, disabled) {
         chatKeywordFilterApplyMode: "individual",
     });
     const signature = JSON.stringify(rules.map((rule) => rule.phrase));
-    if (!hasInvalidChatKeywords() && list.dataset.words !== signature) {
+    if (!invalid && list.dataset.words !== signature) {
         list.dataset.words = signature;
         list.replaceChildren();
         for (const { phrase } of rules) {
@@ -250,8 +303,8 @@ function renderChatKeywordRules(options, disabled) {
     }
     for (const select of list.querySelectorAll("select")) {
         const rule = rules.find((item) => item.phrase === select.dataset.keywordPhrase);
-        if (rule) select.value = rule.matchMode;
-        select.disabled = disabled || !individual || hasInvalidChatKeywords();
+        if (rule && select.value !== rule.matchMode) select.value = rule.matchMode;
+        setControlDisabled(select, disabled || !individual || invalid);
     }
 }
 
@@ -264,7 +317,7 @@ function updateChatKeywordExactWords() {
         .filter((rule) => rule.matchMode === "exact")
         .map((rule) => rule.phrase)
         .join("\n");
-    const input = document.querySelector('[data-option="chatKeywordFilterExactWords"]');
+    const input = optionByKey.get("chatKeywordFilterExactWords");
     if (input.value === exactWords) return;
     input.value = exactWords;
     markOptionsTouched([input.dataset.option]);
@@ -272,70 +325,76 @@ function updateChatKeywordExactWords() {
 
 function applyControlStates(options) {
     const optionsUnavailable = optionsLoadState !== "ready" || externalBusy;
-    for (const id of ["videoRecorderChooseDirectory", "videoRecorderClearDirectory"]) {
+    const disabled = applyDependencies(options);
+    renderPlayerHelp(options);
+    for (const id of ["videoRecorderChooseDirectory", "videoRecorderClearDirectory", "videoRecorderPermission"]) {
         const control = document.getElementById(id);
         if (control)
-            control.disabled =
-                optionsUnavailable || isDisabledByDependency(control, options) || control.dataset.pickerBusy === "true";
+            setControlDisabled(
+                control,
+                optionsUnavailable || disabled.has(control) || control.dataset.pickerBusy === "true"
+            );
     }
-    for (const control of optionInputs) {
-        control.disabled = optionsUnavailable || isDisabledByDependency(control, options);
-    }
-    compressorPreset.disabled = optionsUnavailable || saveInFlight || !options.audioCompressorEnabled;
-    compressorPreset.value =
+    if (options.chatKeywordFilterApplyMode === "individual")
+        disabled.add(optionByKey.get("chatKeywordFilterMatchMode"));
+    for (const control of optionInputs) setControlDisabled(control, optionsUnavailable || disabled.has(control));
+    setControlDisabled(compressorPreset, optionsUnavailable || saveInFlight || !options.audioCompressorEnabled);
+    const preset =
         Object.keys(compressorPresets).find((name) =>
             compressorKeys.every((key) => options[key] === compressorPresets[name][key])
         ) || "custom";
-    renderChatKeywordRules(options, optionsUnavailable || !options.chatKeywordFilterEnabled);
-    nonDefaultOnly.disabled = optionsUnavailable;
-    resetButton.disabled = optionsUnavailable || saveInFlight;
-    shortcutResetButton.disabled =
-        optionsUnavailable || saveInFlight || isDisabledByDependency(shortcutResetButton, options);
-    saveButton.disabled =
-        optionsUnavailable ||
-        saveInFlight ||
-        !savedOptions ||
-        (areOptionsEqual(options, savedOptions) && !hasInvalidChatKeywords());
-    discardButton.disabled =
-        optionsUnavailable || saveInFlight || (countChangedOptions(options) === 0 && !hasInvalidChatKeywords());
+    if (compressorPreset.value !== preset) compressorPreset.value = preset;
+    const invalid = hasInvalidChatKeywords();
+    renderChatKeywordRules(options, optionsUnavailable || !options.chatKeywordFilterEnabled, invalid);
+    const changed = Math.max(countChangedOptions(options), invalid ? 1 : 0);
+    const busy = optionsUnavailable || saveInFlight;
+    setControlDisabled(nonDefaultOnly, optionsUnavailable);
+    setControlDisabled(resetButton, busy);
+    setControlDisabled(shortcutResetButton, busy || disabled.has(shortcutResetButton));
+    setControlDisabled(saveButton, busy || !savedOptions || !changed);
+    setControlDisabled(discardButton, busy || !changed);
+    return changed;
 }
 
 function renderNotice(state, changedCount = 0) {
     const label = NOTICE_STATE_LABELS[state] || NOTICE_STATE_LABELS.saved;
-    noticeEl.dataset.state = state;
-    noticeEl.textContent = state === "dirty" ? `변경 ${changedCount}개` : label;
+    const text = state === "dirty" ? `변경 ${changedCount}개` : label;
+    if (noticeEl.dataset.state !== state) noticeEl.dataset.state = state;
+    if (noticeEl.textContent !== text) noticeEl.textContent = text;
 }
 
 function renderPageState(options, state = "saved") {
-    if (options.optionsTheme === "system") delete document.documentElement.dataset.theme;
-    else document.documentElement.dataset.theme = options.optionsTheme;
+    const root = document.documentElement;
+    if ((root.dataset.theme || "system") !== options.optionsTheme) {
+        if (options.optionsTheme === "system") delete root.dataset.theme;
+        else root.dataset.theme = options.optionsTheme;
+    }
     const theme = OPTION_THEMES[options.optionsTheme];
     const themeButton = document.getElementById("optionsTheme");
     const themeLabel = `화면 테마: ${theme.label}. 누르면 ${theme.next}`;
-    themeButton.setAttribute("aria-label", themeLabel);
-    themeButton.title = themeLabel;
-    document.getElementById("optionsThemeIcon").setAttribute("d", theme.icon);
-    applyDependencies(options);
-    applyControlStates(options);
-    renderNotice(state, Math.max(countChangedOptions(options), hasInvalidChatKeywords() ? 1 : 0));
-    renderRecorderFolderStatus(options);
+    if (themeButton.title !== themeLabel) {
+        themeButton.setAttribute("aria-label", themeLabel);
+        themeButton.title = themeLabel;
+        document.getElementById("optionsThemeIcon").setAttribute("d", theme.icon);
+    }
+    const changed = applyControlStates(options);
+    renderNotice(state, changed);
+    if (recorderStatusFolder !== options.videoRecorderFolder) renderRecorderFolderStatus(options.videoRecorderFolder);
     if (nonDefaultOnly.checked) applySearch(searchInput.value, options);
     else if (form.classList.contains("is-searching")) refreshSearchJumps();
 }
 
 function renderOptions(options, { state = "saved" } = {}) {
     const normalized = normalizeOptions(options);
-    for (const input of optionInputs) {
-        setInputValue(input, normalized[input.dataset.option]);
-    }
+    for (const [key, input] of optionByKey) setInputValue(input, normalized[key]);
     renderPageState(normalized, state);
     return normalized;
 }
 
 function syncNumberInputs(options) {
-    for (const input of optionInputs) {
+    for (const [key, input] of optionByKey) {
         if (input.type === "checkbox") continue;
-        setInputValue(input, options[input.dataset.option]);
+        setInputValue(input, options[key]);
     }
 }
 
@@ -661,7 +720,11 @@ function filterUnheldPermissionKeys(keys, callback) {
 
 function getOptionInput(target) {
     const input = target instanceof Element ? target.closest("[data-option]") : null;
-    return input && optionInputs.includes(input) ? input : null;
+    return input && optionByKey.get(input.dataset.option) === input ? input : null;
+}
+
+function optionCaption(label) {
+    return (label.querySelector("strong") || label.querySelector("span") || label).textContent.trim();
 }
 
 function renderFormChanges() {
@@ -670,6 +733,28 @@ function renderFormChanges() {
         normalized,
         areOptionsEqual(normalized, savedOptions) && !hasInvalidChatKeywords() ? "saved" : "dirty"
     );
+    return normalized;
+}
+
+function needsFolderPermission(options) {
+    return options.videoRecorderFolder !== "" && options.videoRecorderFolder !== savedOptions?.videoRecorderFolder;
+}
+
+function permissionDeniedMessage(deniedKeys, draft) {
+    if (!deniedKeys.length) return "권한 요청 실패로 저장 중단. 잠시 후 다시 시도.";
+    const unchecked = [];
+    const kept = [];
+    for (const key of deniedKeys) {
+        if (key === "videoRecorderFolder") continue;
+        (draft[key] ? kept : unchecked).push(optionCaption(optionByKey.get(key).labels[0]));
+    }
+    const downloads = deniedKeys.includes("videoRecorderFolder");
+    const parts = [downloads ? "다운로드 권한 거부로 저장 중단." : "권한 거부로 저장 중단."];
+    if (unchecked.length) parts.push(`권한이 없는 ${unchecked.join("·")} 선택 해제.`);
+    if (kept.length) parts.push(`${kept.join("·")} 권한 없음. 이후 변경한 선택은 유지.`);
+    if (downloads && needsFolderPermission(draft))
+        parts.push("녹화 저장 폴더를 비우거나 이전 값으로 되돌린 뒤 저장. 그대로 저장하면 다운로드 권한 다시 요청.");
+    return parts.join(" ");
 }
 
 function saveCurrentOptions() {
@@ -692,8 +777,7 @@ function saveCurrentOptions() {
     );
     const needsNotifications = normalized.liveStartNotificationsEnabled;
     // A newly chosen recording folder asks for the downloads permission in this same click.
-    const needsDownloads =
-        normalized.videoRecorderFolder !== "" && normalized.videoRecorderFolder !== savedOptions?.videoRecorderFolder;
+    const needsDownloads = needsFolderPermission(normalized);
     if (newlyEnabledMedia.length || needsNotifications || needsDownloads) {
         const permissionNames = [
             ...(needsNotifications ? ["notifications"] : []),
@@ -716,33 +800,29 @@ function saveCurrentOptions() {
                 ];
                 filterUnheldPermissionKeys(requestedKeys, (deniedKeys) => {
                     saveInFlight = false;
-                    releaseSaveSnapshot(save);
                     for (const key of deniedKeys) {
-                        // The folder keeps the typed name so the user can clear it or retry the permission.
-                        if (key === "videoRecorderFolder") continue;
-                        const toggle = optionInputs.find((input) => input.dataset.option === key);
-                        if (toggle) toggle.checked = false;
+                        // Leave the typed folder and edits made after the request alone.
+                        if (key === "videoRecorderFolder" || touchedOptionKeys.has(key)) continue;
+                        if (!save.baseline[key]) {
+                            // A cancelled opt-in must not later overwrite another window's saved choice.
+                            save.owned.delete(key);
+                            staleOwnedKeys.delete(key);
+                            setOptionValue(key, savedOptions[key]);
+                        } else setOptionValue(key, false);
                     }
-                    renderFormChanges();
-                    showMessage(
-                        deniedKeys.includes("liveStartNotificationsEnabled")
-                            ? "알림 권한 거부로 저장 중단. 데스크톱 알림을 끄면 다른 옵션 저장 가능."
-                            : deniedKeys.includes("videoRecorderFolder")
-                              ? RECORDER_FOLDER_DENIED_MESSAGE
-                              : deniedKeys.includes("liveMultiviewEnabled")
-                                ? "영상 호스트 접근 권한 거부로 멀티뷰 켜기 실패"
-                                : PREVIEW_PERMISSION_DENIED_MESSAGE,
-                        "error"
-                    );
+                    releaseSaveSnapshot(save);
+                    const draft = renderFormChanges();
+                    showMessage(permissionDeniedMessage(deniedKeys, draft), "error");
                 });
                 return;
             }
-            startSave(normalized, "옵션 저장 완료.", save);
+            if (needsDownloads) renderRecorderFolderStatus(recorderStatusFolder);
+            startSave(normalized, "설정 저장 완료.", save);
         });
         return;
     }
 
-    commitSave("옵션 저장 완료.");
+    commitSave("설정 저장 완료.");
 }
 
 // 검색창이나 숫자 입력에서 Enter를 눌러도 페이지가 다시 로드되지 않게 한다.
@@ -788,6 +868,7 @@ form.addEventListener("input", (event) => {
     const input = getOptionInput(event.target);
     // 체크박스는 change에서 한 번만 처리한다.
     if (!input || input.type === "checkbox") return;
+    resumeRangeStep(input);
     markOptionsTouched([input.dataset.option]);
     if (input.dataset.option === "chatKeywordFilterWords" && !hasInvalidChatKeywords()) updateChatKeywordExactWords();
     syncRangeLabel(input);
@@ -810,6 +891,7 @@ form.addEventListener("change", (event) => {
     }
     const input = getOptionInput(event.target);
     if (!input) return;
+    resumeRangeStep(input);
     markOptionsTouched([input.dataset.option]);
     if (input.type !== "checkbox" && !(input.dataset.option === "chatKeywordFilterWords" && hasInvalidChatKeywords())) {
         // 범위를 벗어난 값은 입력을 마친 시점에 보정값을 되돌려 보여준다.
@@ -886,19 +968,16 @@ resetButton.addEventListener("click", () => {
 const recorderPermissionButton = document.getElementById("videoRecorderPermission");
 const recorderPermissionStatus = document.getElementById("videoRecorderPermissionStatus");
 let recorderStatusRevision = 0;
-let recorderStatusOptions = null;
+let recorderStatusFolder = null;
 
-function renderRecorderFolderStatus(options) {
+function renderRecorderFolderStatus(folder) {
     if (!recorderPermissionButton || !recorderPermissionStatus) return;
-    recorderStatusOptions = options;
+    recorderStatusFolder = folder;
     const revision = ++recorderStatusRevision;
-    const folder = options.videoRecorderFolder;
     const show = (text, needsPermission) => {
         if (revision !== recorderStatusRevision) return;
         if (recorderPermissionStatus.textContent !== text) recorderPermissionStatus.textContent = text;
-        recorderPermissionButton.hidden = !needsPermission;
-        recorderPermissionButton.disabled =
-            optionsLoadState !== "ready" || externalBusy || isDisabledByDependency(recorderPermissionButton, options);
+        if (recorderPermissionButton.hidden === needsPermission) recorderPermissionButton.hidden = !needsPermission;
     };
     if (!folder) {
         show("", false);
@@ -922,12 +1001,12 @@ recorderPermissionButton?.addEventListener("click", () => {
     if (recorderPermissionButton.disabled) return;
     requestOptionalPermissions(DOWNLOADS_PERMISSION, (granted) => {
         if (!granted) showMessage("다운로드 권한 거부. 녹화 파일은 기본 다운로드 폴더에 저장.", "error");
-        if (recorderStatusOptions) renderRecorderFolderStatus(recorderStatusOptions);
+        if (recorderStatusFolder) renderRecorderFolderStatus(recorderStatusFolder);
     });
 });
 for (const event of [globalThis.chrome?.permissions?.onAdded, globalThis.chrome?.permissions?.onRemoved]) {
     event?.addListener?.(() => {
-        if (recorderStatusOptions) renderRecorderFolderStatus(recorderStatusOptions);
+        if (recorderStatusFolder) renderRecorderFolderStatus(recorderStatusFolder);
     });
 }
 
@@ -1066,6 +1145,9 @@ if (versionBadge && manifestVersion) {
 const tabButtons = Array.from(document.querySelectorAll(".tab"));
 const tabSections = Array.from(form.querySelectorAll(".settings-card"));
 const tabBar = document.querySelector(".tab-bar");
+const categoryPicker = document.getElementById("categoryPicker");
+const pickerWrap = categoryPicker.parentElement;
+const filterTools = form.querySelector(".filter-tools");
 const LAST_TAB_STORAGE_KEY = "betterChzzkOptionsLastTabId";
 const LEGACY_LAST_TAB_STORAGE_KEY = "betterChzzkOptionsLastTab";
 const LEGACY_TAB_IDS = ["player", "history", "chat", "appearance", "broadcast-time", "vod", "explore", "live-start"];
@@ -1156,6 +1238,7 @@ function revealTab(button, animate) {
 }
 
 function activateTab(index, { focus = false, align = false } = {}) {
+    categoryPicker.selectedIndex = index;
     tabButtons.forEach((btn, i) => {
         const active = i === index;
         btn.classList.toggle("is-active", active);
@@ -1167,6 +1250,38 @@ function activateTab(index, { focus = false, align = false } = {}) {
     revealTab(tabButtons[index], focus || align);
     storeTabIndex(index);
     if (align) alignCompactTabPanel(index);
+}
+
+// Measure against the full row, including the space the picker would give back.
+function fitCategoryTabs() {
+    if (!tabBar.clientWidth || !filterTools.clientWidth) return;
+    const fits = tabBar.scrollWidth <= filterTools.clientWidth;
+    if (pickerWrap.hidden !== fits) pickerWrap.hidden = fits;
+    revealTab(tabButtons[categoryPicker.selectedIndex], false);
+}
+
+for (const button of tabButtons) {
+    categoryPicker.add(new Option(button.textContent.trim(), button.dataset.tab));
+}
+categoryPicker.addEventListener("change", () => {
+    const index = categoryPicker.selectedIndex;
+    if (index < 0) return;
+    clearSearch();
+    activateTab(index, { align: true });
+});
+if (typeof ResizeObserver === "function") {
+    new ResizeObserver(fitCategoryTabs).observe(tabBar);
+}
+document.fonts?.ready.then(fitCategoryTabs);
+if (typeof IntersectionObserver === "function") {
+    // Keep the full scroll range and keyboard order without showing cut-off labels at either edge.
+    const visibleTabs = new IntersectionObserver(
+        (entries) => {
+            for (const entry of entries) entry.target.classList.toggle("is-clipped", entry.intersectionRatio < 0.99);
+        },
+        { root: tabBar, threshold: 0.99 }
+    );
+    for (const button of tabButtons) visibleTabs.observe(button);
 }
 
 tabButtons.forEach((btn, i) => {
@@ -1225,9 +1340,11 @@ if (tabButtons.length) activateTab(readStoredTabIndex());
 
 const searchInput = document.getElementById("settingsSearch");
 const searchJump = document.getElementById("settingsSearchJump");
+const searchJumpSummary = searchJump.querySelector("summary");
 const nonDefaultList = document.getElementById("nonDefaultList");
 const jumpList = searchJump.querySelector(".search-jump-list");
 let searchCandidates = [];
+let firstSearchSection = null;
 let highlightedRow = null;
 let highlightTimer = 0;
 const searchEmptyEl = document.getElementById("searchEmpty");
@@ -1367,11 +1484,7 @@ const searchUnits = tabSections.flatMap((section) => {
             const jumpTargets = controls.flatMap((control) => {
                 const label = control.labels?.[0];
                 if (control.type === "hidden" || !label) return [];
-                const caption = (
-                    label.querySelector("strong") ||
-                    label.querySelector("span") ||
-                    label
-                ).textContent.trim();
+                const caption = optionCaption(label);
                 const aliases = (label.dataset.searchAliases || "").split(/\s+/).filter(Boolean);
                 const fields = [caption, control.dataset.option, ...aliases].map(normalizeSearchText);
                 return [{ control, label, caption, category, aliases, fields }];
@@ -1416,6 +1529,11 @@ const searchUnitByOptionKey = new Map();
 const searchUnitByElement = new Map(searchUnits.map((unit) => [unit.element, unit]));
 for (const unit of searchUnits) {
     for (const optionKey of unit.optionKeys) searchUnitByOptionKey.set(optionKey, unit);
+    // A search for a control should keep its explanation, even when only the control's name matched.
+    unit.helpUnits = unit.jumpTargets
+        .flatMap(({ control }) => control.getAttribute("aria-describedby")?.split(/\s+/) || [])
+        .map((id) => searchUnitByElement.get(document.getElementById(id)))
+        .filter((help) => help?.element.matches(".setting-note"));
 }
 
 function includeSearchContext(directMatches) {
@@ -1442,6 +1560,7 @@ function includeSearchContext(directMatches) {
     for (let index = 0; index < pending.length; index += 1) {
         const headingUnit = searchUnitByElement.get(pending[index].subheading);
         if (headingUnit) visibleUnits.add(headingUnit);
+        for (const help of pending[index].helpUnits) visibleUnits.add(help);
         for (const optionKey of pending[index].dependencyKeys) {
             const masterUnit = searchUnitByOptionKey.get(optionKey);
             if (!masterUnit || visibleUnits.has(masterUnit)) continue;
@@ -1497,6 +1616,8 @@ function refreshSearchJumps() {
     const visible = searchCandidates.filter(({ control }) => !control.closest("[hidden]"));
     searchJump.hidden = !visible.length;
     if (searchJump.hidden) searchJump.open = false;
+    const title = visible.length ? `설정 바로가기 ${visible.length}개` : "설정 바로가기";
+    if (searchJumpSummary.textContent !== title) searchJumpSummary.textContent = title;
     renderResultButtons(jumpList, visible, (target) => `${target.category} · ${target.caption}`);
 }
 
@@ -1556,12 +1677,25 @@ function describeNonDefault(target, options) {
     return `${target.category} · ${target.caption} · ${display}`;
 }
 
+// Move just the exact category match so visual, keyboard and screen reader order agree.
+function prioritizeCategory(section) {
+    if (section === firstSearchSection) return;
+    if (firstSearchSection) {
+        const next = tabSections[tabSections.indexOf(firstSearchSection) + 1] || saveButton.closest(".save-row");
+        next.before(firstSearchSection);
+    }
+    if (section) tabSections[0].before(section);
+    firstSearchSection = section;
+}
+
 function applySearch(query, draft) {
     if (!searchInput) return;
     optionGroups.forEach(rememberGroupOpen);
     const normalized = normalizeSearchText(query);
     const filtered = nonDefaultOnly.checked;
     const searching = normalized.length > 0 || filtered;
+    const exactSection = normalized && searchUnits.find((unit) => unit.headingText === normalized)?.section;
+    prioritizeCategory(!filtered && exactSection && exactSection !== tabSections[0] ? exactSection : null);
     form.classList.toggle("is-searching", searching);
     form.classList.toggle("shows-nondefaults", filtered);
     nonDefaultList.hidden = !filtered;
@@ -1589,13 +1723,17 @@ function applySearch(query, draft) {
     const directMatches = searchUnits.filter((unit) =>
         matches([unit.headingText, unit.groupText, unit.subheadingText, unit.text])
     );
+    if (exactSection)
+        directMatches.sort((a, b) => Number(b.section === exactSection) - Number(a.section === exactSection));
     const candidates = findSearchJumps(directMatches, matches, normalized);
+    // The theme control lives in the header, outside the indexed setting cards.
+    const themeMatches = matches(themeSearchTarget.fields);
+    if (themeMatches) candidates.push(themeSearchTarget);
     searchCandidates = filtered ? [] : candidates;
     refreshSearchJumps();
 
     if (filtered) {
         const options = draft || readOptionsFromForm();
-        if (!normalized || matches(themeSearchTarget.fields)) candidates.push(themeSearchTarget);
         const targets = candidates.filter(({ control }) => {
             const key = control.dataset.option;
             return (
@@ -1632,13 +1770,16 @@ function applySearch(query, draft) {
         section.classList.toggle("search-miss", !matchedSections.has(section));
     }
 
+    const matchCount = directMatches.length + Number(themeMatches);
+    if (themeMatches && !directMatches.length) searchJump.open = true;
     if (searchEmptyEl) {
         searchEmptyEl.textContent = `‘${query.trim()}’에 해당하는 설정 없음`;
-        searchEmptyEl.classList.toggle("hidden", directMatches.length > 0);
+        searchEmptyEl.classList.toggle("hidden", matchCount > 0);
     }
     if (searchStatusEl) {
-        searchStatusEl.hidden = false;
-        searchStatusEl.textContent = `${directMatches.length}개 항목`;
+        // Whole-text hits include descriptions. Only the actionable count belongs on the shortcut list.
+        searchStatusEl.hidden = true;
+        searchStatusEl.textContent = `${matchCount}개 항목`;
     }
 }
 
@@ -1693,13 +1834,21 @@ searchJump.addEventListener("keydown", (event) => {
 function showGuideTarget(target) {
     const selectors = {
         panels: '[data-option="chatResizeEnabled"]',
-        history: 'a[href="history.html"]',
+        history: '[data-option="liveWatchHistoryEnabled"]',
         stream: '[data-option="streamInfoEnabled"]',
         categories: '[data-option="categoryToolsExclusionsEnabled"]',
         recording: "#videoRecorderChooseDirectory",
     };
     if (!Object.hasOwn(selectors, target)) return false;
+    if (target === "history") openNavigationGroup(form.querySelector('a[href="history.html"]'));
     return revealOptionControl(form.querySelector(selectors[target]));
+}
+
+function openNavigationGroup(node) {
+    const group = node?.closest(".option-group");
+    if (!group) return;
+    setGroupOpen(group, true);
+    groupStates.get(group).changed = true;
 }
 
 function revealOptionControl(node) {
@@ -1709,11 +1858,7 @@ function revealOptionControl(node) {
     if (index < 0) return false;
     clearSearch();
     activateTab(index, { align: true });
-    const group = node.closest(".option-group");
-    if (group) {
-        setGroupOpen(group, true);
-        groupStates.get(group).changed = true;
-    }
+    openNavigationGroup(node);
     node.scrollIntoView?.({ block: "center", behavior: tabScrollBehavior() });
     node.focus({ preventScroll: true });
     return true;

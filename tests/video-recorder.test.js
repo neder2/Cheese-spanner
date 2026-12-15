@@ -816,6 +816,84 @@ test("a detached remount can record its verified source but an unknown source ca
     await waitForCondition(() => h.downloads[0]?.done);
 });
 
+async function nativeMediaStreamFixture(t) {
+    const h = fixture(t);
+    await ready(h);
+    const { w } = h;
+    const video = h.doc.querySelector("video");
+    w.MediaStream = class extends w.EventTarget {
+        tracks = ["video", "audio"].map((kind) => {
+            const track = new w.EventTarget();
+            track.kind = kind;
+            track.stopped = false;
+            track.stop = () => (track.stopped = true);
+            return track;
+        });
+        getTracks() {
+            return this.tracks.slice();
+        }
+        getVideoTracks() {
+            return this.tracks.filter((track) => track.kind === "video");
+        }
+        getAudioTracks() {
+            return this.tracks.filter((track) => track.kind === "audio");
+        }
+    };
+    const source = new w.MediaStream();
+    Object.defineProperty(video, "srcObject", { configurable: true, writable: true, value: source });
+    nativeLoad(h, video, "");
+    let calls = 0;
+    video.captureStream = () => {
+        // Chromium can replace the playing srcObject and expose its tracks through captureStream().
+        calls++;
+        video.srcObject = new w.MediaStream();
+        return source;
+    };
+    return { h, video, source, captures: () => calls };
+}
+
+test("recording a verified MediaStream leaves the original audio and video tracks playing on stop and retry", async (t) => {
+    const { h, source, video, captures } = await nativeMediaStreamFixture(t);
+    for (let i = 0; i < 2; i++) {
+        h.click();
+        assert.equal(captures(), 0);
+        await waitForCondition(() => h.recorders[i]?.state === "recording");
+        h.recorders[i].emit("data");
+        h.click();
+        await waitForCondition(() => h.downloads[i]?.done);
+        assert.equal(h.text(i), "datatail");
+        assert.equal(video.srcObject, source);
+        assert.ok(source.getTracks().every((track) => !track.stopped));
+    }
+});
+
+test("changing the input track set stops the recording but never stops the player tracks", async (t) => {
+    const { h, video, source, captures } = await nativeMediaStreamFixture(t);
+    h.click();
+    assert.equal(captures(), 0);
+    await waitForCondition(() => h.recorders[0]?.state === "recording");
+    source.dispatchEvent(new h.w.Event("removetrack"));
+    await waitForCondition(() => h.downloads[0]?.done);
+    assert.equal(h.recorders[0].state, "inactive");
+    assert.equal(video.srcObject, source);
+    assert.ok(source.getTracks().every((track) => !track.stopped));
+});
+
+test("protected or ambiguous MediaStream inputs cannot open a recording destination", async (t) => {
+    const { h, source, video, captures } = await nativeMediaStreamFixture(t);
+    Object.defineProperty(video, "mediaKeys", { configurable: true, value: {} });
+    h.click();
+    assert.equal(captures(), 0);
+    Object.defineProperty(video, "mediaKeys", { value: null });
+    source.tracks.push(source.getAudioTracks()[0]);
+    h.click();
+    await waitForAsyncCallbacks();
+    assert.equal(captures(), 0);
+    assert.equal(h.recorders.length, 0);
+    assert.equal(h.downloads.length, 0);
+    assert.ok(source.getTracks().every((track) => !track.stopped));
+});
+
 test("a full recording URL table retains the original broadcast's source ownership", async (t) => {
     const h = fixture(t);
     await ready(h);
@@ -853,6 +931,41 @@ test("a candidate loaded during a player handoff becomes recordable when it is t
     assert.equal(h.captures.length, 1);
     h.click();
     await waitForCondition(() => h.downloads[0]?.done);
+});
+
+test("native control removal or cloning leaves one working stop button without restarting a recording", async (t) => {
+    const h = fixture(t);
+    await ready(h);
+    await h.start();
+    const original = h.button();
+    const container = original.parentElement;
+    original.remove();
+    await waitForCondition(() => h.button()?.parentElement === container);
+    assert.equal(h.button().getAttribute("aria-pressed"), "true");
+    h.click(original);
+    assert.equal(h.recorders[0].state, "recording");
+    const next = container.cloneNode(true);
+    const copy = next.querySelector("#" + original.id);
+    container.replaceWith(next);
+    await waitForCondition(() => !copy.isConnected && h.button()?.parentElement === next);
+    assert.equal(h.doc.querySelectorAll("#" + original.id).length, 1);
+    const menu = h.doc.querySelector(".pzp-pc__settings");
+    const folder = "#cheese-spanner-video-recorder-folder-row";
+    const replacement = menu.cloneNode(true);
+    const oldRow = replacement.querySelector(folder);
+    menu.replaceWith(replacement);
+    await waitForCondition(() => !oldRow.isConnected && replacement.querySelector(folder));
+    assert.equal(replacement.querySelectorAll(folder).length, 1);
+    assert.equal(h.button().getAttribute("aria-pressed"), "true");
+    assert.equal(h.button().disabled, false);
+    assert.equal(h.recorders.length, 1);
+    h.click();
+    await waitForCondition(() => h.downloads[0]?.done);
+    assert.equal(h.recorders[0].state, "inactive");
+    assert.equal(h.downloads.length, 1);
+    await h.setOptions({ videoRecorderEnabled: false });
+    assert.equal(h.doc.querySelector(folder), null);
+    assert.equal(h.button(), null);
 });
 
 test("the record button streams MP4 to the download folder during recording and closes it on stop", async (t) => {
@@ -1052,6 +1165,38 @@ test("unavailable adaptation APIs keep native recording and explain the fixed-qu
     assert.match(h.status().textContent, /화질을 고정/);
     h.click();
     await waitForCondition(() => h.downloads[0]?.done);
+});
+
+test("a cloned auxiliary bar keeps the stop action on that tile, never on the main player", async (t) => {
+    const h = fixture(t, { path: "/video/123", sync: { autoQualityEnabled: false } });
+    await ready(h);
+    const cell = h.doc.createElement("div");
+    cell.dataset.bcmvVideo = "1";
+    cell.innerHTML = PLAYER;
+    h.doc.querySelector("main").append(cell);
+    const player = cell.firstElementChild;
+    const video = cell.querySelector("video");
+    h.prepareVideo(video);
+    const auxiliary = { player, video, media: { videoNo: "456" }, title: "보조 영상", channelName: "보조 채널" };
+    h.w.CheeseSpanner.vodMultiview = { getAuxiliaries: () => [auxiliary] };
+    h.doc.dispatchEvent(new h.w.Event("cheese-spanner:vod-multiview:auxiliary"));
+    const selector = "[data-bcvm-recorder]";
+    const button = cell.querySelector(selector);
+    const bar = button.parentElement;
+    h.click(button);
+    await waitForCondition(() => h.recorders[0]?.state === "recording");
+    const cloned = bar.cloneNode(true);
+    const copy = cloned.querySelector(selector);
+    bar.replaceWith(cloned);
+    await waitForCondition(() => !copy.isConnected && cell.querySelector(selector));
+    assert.equal(cell.querySelectorAll(selector).length, 1);
+    cell.querySelector(selector).remove();
+    await waitForCondition(() => cell.querySelector(selector)?.getAttribute("aria-pressed") === "true");
+    assert.equal(h.button().disabled, true);
+    assert.equal(h.recorders.length, 1);
+    h.click(cell.querySelector(selector));
+    await waitForCondition(() => h.downloads[0].done);
+    assert.equal(h.button().disabled, false);
 });
 
 test("recording a VOD multiview tile captures and names only its own video", async (t) => {

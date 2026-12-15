@@ -287,8 +287,18 @@
                 for (const row of rows || []) classifyBaselineRow(row, previousUserId, readable);
             }
             observer = createMutationObserverSync({
-                target: () => document.querySelector(LOG_SELECTOR),
-                options: { childList: true, subtree: true, characterData: true },
+                target: LOG_SELECTOR,
+                targetAttributeFilter: ["role", "id"],
+                options: {
+                    childList: true,
+                    subtree: true,
+                    characterData: true,
+                    attributeFilter: root.utils.CHAT_ROW_REUSE_ATTRIBUTES,
+                },
+                onTargetLost: () => {
+                    log = null;
+                    dirtyRows.clear();
+                },
                 onObserved: (_observer, target) => {
                     log = target;
                     scan();

@@ -176,7 +176,7 @@ test("export downloads the worker's file and import shows a preview before any w
     assert.match(text, /방송 알림 대상1개 채널 · 바뀜/);
     assert.match(text, /시청 기록, 카테고리·태그 제외 목록, 로그인 정보는 현재 값 유지/);
     assert.match(text, /이 버전에서 지원하지 않는 옵션 1개 제외/);
-    assert.match(text, /진행 중인 방송은 건너뛰고 다음 새 방송부터 알림·자동 열기 적용/);
+    assert.match(text, /진행 중인 방송은 건너뛰고 다음 새 방송부터 알림·자동 탭 열기 적용/);
     assert.equal(h.chrome.testState.sync.chatPosition, undefined, "previewing writes nothing");
     const locked = queryOption(h.document, "chatTimestampEnabled");
     assert.equal(locked.disabled, true, "option editing is locked while the restore owns the stored options");
@@ -254,7 +254,7 @@ test("denied permissions write nothing and offer importing with only those featu
     const fallback = [...h.panel.querySelectorAll("button")].find((button) =>
         button.textContent.includes("기능은 켜지 않고 불러오기")
     );
-    assert.equal(fallback.textContent, "방송 시작 데스크톱 알림 기능은 켜지 않고 불러오기");
+    assert.equal(fallback.textContent, "데스크톱 알림 기능은 켜지 않고 불러오기");
     assert.equal(h.document.activeElement, fallback);
     h.replies.push({
         ok: true,
@@ -268,7 +268,7 @@ test("denied permissions write nothing and offer importing with only those featu
     await waitForCondition(() => h.panel.hidden);
     assert.deepEqual(plain(h.backupMessages.at(-1).disabledOptionKeys), ["liveStartNotificationsEnabled"]);
     assert.equal(h.chrome.testState.permissionRequests.length, 1, "the fallback does not ask again");
-    assert.match(h.message(), /권한이 없는 방송 시작 데스크톱 알림 기능은 꺼짐/);
+    assert.match(h.message(), /권한이 없는 데스크톱 알림 기능은 꺼짐/);
 });
 
 test("permissions follow only the features the file turns on, and denial keeps just those off", async (t) => {
@@ -398,7 +398,7 @@ test("choosing to import without permissions survives a re-confirmation in the s
     h.replies.push({ ok: true, result: { status: "reconfirm", fingerprint: "fp-2", summary: keptOff } });
     [...h.panel.querySelectorAll("button")].find((button) => button.textContent.includes("켜지 않고 불러오기")).click();
     await waitForCondition(() => /다시 확인/.test(h.panel.textContent));
-    assert.match(h.panel.textContent, /권한이 없는 방송 시작 데스크톱 알림 기능은 끈 상태로 불러오기/);
+    assert.match(h.panel.textContent, /권한이 없는 데스크톱 알림 기능은 끈 상태로 불러오기/);
     assert.doesNotMatch(h.panel.textContent, /권한 요청 가능/);
     h.replies.push({ ok: true, result: { status: "applied", summary: keptOff, conflicts: [] } });
     h.panel.querySelector(".primary-button").click();

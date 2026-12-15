@@ -422,7 +422,117 @@ test("a long-open options page saves only its edits and keeps a value changed el
     assert.equal(stored.autoQualityEnabled, true);
     assert.equal(ui.option("skipSeconds").value, "10", "the form shows the value read inside the settings lock");
     assert.equal(ui.notice().dataset.state, "saved");
-    assert.equal(ui.message(), "옵션 저장 완료.");
+    assert.equal(ui.message(), "설정 저장 완료.");
+});
+
+test("a theme-only save preserves exact imported percentages including values between slider steps", async (t) => {
+    const { dom, setCalls, stored, externalWrite } = await createOptionsFixture(
+        t,
+        savedProfile({
+            ambientEnabled: true,
+            videoBrightnessEnabled: true,
+            ambientIntensity: 63,
+            videoBrightnessLevel: 137,
+        })
+    );
+    const ui = optionControls(dom);
+    const theme = ui.option("optionsTheme");
+    for (const [ambientIntensity, videoBrightnessLevel] of [
+        [63, 137],
+        [11, 52],
+        [99, 199],
+        [60, 135],
+    ]) {
+        const values = { ambientIntensity, videoBrightnessLevel };
+        externalWrite(values);
+        for (const [key, value] of Object.entries(values)) {
+            const input = ui.option(key);
+            // Chrome rounds a range value on assignment. jsdom instead reports the mismatch.
+            assert.equal(input.validity.stepMismatch, false, key);
+            assert.equal(input.valueAsNumber, value);
+            assert.equal(input.getAttribute("aria-valuetext"), `${value}%`);
+            assert.equal(dom.window.document.querySelector(`output[for="${key}"]`).textContent, `${value}%`);
+        }
+        assert.equal(dom.window.CheeseSpannerOptionsPage.hasUnsavedChanges(), false);
+        theme.click();
+        assert.equal(ui.notice().textContent, "변경 1개");
+        ui.save();
+        await waitForCallbacks();
+        const write = setCalls.shift();
+        assert.deepEqual(write.values, { optionsTheme: theme.value });
+        write.complete();
+        assert.deepEqual(
+            [stored.ambientIntensity, stored.videoBrightnessLevel],
+            [ambientIntensity, videoBrightnessLevel]
+        );
+        assert.equal(ui.notice().dataset.state, "saved");
+    }
+});
+
+test("editing a restored percentage resumes five-percent controls without changing the other slider", async (t) => {
+    const { dom, setCalls, stored } = await createOptionsFixture(
+        t,
+        savedProfile({
+            ambientEnabled: true,
+            videoBrightnessEnabled: true,
+            ambientIntensity: 63,
+            videoBrightnessLevel: 137,
+        })
+    );
+    const ui = optionControls(dom);
+    // First arrow down from 63, and first arrow up from 137, must not step in the opposite direction.
+    ui.setNumber("ambientIntensity", 62);
+    assert.equal(ui.option("ambientIntensity").value, "60");
+    assert.equal(ui.option("ambientIntensity").step, "5");
+    ui.save();
+    await waitForCallbacks();
+    assert.deepEqual(setCalls[0].values, { ambientIntensity: 60 });
+    ui.setNumber("videoBrightnessLevel", 138);
+    setCalls[0].complete();
+    assert.equal(stored.videoBrightnessLevel, 137);
+    assert.equal(ui.option("videoBrightnessLevel").value, "140");
+    assert.equal(ui.option("videoBrightnessLevel").step, "5");
+    assert.equal(ui.notice().textContent, "변경 1개");
+    dom.window.document.getElementById("discardChanges").click();
+    assert.equal(ui.option("videoBrightnessLevel").value, "137");
+    assert.equal(ui.option("videoBrightnessLevel").validity.valid, true);
+});
+
+test("an automatically unchecked permission toggle cannot overwrite a later choice from another window", async (t) => {
+    const key = "followingPreviewTooltipEnabled";
+    const { dom, externalWrite, setCalls, stored } = await createOptionsFixture(t, savedProfile({ [key]: false }));
+    dom.window.chrome.permissions.request = (_spec, complete) => complete(false);
+    const ui = optionControls(dom);
+    ui.setChecked(key, true);
+    ui.save();
+    assert.equal(ui.option(key).checked, false);
+    assert.equal(setCalls.length, 0);
+    assert.equal(ui.notice().dataset.state, "saved");
+    externalWrite({ [key]: true });
+    const afterSync = ui.option(key).checked;
+    ui.option("optionsTheme").click();
+    ui.save();
+    await waitForCallbacks();
+    setCalls[0].complete();
+    assert.equal(stored[key], true);
+    assert.equal(afterSync, true);
+    assert.deepEqual(setCalls[0].values, { optionsTheme: "light" });
+});
+
+test("a permission denial keeps a newer saved selection delivered while the request was open", async (t) => {
+    const key = "liveMultiviewEnabled";
+    const { dom, externalWrite, setCalls } = await createOptionsFixture(t, savedProfile({ [key]: false }));
+    let reply;
+    dom.window.chrome.permissions.request = (_spec, complete) => (reply = complete);
+    const ui = optionControls(dom);
+    ui.setChecked(key, true);
+    ui.save();
+    externalWrite({ [key]: true });
+    reply(false);
+    assert.equal(ui.option(key).checked, true);
+    assert.equal(ui.notice().dataset.state, "saved");
+    assert.doesNotMatch(ui.message(), /선택 해제/);
+    assert.equal(setCalls.length, 0);
 });
 
 test("storage changes refresh untouched fields, keep pending edits, and survive a write in flight", async (t) => {
@@ -478,7 +588,7 @@ for (const notified of [true, false]) {
         assert.equal(stored.skipSeconds, 20);
         assert.equal(ui.option("skipSeconds").value, "20");
         assert.equal(ui.notice().dataset.state, "saved");
-        assert.equal(ui.message(), "옵션 저장 완료. 다른 화면에서도 바뀐 항목 1개는 이 화면의 값으로 저장.");
+        assert.equal(ui.message(), "설정 저장 완료. 다른 화면에서도 바뀐 항목 1개는 이 화면의 값으로 저장.");
     });
 }
 
@@ -600,7 +710,7 @@ test("a speed key saved elsewhere never mixes into this page's unsaved speed key
     assert.deepEqual(speedTrio(stored), ["KeyA", "KeyE", "KeyD"], "the user's keys are saved, not the defaults");
     assert.deepEqual(ui.form(), ["KeyA", "KeyE", "KeyD"]);
     assert.equal(ui.notice().dataset.state, "saved");
-    assert.equal(ui.message(), "옵션 저장 완료. 다른 화면에서도 바뀐 항목 1개는 이 화면의 값으로 저장.");
+    assert.equal(ui.message(), "설정 저장 완료. 다른 화면에서도 바뀐 항목 1개는 이 화면의 값으로 저장.");
 });
 
 test("speed keys from elsewhere apply as one unit, and a touched key keeps this page's whole set", async (t) => {
@@ -619,7 +729,7 @@ test("speed keys from elsewhere apply as one unit, and a touched key keeps this 
     await waitForCallbacks();
     setCalls[0].complete();
     assert.deepEqual(speedTrio(stored), ["KeyB", "KeyA", "KeyD"]);
-    assert.equal(ui.message(), "옵션 저장 완료. 다른 화면에서도 바뀐 항목 2개는 이 화면의 값으로 저장.");
+    assert.equal(ui.message(), "설정 저장 완료. 다른 화면에서도 바뀐 항목 2개는 이 화면의 값으로 저장.");
 });
 
 test("a duplicated speed key in the form is never saved as the default keys", async (t) => {

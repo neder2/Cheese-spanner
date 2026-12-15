@@ -130,8 +130,14 @@ test("standalone options explain where to open the guide and preserve unsaved ed
     quality.checked = false;
     dispatch(h.dom, quality, "change");
     const selectedTab = h.document.querySelector('.tab[aria-selected="true"]').dataset.tab;
-    h.document.getElementById("updateGuideReplay").click();
-    await waitForCondition(() => h.document.getElementById("updateGuideStatus").textContent.includes("확장 아이콘"));
+    const route = h.document.getElementById("updateGuideRoute");
+    assert.equal(route.hidden, false);
+    assert.match(route.textContent, /치지직 탭에서 확장 아이콘 → 화면 정리 → 새 기능 다시보기/);
+    assert.match(h.document.getElementById("updateGuideStatus").textContent, /자동 안내를 꺼도/);
+    const replay = h.document.getElementById("updateGuideReplay");
+    assert.equal(replay.disabled, true);
+    assert.ok(replay.closest("[hidden]"));
+    replay.click();
     assert.equal(h.document.querySelector('.tab[aria-selected="true"]').dataset.tab, selectedTab);
     assert.equal(h.document.querySelector("[data-bcug-view]"), null);
     assert.equal(quality.checked, false);
@@ -143,6 +149,8 @@ test("standalone options explain where to open the guide and preserve unsaved ed
 
 test("popup replay targets only its active CHZZK top frame and closes only after acknowledgement", async (t) => {
     const h = await fixture(t, { popup: true });
+    assert.equal(h.document.getElementById("updateGuideReplay").closest("[hidden]"), null);
+    assert.equal(h.document.getElementById("updateGuideRoute").hidden, true);
     h.document.getElementById("updateGuideReplay").click();
     await waitForCondition(() => h.calls.close === 1);
     assert.equal(h.calls.send.length, 1);

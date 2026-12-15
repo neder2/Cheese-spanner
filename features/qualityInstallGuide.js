@@ -66,7 +66,7 @@
     }
 
     function enabled() {
-        return requested() && /^\/live\/[^/]+\/?$/.test(location.pathname);
+        return requested() && /^\/live\/[^/]+(?:\/simple)?\/?$/.test(location.pathname);
     }
 
     function publish() {

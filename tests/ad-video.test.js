@@ -33,10 +33,12 @@ function createAdController(window) {
     // 배포 AdsPlayer의 소스 setter 및 소스가 없을 때 initAd의 조기 반환 계약.
     const prototype = {
         _attachSourceObject(value) {
+            if (this.attached !== value) this._client = null;
             this.attached = value;
         },
         initAd() {
             if (!this.attached) return;
+            this.attached.handshakeVersion("*");
             this.attached.prepare();
         },
         stopAd() {},
@@ -62,12 +64,19 @@ function createAdController(window) {
 
 function createVodAdSource(prepare = () => {}) {
     return {
+        // The direct SDK request has these own data fields even before the first handshake.
+        _pendingLoadModulePromise: null,
+        _handshakeVersion: undefined,
+        _lastRequest: undefined,
+        _client: undefined,
         _videoScheduleInfo: {
             adScheduleParam: { adScheduleId: "CHZZK_NDP_SCH" },
             customParam: { svc: "chzzk_video" },
         },
         setVideoScheduleInfo() {},
-        handshakeVersion() {},
+        handshakeVersion(version) {
+            this._handshakeVersion = version;
+        },
         initAd() {},
         prepare,
     };
@@ -1746,7 +1755,9 @@ test("unconfirmed settings and late OFF calls preserve all later wrappers and na
     let preparations = 0;
     const ad = createVodAdSource(() => preparations++);
     ad._videoScheduleInfo.customParam.svc = "chzzk_live";
+    const nativeInit = controller.initAd;
     controller.srcObject = ad;
+    assert.equal(controller.initAd, nativeInit);
     controller.initAd();
     const h = createScheduleHarness(window);
     const map = new window.WeakMap();
@@ -1756,6 +1767,7 @@ test("unconfirmed settings and late OFF calls preserve all later wrappers and na
     assert.equal(h.calls.at(-1).schedule, schedule);
     assert.deepEqual(parse(window, measured), measured);
     setEnabled(window, true);
+    assert.equal(controller.initAd, nativeInit, "the native handshake already ran");
     controller.srcObject = ad;
     assert.equal(controller.srcObject, ad, "initialization before settings confirmation cannot be rearmed");
     const root = controller.videoSlot.parentElement;
@@ -2369,5 +2381,330 @@ test("unrelated ancestor state changes do not invalidate unchanged schedule owne
         h.manager.loadWithAdSchedule(input);
         assert.equal(h.calls.at(-1).schedule.adBreaks[0].adSources.length, 0);
         assert.equal(input.adBreaks[0].adSources.length, 1);
+    }
+});
+
+test("mid-roll allows null-to-player alternate commit on live routes while rejecting distinct player conflicts", (t) => {
+    for (const ownerHasPlayer of [true, false]) {
+        const window = createPage(t);
+        window.eval(source);
+        const controller = createAdController(window);
+        wrapControllerVideoSlot(window, controller);
+        controller.viewSlot = controller.videoSlot.shadowRoot.appendChild(window.document.createElement("div"));
+        const sharedInfo = { adVideoContainer: controller.viewSlot, contentVideo: controller.videoSlot };
+        const sharedManager = {
+            getAdDisplayContainerInfo: () => sharedInfo,
+            loadWithAdSchedule() {},
+            startAdSchedule() {},
+        };
+        const h = createScheduleHarness(window);
+        const player = { adsController: controller };
+        h.owner.memoizedProps.player = ownerHasPlayer ? player : null;
+        h.owner.alternate = {
+            ...h.owner,
+            memoizedProps: { ...h.owner.memoizedProps, player: ownerHasPlayer ? null : player },
+        };
+        const map = new window.WeakMap();
+        map.set(controller.viewSlot, sharedManager);
+        map.set(h.container, h.manager);
+        h.manager.getAdDisplayContainerInfo = () => sharedInfo;
+        const input = liveSchedule("w_live_chzzk_naver_va_mid");
+        h.manager.loadWithAdSchedule(input);
+        assert.equal(
+            h.calls.at(-1).schedule.adBreaks[0].adSources.length,
+            0,
+            "first player commit with null alternate should block shared mid-roll"
+        );
+
+        // Two distinct non-null player objects remain a conflict and pass through untouched.
+        h.owner.memoizedProps.player = player;
+        h.owner.alternate.memoizedProps.player = { adsController: controller };
+        h.manager.loadWithAdSchedule(input);
+        assert.equal(h.calls.at(-1).schedule, input);
+
+        // A player change during display inspection must still invalidate ownership.
+        h.owner.alternate.memoizedProps.player = null;
+        let mutated = false;
+        h.manager.getAdDisplayContainerInfo = () => {
+            if (!mutated) {
+                mutated = true;
+                h.owner.alternate.memoizedProps.player = { adsController: controller };
+            }
+            return sharedInfo;
+        };
+        h.manager.loadWithAdSchedule(input);
+        assert.equal(h.calls.at(-1).schedule, input);
+    }
+});
+
+test("schedule registrations observed before settings load activate on ON and stay untouched on OFF", (t) => {
+    const onWin = createPage(t, "/live/measured-channel", null);
+    onWin.eval(source);
+    const controller = createAdController(onWin);
+    wrapControllerVideoSlot(onWin, controller);
+    controller.viewSlot = controller.videoSlot.shadowRoot.appendChild(onWin.document.createElement("div"));
+    const sharedInfo = { adVideoContainer: controller.viewSlot, contentVideo: controller.videoSlot };
+    const sharedManager = {
+        getAdDisplayContainerInfo: () => sharedInfo,
+        loadWithAdSchedule() {},
+        startAdSchedule() {},
+    };
+    const h = createScheduleHarness(onWin);
+    h.owner.memoizedProps.player = { adsController: controller };
+    const stale = createScheduleHarness(onWin);
+    const map = new onWin.WeakMap();
+    const originalLoad = h.manager.loadWithAdSchedule;
+    const staleOriginalLoad = stale.manager.loadWithAdSchedule;
+
+    map.set(controller.viewSlot, sharedManager);
+    map.set(h.container, h.manager);
+    map.set(stale.container, stale.manager);
+    map.delete(stale.container);
+
+    // Before settings load, nothing is mutated or blocked.
+    assert.equal(h.manager.loadWithAdSchedule, originalLoad);
+    const early = liveSchedule();
+    h.manager.loadWithAdSchedule(early);
+    assert.equal(h.calls.at(-1).schedule, early);
+
+    // Once settings confirm ON, still-registered managers are wrapped and block schedules.
+    setEnabled(onWin, true);
+    assert.notEqual(h.manager.loadWithAdSchedule, originalLoad);
+    assert.equal(stale.manager.loadWithAdSchedule, staleOriginalLoad, "deleted registration is not activated");
+    h.manager.getAdDisplayContainerInfo = () => sharedInfo;
+    const midInput = liveSchedule("w_live_chzzk_naver_va_mid");
+    h.manager.loadWithAdSchedule(midInput);
+    assert.equal(h.calls.at(-1).schedule.adBreaks[0].adSources.length, 0);
+
+    // If settings confirm OFF, pending registrations are discarded without ever mutating the manager.
+    const offWin = createPage(t, "/live/measured-channel", null);
+    offWin.eval(source);
+    const offH = createScheduleHarness(offWin);
+    const offOriginalLoad = offH.manager.loadWithAdSchedule;
+    new offWin.WeakMap().set(offH.container, offH.manager);
+    setEnabled(offWin, false);
+    assert.equal(offH.manager.loadWithAdSchedule, offOriginalLoad);
+    const offInput = liveSchedule();
+    offH.manager.loadWithAdSchedule(offInput);
+    assert.equal(offH.calls.at(-1).schedule, offInput);
+});
+
+test("a second WeakMap cannot revive a revoked pending schedule or shared player registration", (t) => {
+    for (const revoke of ["delete", "replace"]) {
+        const win = createPage(t, "/live/measured-channel", null);
+        win.eval(source);
+        const registry = new win.WeakMap();
+        const duplicate = new win.WeakMap();
+        const entry = createScheduleHarness(win);
+        const mid = createScheduleHarness(win);
+        const controller = createAdController(win);
+        controller.viewSlot = controller.videoSlot.parentElement.appendChild(win.document.createElement("div"));
+        const info = { adVideoContainer: controller.viewSlot, contentVideo: controller.videoSlot };
+        const shared = { getAdDisplayContainerInfo: () => info, loadWithAdSchedule() {}, startAdSchedule() {} };
+        mid.owner.memoizedProps.player = { adsController: controller };
+        registry.set(mid.container, mid.manager);
+        mid.manager.getAdDisplayContainerInfo = () => info;
+
+        for (const [container, manager] of [
+            [entry.container, entry.manager],
+            [controller.viewSlot, shared],
+        ]) {
+            registry.set(container, manager);
+            duplicate.set(container, manager);
+            if (revoke === "delete") registry.delete(container);
+            else registry.set(container, {});
+        }
+
+        setEnabled(win, true);
+        for (const h of [entry, mid]) {
+            const input = liveSchedule(h === entry ? "w_live_chzzk_naver_va" : "w_live_chzzk_naver_va_mid");
+            h.manager.loadWithAdSchedule(input);
+            assert.equal(h.calls.at(-1).schedule, input, revoke);
+            assert.equal(h.manager.startAdSchedule(), "prepare");
+        }
+    }
+});
+
+test("a fresh registration after pending manager removal can take ownership before ON", (t) => {
+    const win = createPage(t, "/live/measured-channel", null);
+    win.eval(source);
+    const h = createScheduleHarness(win);
+    const first = new win.WeakMap();
+    const next = new win.WeakMap();
+    first.set(h.container, h.manager);
+    first.delete(h.container);
+    next.set(h.container, h.manager);
+    setEnabled(win, true);
+    h.manager.loadWithAdSchedule(liveSchedule());
+    assert.equal(h.manager.startAdSchedule(), "SCHEDULE_COMPLETE");
+    next.delete(h.container);
+    h.manager.loadWithAdSchedule(liveSchedule());
+    assert.equal(h.manager.startAdSchedule(), "prepare");
+});
+
+test("pending mid-roll manager switched to shared player display before settings load still blocks after ON", (t) => {
+    const win = createPage(t, "/live/measured-channel", null);
+    win.eval(source);
+    const controller = createAdController(win);
+    wrapControllerVideoSlot(win, controller);
+    controller.viewSlot = controller.videoSlot.shadowRoot.appendChild(win.document.createElement("div"));
+    const sharedInfo = { adVideoContainer: controller.viewSlot, contentVideo: controller.videoSlot };
+    const sharedManager = {
+        getAdDisplayContainerInfo: () => sharedInfo,
+        loadWithAdSchedule() {},
+        startAdSchedule() {},
+    };
+    const owned = createScheduleHarness(win);
+    owned.owner.memoizedProps.player = { adsController: controller };
+    const unowned = createScheduleHarness(win);
+    unowned.owner.memoizedProps.player = { adsController: controller };
+    const map = new win.WeakMap();
+
+    map.set(controller.viewSlot, sharedManager);
+    map.set(owned.container, owned.manager);
+    map.set(unowned.container, unowned.manager);
+
+    // Switch display info BEFORE settings confirm ON (matches MidAd.setAdDisplayContainerInfo order).
+    owned.manager.getAdDisplayContainerInfo = () => sharedInfo;
+    unowned.manager.getAdDisplayContainerInfo = () => ({
+        adVideoContainer: win.document.createElement("div"),
+        contentVideo: controller.videoSlot,
+    });
+
+    setEnabled(win, true);
+
+    const midInput = liveSchedule("w_live_chzzk_naver_va_mid");
+    owned.manager.loadWithAdSchedule(midInput);
+    assert.equal(owned.calls.at(-1).schedule.adBreaks[0].adSources.length, 0);
+    assert.equal(owned.manager.startAdSchedule(), "SCHEDULE_COMPLETE");
+
+    // Ownership validation at schedule time still rejects an unowned display target.
+    unowned.manager.loadWithAdSchedule(midInput);
+    assert.equal(unowned.calls.at(-1).schedule, midInput);
+    assert.equal(unowned.manager.startAdSchedule(), "prepare");
+});
+
+test("direct and wrapped sources assigned before settings load activate only after ON", async (t) => {
+    const vodWin = createPage(t, "/video/123", null);
+    vodWin.eval(source);
+    const vodController = createAdController(vodWin);
+    let vodPrepares = 0;
+    const vodAd = createVodAdSource(() => vodPrepares++);
+    const originalInit = vodController.initAd;
+    vodController.srcObject = vodAd;
+    assert.equal(vodController.initAd, originalInit);
+    assert.equal(Object.hasOwn(vodController, "initAd"), false);
+    assert.equal(vodController.srcObject, vodAd, "before settings load, srcObject stays native");
+    setEnabled(vodWin, true);
+    assert.notEqual(vodController.initAd, originalInit);
+    vodController.initAd();
+    assert.equal(vodController.srcObject, null);
+    assert.equal(vodPrepares, 0);
+
+    const liveWin = createPage(t, "/live/measured-channel", null);
+    liveWin.eval(source);
+    const liveController = createWrappedLiveController(liveWin);
+    const state = createWrappedLiveSource();
+    liveController.srcObject = state.wrapped;
+    assert.equal(Object.hasOwn(Object.getOwnPropertyDescriptor(state.wrapped._init, "linearAdRequest"), "value"), true);
+    setEnabled(liveWin, true);
+    const client = await state.wrapped.initAd("native-arg");
+    assert.equal(client.client, undefined);
+    assert.equal(state.calls.length, 0);
+
+    const offWin = createPage(t, "/video/123", null);
+    offWin.eval(source);
+    const offController = createAdController(offWin);
+    const laterController = createAdController(offWin);
+    const offInit = offController.initAd;
+    const laterInit = laterController.initAd;
+    let offPrepares = 0;
+    const offAd = createVodAdSource(() => offPrepares++);
+    offController.srcObject = offAd;
+    assert.equal(offController.initAd, offInit);
+    setEnabled(offWin, false);
+    assert.equal(offController.initAd, offInit);
+    assert.equal(Object.hasOwn(offController, "initAd"), false);
+    offController.initAd();
+    assert.equal(offController.srcObject, offAd);
+    assert.equal(offPrepares, 1);
+    laterController.srcObject = offAd;
+    assert.equal(laterController.initAd, laterInit);
+    assert.equal(Object.hasOwn(laterController, "initAd"), false);
+    laterController.initAd();
+    assert.equal(offPrepares, 2);
+});
+
+test("ON preserves direct requests already starting or with unverifiable initial state", (t) => {
+    for (const change of [
+        (ad) => (ad._pendingLoadModulePromise = Promise.resolve()),
+        (ad) => (ad._handshakeVersion = "*"),
+        (ad) => (ad._lastRequest = { videoId: "123" }),
+        (ad) => (ad._client = {}),
+        (_ad, controller) => (controller._client = {}),
+        (ad) => delete ad._lastRequest,
+        (ad) => Object.defineProperty(ad, "_client", { get: () => undefined }),
+        (_ad, controller) => (controller.initAd = () => {}),
+    ]) {
+        const win = createPage(t, "/video/123", null);
+        win.eval(source);
+        const controller = createAdController(win);
+        const ad = createVodAdSource();
+        controller.srcObject = ad;
+        change(ad, controller);
+        const currentInit = controller.initAd;
+        setEnabled(win, true);
+        assert.equal(controller.initAd, currentInit);
+        controller.srcObject = ad;
+        controller.initAd();
+        assert.equal(controller.srcObject, ad);
+        assert.equal(
+            JSON.parse(win.document.documentElement.getAttribute("data-cheese-spanner-ad-video-status"))
+                .blockedVodSources,
+            0
+        );
+        controller.srcObject = createVodAdSource();
+        assert.equal(controller.srcObject, null);
+    }
+});
+
+test("a pre-settings source is rechecked at initAd even if reassigned while its handshake settles", (t) => {
+    const win = createPage(t, "/video/123", null);
+    win.eval(source);
+    const controller = createAdController(win);
+    let prepares = 0;
+    const ad = createVodAdSource(() => prepares++);
+    controller.srcObject = ad;
+    setEnabled(win, true);
+    controller.srcObject = ad;
+    assert.equal(controller.srcObject, ad);
+    ad._handshakeVersion = "*";
+    controller.initAd();
+    assert.equal(controller.srcObject, ad);
+    assert.equal(prepares, 1);
+});
+
+test("OFF restores inherited and own initAd descriptors and disarms saved guards", (t) => {
+    for (const own of [false, true]) {
+        const win = createPage(t, "/video/123", null);
+        win.eval(source);
+        const controller = createAdController(win);
+        if (own) controller.initAd = controller.initAd.bind(controller);
+        const original = controller.initAd;
+        const descriptor = Object.getOwnPropertyDescriptor(controller, "initAd");
+        let prepares = 0;
+        const ad = createVodAdSource(() => prepares++);
+        controller.srcObject = ad;
+        setEnabled(win, true);
+        const guard = controller.initAd;
+        assert.notEqual(guard, original);
+        setEnabled(win, false);
+        assert.equal(controller.initAd, original);
+        assert.deepEqual(Object.getOwnPropertyDescriptor(controller, "initAd"), descriptor);
+        guard.call(controller);
+        assert.equal(controller.srcObject, ad);
+        assert.equal(prepares, 1);
+        controller.srcObject = createVodAdSource();
+        assert.equal(controller.initAd, original);
     }
 });

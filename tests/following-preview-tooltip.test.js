@@ -2291,6 +2291,7 @@ test("hiding the tab ends an injected list preview and its enlargement", async (
 
 test("injected list cards keep their active marker without sidebar green border highlight", async (t) => {
     const injected = createInjectedListPreviewDom();
+    installFakeHls(injected.dom);
     t.after(() => injected.dom.window.close());
     injected.dom.window.fetch = async () => ({
         ok: true,
@@ -2312,6 +2313,7 @@ test("injected list cards keep their active marker without sidebar green border 
     );
 
     const sidebar = createFollowingPreviewDom();
+    installFakeHls(sidebar.dom);
     t.after(() => sidebar.dom.window.close());
     sidebar.dom.window.fetch = async () => ({
         ok: true,

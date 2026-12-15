@@ -130,6 +130,7 @@
     }
 
     function stopRefreshTimer() {
+        cachedRefreshButton = null;
         if (refreshTimer) {
             clearInterval(refreshTimer);
             refreshTimer = null;
@@ -138,9 +139,11 @@
     }
 
     function applyOptions(options) {
+        const previousInterval = getIntervalMs();
         featureOptions = options;
-        stopRefreshTimer();
-        if (isEnabled()) startRefreshTimer();
+        if (!isEnabled()) stopRefreshTimer();
+        else if (!refreshTimer) startRefreshTimer();
+        else if (previousInterval !== getIntervalMs()) restartRefreshTimer();
     }
 
     bindFeatureOptions(applyOptions);

@@ -108,19 +108,23 @@ function evalRepoScript(dom, ...parts) {
     dom.window.eval(readRepoFile(...parts));
 }
 
-function loadChatTools(dom, { onParse } = {}) {
+function loadChatTools(dom, { onParse, onVisibleText } = {}) {
     evalRepoScript(dom, "shared", "settings.js");
     evalRepoScript(dom, "shared", "data.js");
     evalRepoScript(dom, "content.js");
     evalRepoScript(dom, "shared", "uiTheme.js");
     evalRepoScript(dom, "features", "chatTools", "parser.js");
-    if (onParse) {
+    if (onParse || onVisibleText) {
         const namespace = dom.window.CheeseSpanner.chatTools;
         const parser = namespace.parser;
         namespace.parser = {
             ...parser,
+            getVisibleText(element, context) {
+                onVisibleText?.(element);
+                return parser.getVisibleText(element, context);
+            },
             parseChatRow(row) {
-                onParse(row);
+                onParse?.(row);
                 return parser.parseChatRow(row);
             },
         };
@@ -929,6 +933,23 @@ test("a connected chat list moved out of the native aside cannot contribute mess
     next.innerHTML = managerChat("관리자", "올바른 목록의 공지", "next");
     await waitForCondition(() => collectedTexts(document).includes("올바른 목록의 공지"));
     assert.deepEqual(collectedTexts(document), ["첫 공지", "올바른 목록의 공지"]);
+});
+
+test("a log that leaves the chat aside also releases its blind reveal and restores the native notice", async (t) => {
+    const { dom } = createPageDom(
+        '<div class="chat-row" data-chat-id="removed"><span class="nickname">viewer</span>' +
+            '<span class="message">블라인드 처리된 메시지입니다.</span><span class="original-text" hidden>표본 원문</span></div>'
+    );
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    const log = document.querySelector(".chat-list");
+    loadChatTools(dom);
+    await waitForCondition(() => document.querySelector(".bcct-moderator-trigger"));
+    assert.equal(log.querySelector(".bcct-blind-reveal")?.textContent, "표본 원문");
+    document.body.append(log);
+    await waitForCondition(() => !log.querySelector(".bcct-blind-reveal"));
+    assert.equal(log.querySelector("[data-bcct-blind-masked], [data-bcct-blind-processed]"), null);
+    assert.equal(log.querySelector(".message").textContent, "블라인드 처리된 메시지입니다.");
 });
 
 test("observation switches to the preferred log while the previous list remains in a chat aside", async (t) => {
@@ -2097,6 +2118,53 @@ test("standalone chat places collection on the left without reparenting zoom or 
     assert.equal(document.querySelector(".bcct-moderator-trigger").hasAttribute("data-bcct-popup"), false);
 });
 
+for (const popup of [false, true]) {
+    test(`idle ${popup ? "popup" : "live"} header replacements reconnect one working trigger and keep the open collection`, async (t) => {
+        const { dom, chrome } = createPageDom(activityChat("header-test"));
+        t.after(() => closeChatToolsDom(dom));
+        if (popup) dom.reconfigure({ url: `https://chzzk.naver.com/live/${"a".repeat(32)}/chat` });
+        const { document } = dom.window;
+        const header = document.querySelector(".chat-header");
+        const native = header.cloneNode(true);
+        loadChatTools(dom);
+        await waitForCondition(() => moderatorRows(document).length === 1);
+        const box = document.querySelector(".bcct-moderator-box");
+        const list = document.querySelector(".chat-list");
+        const row = moderatorRows(document)[0];
+        openModeratorPanel(document);
+        assert.equal(box.dataset.open, "1");
+
+        const replacement = native.cloneNode(true);
+        header.replaceWith(replacement);
+        await waitForCondition(() => replacement.querySelector(".bcct-moderator-trigger"));
+        replacement.replaceChildren(...native.cloneNode(true).childNodes);
+        await waitForCondition(() => replacement.querySelector(".bcct-moderator-trigger"));
+        assert.equal(document.querySelector(".chat-list"), list);
+        assert.equal(document.querySelector(".bcct-moderator-box"), box);
+        assert.equal(moderatorRows(document)[0], row);
+        assert.equal(document.querySelectorAll(".bcct-moderator-trigger").length, 1);
+        const trigger = replacement.querySelector(".bcct-moderator-trigger");
+        assert.equal(trigger.getAttribute("aria-expanded"), "true");
+        assert.equal(
+            popup ? trigger.parentElement : trigger.nextElementSibling,
+            popup ? replacement : replacement.querySelector(".chat-more")
+        );
+        trigger.click();
+        assert.equal(box.dataset.open, "0");
+
+        replacement.replaceWith(native);
+        await Promise.resolve();
+        for (const listener of chrome.testState.storageChangeListeners) {
+            listener({ chatToolsModeratorBoxEnabled: { newValue: false } }, "sync");
+        }
+        // A repair queued before OFF must not restore the trigger on the next 120 ms scan.
+        await new Promise((resolve) => setTimeout(resolve, 220));
+        assert.equal(document.querySelector(".bcct-moderator-trigger"), null);
+        assert.equal(document.querySelector(".bcct-moderator-box"), null);
+        assert.equal(native.querySelector(".chat-more").parentElement, native);
+    });
+}
+
 test("moderator trigger moves to a native chat header that mounts later", async (t) => {
     const { dom } = createPageDom("");
     t.after(() => closeChatToolsDom(dom));
@@ -2128,6 +2196,96 @@ test("moderator trigger moves to a native chat header that mounts later", async 
     const trigger = mountedHeader.querySelector(".bcct-moderator-trigger");
     const menuButton = mountedHeader.querySelector(".chat-more");
     assert.equal(trigger.nextElementSibling, menuButton);
+});
+
+test("a temporary header gap leaves native nickname buttons inside their messages", async (t) => {
+    const { dom } = createPageDom(managerChat("매니저", "채팅", "header-gap"));
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    const header = document.querySelector(".chat-header");
+    const next = header.cloneNode(true);
+    const author = document.querySelector(".chat-list button");
+    author.setAttribute("aria-label", "프로필 더보기");
+    const originalParent = author.parentElement;
+    loadChatTools(dom);
+    await waitForCondition(() => moderatorRows(document).length === 1);
+    header.remove();
+    await waitForCondition(() => document.querySelector(".bcct-moderator-trigger"));
+    assert.ok(author.parentElement === originalParent, "the original profile button must not become a header menu");
+    assert.equal(document.querySelector(".chat-list .bcct-moderator-trigger"), null);
+    document.querySelector("aside").prepend(next);
+    await waitForCondition(() => next.querySelector(".bcct-moderator-trigger"));
+    assert.equal(document.querySelectorAll(".bcct-moderator-trigger").length, 1);
+    assert.equal(moderatorRows(document).length, 1);
+});
+
+test("cloning the active chat header and then turning collection off leaves only native controls", async (t) => {
+    const { dom, chrome } = createPageDom("");
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    const header = document.querySelector(".chat-header");
+    loadChatTools(dom);
+    await waitForCondition(() => header.querySelector(".bcct-moderator-trigger"));
+    const copy = header.cloneNode(true);
+    header.replaceWith(copy);
+    for (const listener of chrome.testState.storageChangeListeners) {
+        listener({ chatToolsModeratorBoxEnabled: { newValue: false } }, "sync");
+    }
+    assert.equal(copy.querySelector(".bcct-moderator-trigger"), null);
+    assert.equal(copy.querySelector("[data-bcct-moderator-actions]"), null);
+    assert.equal(copy.querySelector(".chat-more").parentElement, copy);
+});
+
+test("a cloned live aside replaces copied collection controls without duplicating rows", async (t) => {
+    const { dom } = createPageDom(managerChat("매니저", "기존 안내", "copied"));
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    loadChatTools(dom);
+    await waitForCondition(() => moderatorRows(document).length === 1);
+    const aside = document.querySelector("aside");
+    const copy = aside.cloneNode(true);
+    const inactive = copy.querySelector(".bcct-moderator-trigger");
+    aside.replaceWith(copy);
+    await waitForCondition(() => !inactive.isConnected && copy.querySelector(".bcct-moderator-trigger"));
+    assert.equal(document.querySelectorAll(".bcct-moderator-trigger").length, 1);
+    assert.equal(document.querySelectorAll(".bcct-moderator-box").length, 1);
+    assert.deepEqual(collectedTexts(document), ["기존 안내"]);
+    openModeratorPanel(document);
+    assert.equal(copy.querySelector(".bcct-moderator-box").dataset.open, "1");
+});
+
+test("removing only the collection box recovers it without waiting for another message", async (t) => {
+    const { dom } = createPageDom("");
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    loadChatTools(dom);
+    await waitForCondition(() => document.querySelector(".bcct-moderator-box"));
+    document.querySelector(".bcct-moderator-box").remove();
+    await waitForCondition(() => document.querySelector(".bcct-moderator-box"));
+    assert.equal(document.querySelectorAll(".bcct-moderator-trigger").length, 1);
+    openModeratorPanel(document);
+    assert.equal(document.querySelector(".bcct-moderator-box").dataset.open, "1");
+});
+
+test("a detached live aside releases its collection UI before the next same-channel chat log", async (t) => {
+    const rows = managerChat("매니저", "그대로인 공지");
+    const { dom } = createPageDom(rows);
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    const aside = document.querySelector("aside");
+    const replacement = aside.cloneNode(true);
+    loadChatTools(dom);
+    await waitForCondition(() => moderatorRows(document).length === 1);
+    aside.remove();
+    await waitForCondition(() => !aside.querySelector(".bcct-moderator-box"));
+    assert.equal(aside.querySelector(".bcct-moderator-trigger"), null);
+    assert.equal(aside.querySelector("[data-bcct-moderator-collected]"), null);
+    document.body.append(replacement);
+    await waitForCondition(() => document.querySelector(".bcct-moderator-trigger"));
+    assert.deepEqual(collectedTexts(document), ["그대로인 공지"]);
+    replacement.querySelector(".chat-list").insertAdjacentHTML("beforeend", rows);
+    await waitForCondition(() => moderatorRows(document).length === 2);
+    assert.deepEqual(collectedTexts(document), ["그대로인 공지", "그대로인 공지"]);
 });
 
 test("added chat rows are processed without reparsing the whole list", async (t) => {
@@ -2170,6 +2328,26 @@ test("added chat rows are processed without reparsing the whole list", async (t)
     assert.equal(oldRowParses, 0, "existing rows are not parsed again while collecting the added row");
 });
 
+test("a unique structural row with an explicit id needs no discovery text walk on insertion or timestamp updates", async (t) => {
+    const { dom } = createPageDom("");
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    let walks = 0;
+    loadChatTools(dom, {
+        onVisibleText: (element) => {
+            if (element.dataset?.chatId === "explicit") walks++;
+        },
+    });
+    await waitForCondition(() => document.querySelector(".bcct-moderator-trigger"));
+    const list = document.querySelector(".chat-list");
+    list.insertAdjacentHTML("beforeend", managerChat("운영자", "첫 공지", "explicit"));
+    const message = list.querySelector('[class*="_chatting_message_"]');
+    message.setAttribute("data-bcmt-time", "12:34");
+    await waitForCondition(() => moderatorRows(document).length === 1);
+    assert.deepEqual(collectedTexts(document), ["첫 공지"]);
+    assert.equal(walks, 0);
+});
+
 test("panel toggles do not create a mutation feedback loop on the broad chat root", async (t) => {
     const { dom } = createPageDom("");
     t.after(() => closeChatToolsDom(dom));
@@ -2194,6 +2372,44 @@ test("panel toggles do not create a mutation feedback loop on the broad chat roo
     await new Promise((resolve) => setTimeout(resolve, 700));
 
     assert.equal(moderatorStateReads, 2);
+});
+
+test("unrelated saves and collection display changes do not reparse chat, but changing a filter does", async (t) => {
+    const rows = Array.from(
+        { length: 24 },
+        (_, i) =>
+            `<div class="chat-row" data-chat-id="item-${i}"><span class="nickname">viewer</span><span class="message">${i % 2 ? "일반" : "숨김"}</span></div>`
+    ).join("");
+    const { dom, chrome } = createPageDom(rows, { chatToolsShowBlindEnabled: false });
+    t.after(() => {
+        dom.window.dispatchEvent(new dom.window.Event("pagehide"));
+        dom.window.close();
+    });
+    const { document } = dom.window;
+    let parses = 0;
+    loadChatTools(dom, { onParse: () => parses++ });
+    await waitForCondition(() => document.querySelector(".bcct-moderator-trigger") && parses >= 24);
+    const box = document.querySelector(".bcct-moderator-box");
+    const change = (key, newValue) => {
+        parses = 0;
+        for (const listener of chrome.testState.storageChangeListeners) listener({ [key]: { newValue } }, "sync");
+        return parses;
+    };
+    const work = [
+        change("skipSeconds", 17),
+        change("chatToolsModeratorBoxHeight", 600),
+        change("chatToolsMaxModeratorMessages", 50),
+    ];
+    assert.equal(box.style.getPropertyValue("--bcct-box-height"), "600px");
+    // A delayed full chat scan would run after the 120 ms collection throttle.
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    assert.deepEqual(work, [0, 0, 0]);
+    assert.equal(parses, 0);
+    assert.equal(document.querySelector(".bcct-moderator-box"), box);
+    assert.equal(change("chatKeywordFilterWords", "숨김"), 24);
+    assert.equal(document.querySelectorAll("[data-bcct-keyword-filtered]").length, 12);
+    change("chatKeywordFilterEnabled", false);
+    assert.equal(document.querySelectorAll("[data-bcct-keyword-filtered]").length, 0);
 });
 
 test("a capped batch of moderator messages renders the final list once", async (t) => {

@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
+const { countRetainedReferences } = require("./helpers/extension-page-fixture.js");
 
 const repoRoot = path.join(__dirname, "..");
 
@@ -430,6 +431,53 @@ test("subtree replacement transfers collection ownership but drops an original-t
     assert.equal(h.store.hasBinding(nextRow), true);
 });
 
+test("a removed collection panel releases its detached chat tree before mounting another log", async (t) => {
+    const h = createModules(t);
+    const panel = h.namespace.createPanel({ onRead() {}, onRequestSync() {} });
+    h.cleanup.push(() => panel.remove());
+    // Keep the panel alive, but give neither the fixture nor the store a reference to this temporary log.
+    function leaveChat() {
+        const log = h.root.cloneNode(false);
+        for (let i = 0; i < 150; i++) log.append(h.dom.window.document.createElement("div"));
+        h.root.after(log);
+        panel.mount(log);
+        assert.ok(h.dom.window.document.querySelector(".bcct-moderator-trigger"));
+        const refs = [...log.children].map((row) => new WeakRef(row));
+        log.remove();
+        panel.remove();
+        return refs;
+    }
+    assert.equal(await countRetainedReferences(leaveChat()), 0);
+    panel.mount(h.root);
+    assert.equal(h.dom.window.document.querySelectorAll(".bcct-moderator-trigger").length, 1);
+});
+
+test("checking an intact chat header does not redraw a previous snapshot ahead of the next collection batch", (t) => {
+    const h = createModules(t);
+    const panel = h.namespace.createPanel({ onRead() {}, onRequestSync() {} });
+    h.cleanup.push(() => panel.remove());
+    panel.mount(h.root);
+    let bodyReads = 0;
+    const message = {
+        id: "chat-id:sample",
+        recordId: 1,
+        author: "안내",
+        role: "manager",
+        get text() {
+            bodyReads++;
+            return "첫 안내";
+        },
+        unread: true,
+    };
+    panel.render([message]);
+    assert.ok(bodyReads > 0);
+    bodyReads = 0;
+    panel.mount(h.root);
+    assert.equal(bodyReads, 0);
+    panel.render([{ ...message, text: "다음 안내" }]);
+    assert.equal(h.dom.window.document.querySelector(".bcct-moderator-row__text").textContent, "다음 안내");
+});
+
 test("panel snapshots preserve text nodes on backfill and replace a new record even if the native ID repeats", (t) => {
     const h = createModules(t);
     const panel = h.namespace.createPanel({
@@ -482,6 +530,38 @@ function collectCapacityBacklog(h, rowsHtml) {
 const idlessBacklog = () => ["공지 0", "공지 1", "공지 2"].map((text) => moderatorRow({ text })).join("");
 const explicitBacklog = () =>
     ["c0", "c1", "c2"].map((id, index) => moderatorRow({ id, text: `공지 ${index}` })).join("");
+
+test("losing a chat root releases bindings but keeps capped unread history for one same-channel remount", (t) => {
+    const h = createModules(t);
+    const before = collectCapacityBacklog(h, idlessBacklog());
+    h.root.remove();
+    h.store.adoptRoot(null);
+    for (const row of h.root.children) {
+        assert.equal(h.store.hasBinding(row), false);
+        assert.equal(row.hasAttribute("data-bcct-moderator-collected"), false);
+    }
+    const replacement = h.root.cloneNode(false);
+    h.dom.window.document.querySelector("aside").append(replacement);
+    h.store.adoptRoot(replacement);
+    h.store.finishScan(false);
+    replacement.innerHTML = idlessBacklog();
+    for (const row of replacement.children) h.collect(row);
+    h.store.finishScan(true);
+    assert.deepEqual(moderatorRowTexts(h), before);
+
+    replacement.remove();
+    h.store.adoptRoot(null);
+    h.store.configure({ enabled: false, maximum: 2 });
+    h.store.configure({ enabled: true, maximum: 2 });
+    const afterOff = replacement.cloneNode(false);
+    afterOff.innerHTML = moderatorRow({ text: "공지 2" });
+    h.dom.window.document.querySelector("aside").append(afterOff);
+    h.store.adoptRoot(afterOff);
+    h.collect(afterOff.firstElementChild);
+    h.store.finishScan(true);
+    assert.equal(h.snapshot().at(-1).unread, true, "OFF cancels the old remount candidates");
+    assert.notEqual(h.snapshot().at(-1).recordId, before.at(-1)[1]);
+});
 
 test("a wholly replaced root re-binds capacity-evicted backlog rows instead of collecting them again", (t) => {
     for (const backlog of [idlessBacklog, explicitBacklog]) {

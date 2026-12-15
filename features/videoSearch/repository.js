@@ -22,6 +22,7 @@
         let featureOptions = {};
         let currentChannelId = null;
         let currentQuery = "";
+        let currentList = { sortType: "LATEST", videoType: "" };
         const API_BASE = "https://api.chzzk.naver.com/service/v1/channels";
         const PAGE_SIZE = 30;
         const COMMENT_PAGE_SIZE = 30;
@@ -83,10 +84,13 @@
             );
         }
 
-        function touchChannelIndex(channelId, entry) {
-            if (!channelId || !entry) return;
-            channelIndex.delete(channelId);
-            channelIndex.set(channelId, entry);
+        function indexKey(channelId) {
+            return JSON.stringify([channelId, currentList.sortType, currentList.videoType]);
+        }
+
+        function touchChannelIndex(key, entry) {
+            channelIndex.delete(key);
+            channelIndex.set(key, entry);
             while (channelIndex.size > MAX_INDEX_CACHE_CHANNELS) {
                 const oldestKey = channelIndex.keys().next().value;
                 if (!oldestKey) break;
@@ -94,8 +98,9 @@
             }
         }
 
-        async function fetchPage(channelId, page, signal = undefined) {
-            const url = `${API_BASE}/${encodeURIComponent(channelId)}/videos?sortType=LATEST&pagingType=PAGE&page=${page}&size=${PAGE_SIZE}`;
+        async function fetchPage(channelId, list, page, signal) {
+            const filter = list.videoType ? `&videoType=${list.videoType}` : "";
+            const url = `${API_BASE}/${encodeURIComponent(channelId)}/videos?sortType=${list.sortType}&pagingType=PAGE&page=${page}&size=${PAGE_SIZE}${filter}`;
             const json = await fetchJson(url, {
                 headers: { Accept: "application/json" },
                 signal,
@@ -127,29 +132,65 @@
             });
         }
 
+        // 탭과 정렬마다 영상의 순서는 달라도 같은 채널의 같은 영상은 댓글 조회를 공유한다.
+        // 원래 조회 시각을 연장하지 않고, 댓글이 닫혔으면 다른 탭에 남아 있는 사본도 비운다.
+        function shareComments(from, to) {
+            if (!from || !to || from === to || !to.commentActive) return;
+            const fetchedAt = commentFetchTimes.get(from);
+            if (from.commentActive) {
+                if (!fetchedAt || !isFresh(fetchedAt) || fetchedAt <= (commentFetchTimes.get(to) || 0)) return;
+                commentFetchTimes.set(to, fetchedAt);
+            } else {
+                commentFetchTimes.delete(to);
+                to.commentActive = false;
+            }
+            to.commentTexts = from.commentTexts;
+            to.commentNorm = from.commentNorm;
+            to.commentLimitReached = from.commentLimitReached;
+            to.commentFetched = true;
+            to.commentError = null;
+        }
+
+        function syncCommentCopies(channelId, video) {
+            for (const cached of channelIndex.values()) {
+                if (cached.channelId === channelId) shareComments(video, cached.byNumber.get(video.videoNo));
+            }
+        }
+
         async function hydrateVideoComments(video, token, signal = undefined) {
             if (!isCommentSearchEnabled()) return;
             if (!video || video.commentFetched || video.commentLoading || video.commentActive === false) return;
 
             video.commentLoading = true;
             const commentIndex = new Map();
-            let pagesRead = 0;
+            const visitedOffsets = new Set();
             try {
                 let offset = 0;
+                let limited = false;
                 for (let page = 0; page < getCommentMaxPagesPerVideo(); page++) {
                     const content = await fetchCommentPage(video.videoNo, offset, signal);
                     if (token !== commentSearchToken || signal?.aborted) return;
-                    const { hasMore, nextOffset } = parseChzzkCommentPage(content, {
+                    const { commentActive, hasMore, nextOffset, paginationError } = parseChzzkCommentPage(content, {
                         offset,
                         pageSize: COMMENT_PAGE_SIZE,
+                        visitedOffsets,
                     });
+                    visitedOffsets.add(offset);
+                    if (!commentActive) {
+                        video.commentActive = false;
+                        commentIndex.clear();
+                        limited = false;
+                        break;
+                    }
                     indexCommentRows([content?.bestComments, content?.comments?.data], commentIndex);
-                    pagesRead++;
+                    if (paginationError) throw new Error(paginationError);
+                    limited = hasMore;
                     if (!hasMore) break;
                     offset = nextOffset;
                 }
+                video.commentLimitReached = limited;
                 video.commentError = null;
-                commentFetchTimes.set(video, Date.now());
+                if (video.commentActive) commentFetchTimes.set(video, Date.now());
             } catch (e) {
                 // Only the caller's cancellation is silent; an internal timeout is a failure like any other.
                 if (token !== commentSearchToken || signal?.aborted) return;
@@ -157,17 +198,20 @@
             } finally {
                 video.commentLoading = false;
             }
-            if (pagesRead) {
+            if (visitedOffsets.size) {
                 video.commentTexts = uniqueCommentTexts([...commentIndex.values()]);
                 video.commentNorm = buildCommentNorm(video.commentTexts);
             }
             video.commentFetched = true;
+            if (!video.commentError) syncCommentCopies(currentChannelId, video);
         }
 
         async function buildIndex(channelId) {
-            const existing = channelIndex.get(channelId);
+            const list = currentList;
+            const key = indexKey(channelId);
+            const existing = channelIndex.get(key);
             if (isCompleteIndexFresh(existing)) {
-                touchChannelIndex(channelId, existing);
+                touchChannelIndex(key, existing);
                 return existing;
             }
             if (existing && existing.loading && existing.loadingToken === activeFetchToken) return existing;
@@ -176,11 +220,12 @@
             activeIndexAbortController = new AbortController();
             const signal = activeIndexAbortController.signal;
             const token = ++activeFetchToken;
-            const previousVideos = new Map(existing?.videos.map((video) => [video.videoNo, video]));
+            const previousLists = [...channelIndex.values()].filter((entry) => entry.channelId === channelId);
             // Each build restarts at page zero, including retries after a partial fetch.
             const entry = {
+                channelId,
                 videos: [],
-                seen: new Set(),
+                byNumber: new Map(),
                 complete: false,
                 completedAt: 0,
                 error: null,
@@ -191,7 +236,7 @@
             };
             let reachedBoundary = false;
             let failed = false;
-            touchChannelIndex(channelId, entry);
+            touchChannelIndex(key, entry);
 
             setLoading(true);
             onIndexStart();
@@ -200,7 +245,7 @@
                     if (token !== activeFetchToken) return entry;
                     let videoPage;
                     try {
-                        videoPage = await fetchPage(channelId, page, signal);
+                        videoPage = await fetchPage(channelId, list, page, signal);
                     } catch (e) {
                         if (signal.aborted || token !== activeFetchToken) return entry;
                         entry.error = e?.name === "AbortError" ? REQUEST_TIMEOUT_MESSAGE : e?.message || String(e);
@@ -210,16 +255,15 @@
                     }
                     if (token !== activeFetchToken || !normalize(currentQuery)) return entry;
                     for (const v of extractVideos(videoPage.rows)) {
-                        if (entry.seen.has(v.videoNo)) continue;
-                        const previous = previousVideos.get(v.videoNo);
-                        const fetchedAt = commentFetchTimes.get(previous);
-                        if (v.commentActive && fetchedAt && isFresh(fetchedAt)) {
-                            v.commentTexts = previous.commentTexts;
-                            v.commentNorm = previous.commentNorm;
-                            v.commentFetched = true;
-                            commentFetchTimes.set(v, fetchedAt);
-                        }
-                        entry.seen.add(v.videoNo);
+                        if (list.videoType && v.type !== list.videoType) continue;
+                        if (entry.byNumber.has(v.videoNo)) continue;
+                        if (!v.commentActive) syncCommentCopies(channelId, v);
+                        else
+                            for (const cached of previousLists) {
+                                const previous = cached.byNumber.get(v.videoNo);
+                                if (previous?.commentActive) shareComments(previous, v);
+                            }
+                        entry.byNumber.set(v.videoNo, v);
                         entry.videos.push(v);
                     }
                     onIndexProgress();
@@ -266,7 +310,7 @@
         }
 
         function getEntry() {
-            return currentChannelId ? channelIndex.get(currentChannelId) : null;
+            return currentChannelId ? channelIndex.get(indexKey(currentChannelId)) : null;
         }
 
         function cancelCommentSearch() {
@@ -300,6 +344,7 @@
                 if (fetchedAt && !isFresh(fetchedAt, now)) {
                     commentFetchTimes.delete(video);
                     video.commentFetched = false;
+                    video.commentLimitReached = false;
                     video.commentTexts = [];
                     video.commentNorm = "";
                 }
@@ -410,8 +455,12 @@
                 }
             }
         }
-        function setContext(channelId, query, options) {
+        function setContext(channelId, query, options, list = {}) {
             currentChannelId = channelId;
+            currentList = {
+                sortType: list.sortType === "POPULAR" ? "POPULAR" : "LATEST",
+                videoType: ["UPLOAD", "REPLAY"].includes(list.videoType) ? list.videoType : "",
+            };
             currentQuery = query;
             featureOptions = { ...options };
         }
@@ -427,6 +476,7 @@
                     video.commentTexts = [];
                     video.commentNorm = "";
                     video.commentFetched = video.commentActive === false;
+                    video.commentLimitReached = false;
                     video.commentLoading = false;
                     video.commentError = null;
                 }
@@ -436,7 +486,7 @@
             setContext,
             buildIndex,
             shouldStartIndexBuild,
-            getIndex: (channelId) => channelIndex.get(channelId),
+            getIndex: (channelId) => channelIndex.get(indexKey(channelId)),
             clearIndex,
             resetComments,
             stopActiveFetch,

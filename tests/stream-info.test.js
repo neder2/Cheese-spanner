@@ -104,6 +104,7 @@ function fixture(t, fetcher = async () => response()) {
     w.CheeseSpanner = {
         utils: {
             isLiveAdBreakActive: w.CheeseSpanner.utils.isLiveAdBreakActive,
+            removeClonedPlayerControls: w.CheeseSpanner.utils.removeClonedPlayerControls,
             bindFeatureOptions(fn) {
                 apply = fn;
                 fn({ streamInfoEnabled: true });

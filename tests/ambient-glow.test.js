@@ -521,6 +521,47 @@ test("a remembered off choice survives reloads and follows other tabs", async (t
     await waitForCondition(() => f.layer().hidden && f.frameCallbacks.size === 0);
 });
 
+test("the ambient slider shows the exact stored percentage and resumes five-percent steps on a trusted edit", async (t) => {
+    const f = fixture(t, { ambientEnabled: true, ambientIntensity: 63 });
+    await waitForCondition(() => f.strength() && f.layer() && !f.layer().hidden);
+    f.expand().click();
+    const slider = f.strength().querySelector("input");
+    assert.equal(slider.validity.stepMismatch, false);
+    assert.equal(slider.value, "63");
+    assert.equal(slider.getAttribute("aria-valuetext"), "63%");
+    assert.equal(f.layer().style.getPropertyValue("--bcam-strength"), "0.63");
+    assert.equal(f.storeRequests().length, 0);
+    slider.stepDown();
+    dispatchTrusted(slider, new f.w.Event("input", { bubbles: true }));
+    dispatchTrusted(slider, new f.w.Event("change", { bubbles: true }));
+    assert.equal(slider.value, "60");
+    assert.equal(slider.step, "5");
+    assert.equal(f.layer().style.getPropertyValue("--bcam-strength"), "0.60");
+    await waitForCondition(() => f.chrome.testState.sync.ambientIntensity === 60);
+    assert.equal(f.storeRequests().length, 1);
+});
+
+test("the ambient slider adopts a later sync value after a failed save and ignores unrelated options", async (t) => {
+    const f = fixture(t, { ambientEnabled: true, ambientIntensity: 75 });
+    await waitForCondition(() => f.strength() && f.layer() && !f.layer().hidden);
+    const slider = f.strength().querySelector("input");
+    f.chrome.runtime.sendMessage = (_message, callback) => callback({ ok: false, error: "storage-write-failed" });
+    slider.value = "85";
+    dispatchTrusted(slider, new f.w.Event("input", { bubbles: true }));
+    dispatchTrusted(slider, new f.w.Event("change", { bubbles: true }));
+    await waitForAsyncCallbacks();
+    assert.equal(slider.value, "85");
+    f.change({ ambientIntensity: 41 });
+    assert.equal(slider.value, "41");
+    assert.equal(f.layer().style.getPropertyValue("--bcam-strength"), "0.41");
+    const observer = new f.w.MutationObserver(() => {});
+    observer.observe(slider, { attributes: true });
+    f.change({ optionsTheme: "dark" });
+    const mutations = observer.takeRecords();
+    observer.disconnect();
+    assert.equal(mutations.length, 0);
+});
+
 test("the gear menu slider changes strength at once and saves the synced option after the drag", async (t) => {
     const f = fixture(t);
     await waitForCondition(() => f.strength() && f.layer() && !f.layer().hidden);

@@ -44,7 +44,9 @@ async function openHistory(t, amendHistory = () => {}, expectedVisibleCount = 2)
         dom.window.close();
     });
     dom.window.Date.now = () => NOW;
+    evalRepoScript(dom, "shared", "settings.js");
     evalRepoScript(dom, "shared", "data.js");
+    evalRepoScript(dom, "shared", "donationHistory.js");
     evalRepoScript(dom, "shared", "vodTimeline.js");
     evalRepoScript(dom, "history.js");
     await waitForCondition(() => dom.window.document.querySelectorAll(".history-item").length === expectedVisibleCount);
@@ -108,6 +110,134 @@ function addChats(record, date, count, text = "내 채팅") {
     }
     record.activityDaily[date] = { chatCount: count, donationCount: 0, donationCheese: 0 };
 }
+
+function addDonation(record, date, amount) {
+    const at = Date.parse(`${date}T10:01:00+09:00`);
+    record.activities ||= [];
+    record.activityDaily ||= {};
+    record.activityDaily[date] ||= { chatCount: 0, donationCount: 0, donationCheese: 0 };
+    record.activities.push({ id: `viewer:${at}:10`, at, kind: "donation", text: "", amount });
+    record.activityDaily[date].donationCount++;
+    record.activityDaily[date].donationCheese += amount;
+}
+
+test("ranking and activity totals follow the matching broadcast, title history and selected date", async (t) => {
+    const { dom, document, chrome } = await openHistory(t, (history) => {
+        for (const [id, title, date, amount] of [
+            ["live:alpha", "가을 낚시", "2026-09-10", 300],
+            ["live:beta", "겨울 여행", "2026-09-11", 600],
+        ]) {
+            const record = entry(id, title, date, 600);
+            record.channelId = "same-channel";
+            record.channelName = "합성 채널";
+            addChats(record, date, 1);
+            addDonation(record, date, amount);
+            history.entries[id] = record;
+        }
+        history.entries["live:alpha"].titleHistory = ["이전 방제"];
+    });
+    const search = document.getElementById("historySearch");
+    const result = (query) => {
+        search.value = query;
+        dispatch(dom, search, "input");
+        return document.querySelector("#channelRanking .history-activity-meta")?.textContent;
+    };
+    document.getElementById("rankingViewTab").click();
+    const both = "2개 방송 · 내 채팅 2개 · 내 후원 900치즈 (2회)";
+    const first = "1개 방송 · 내 채팅 1개 · 내 후원 300치즈 (1회)";
+    assert.equal(result(""), both);
+    assert.equal(result("합성 채널"), both);
+    assert.equal(result("가을 낚시"), first);
+    assert.equal(result("이전 방제"), first);
+    assert.equal(result("겨울 여행"), "1개 방송 · 내 채팅 1개 · 내 후원 600치즈 (1회)");
+    assert.equal(result("없는 제목"), undefined);
+    assert.equal(result(""), both);
+    document.querySelector('[data-date="2026-09-10"]').click();
+    assert.equal(result(""), first);
+    assert.equal(result("가을 낚시"), first);
+    document.getElementById("activityViewTab").click();
+    assert.match(document.getElementById("activitySummary").textContent, /내 채팅 1개 · 내 후원 300치즈 \(1회\)/);
+    const type = document.getElementById("activityType");
+    type.value = "donation";
+    dispatch(dom, type, "change");
+    assert.equal(document.getElementById("activitySummary").textContent, "내 후원 300치즈 (1회)");
+    assert.equal(document.querySelectorAll("#activityList li[data-activity-key]").length, 1);
+    assert.equal(chrome.testState.runtimeMessages.length, 0);
+});
+
+test("ranking includes donations from activity-only broadcasts without ranking unwatched broadcasts", async (t) => {
+    const { dom, document } = await openHistory(t, (history) => {
+        const watched = history.entries["live:alpha"];
+        const activityOnly = history.entries["live:beta"];
+        watched.channelName = "합성 채널";
+        watched.title = "가을 낚시";
+        Object.assign(activityOnly, {
+            channelId: watched.channelId,
+            channelName: watched.channelName,
+            title: "겨울 여행",
+            titleHistory: ["가을 준비"],
+            watchedSeconds: 0,
+            dailySeconds: {},
+            sessions: 0,
+        });
+        addDonation(watched, "2026-09-10", 300);
+        addDonation(activityOnly, "2026-09-11", 600);
+    });
+    const search = document.getElementById("historySearch");
+    document.getElementById("rankingViewTab").click();
+    for (const [query, expected] of [
+        ["", "1개 방송 · 내 후원 900치즈 (2회)"],
+        ["합성 채널", "1개 방송 · 내 후원 900치즈 (2회)"],
+        ["가을", "1개 방송 · 내 후원 900치즈 (2회)"],
+        ["낚시", "1개 방송 · 내 후원 300치즈 (1회)"],
+        ["겨울", undefined],
+    ]) {
+        search.value = query;
+        dispatch(dom, search, "input");
+        assert.equal(document.querySelector("#channelRanking .history-activity-meta")?.textContent, expected, query);
+    }
+    document.getElementById("activityViewTab").click();
+    assert.match(document.getElementById("activitySummary").textContent, /내 후원 600치즈 \(1회\)/);
+});
+
+test("title searches keep the import cutoff without assigning channel-only purchases to a broadcast", async (t) => {
+    const { dom, document } = await openHistory(t, (history) => {
+        const record = history.entries["live:alpha"];
+        record.channelName = "합성 채널";
+        record.title = "가을 낚시";
+        addChats(record, "2026-09-10", 1);
+        addDonation(record, "2026-09-10", 300);
+        const at = record.activities.at(-1).at;
+        record.activities.push({
+            id: `viewer:${at + 2000}:10`,
+            at: at + 2000,
+            kind: "donation",
+            text: "",
+            amount: 200,
+        });
+        record.activityDaily["2026-09-10"] = { chatCount: 1, donationCount: 3, donationCheese: 550 };
+        history.donationImport = {
+            owner: "viewer",
+            updatedAt: at + 1000,
+            months: { "2026-09": [{ at, channelId: "alpha", channelName: record.channelName, amount: 300, text: "" }] },
+        };
+    });
+    document.getElementById("rankingViewTab").click();
+    const search = document.getElementById("historySearch");
+    for (const [query, amount] of [
+        ["합성 채널", "500치즈 (2회)"],
+        ["가을 낚시", "200치즈 (1회)"],
+        ["", "500치즈 (2회)"],
+    ]) {
+        search.value = query;
+        dispatch(dom, search, "input");
+        const meta = document.querySelector('#channelRanking [data-channel-id="alpha"] .history-activity-meta');
+        assert.equal(
+            meta.textContent,
+            `1개 방송 · 내 채팅 1개 · 내 후원 ${amount} · 계정 미확인 실시간 집계 50치즈 (1회)`
+        );
+    }
+});
 
 test("hidden history views render on selection and common delete controls track storage while hidden", async (t) => {
     const { dom, document, chrome } = await openHistory(t, (history) => {
@@ -631,11 +761,51 @@ test("calendar disables future days and the activity tab groups rows and shows d
 test("an empty history explains how records appear and offers one refresh action", async (t) => {
     const { document } = await openHistory(t, (history) => (history.entries = {}), 0);
     await waitForCondition(() => document.querySelector(".history-empty"));
-    assert.match(document.querySelector(".history-empty").textContent, /저장된 시청 기록 없음/);
-    assert.equal(document.querySelector(".history-empty a").getAttribute("href"), "options.html");
+    assert.match(document.querySelector(".history-empty").textContent, /아직 시청 기록 없음/);
+    await waitForCondition(() => document.querySelector(".history-empty-hint strong")?.textContent === "1분 이상");
+    assert.equal(document.querySelector(".history-empty a").getAttribute("href"), "options.html#update-guide-history");
+    assert.equal(document.querySelector(".history-empty a").textContent, "시청 기록 설정 보기");
     assert.equal(document.getElementById("historySelectionToggle").disabled, true);
     assert.equal(document.getElementById("totalWatchTime").textContent, "0분");
     assert.equal(document.querySelectorAll("#refresh, #calendarRefresh").length, 1);
+});
+
+test("empty history reads the current recording settings without writing and ignores stale responses", async (t) => {
+    const chrome = createFakeChrome({ sync: { liveWatchHistoryEnabled: false, liveWatchHistoryMinMinutes: 15 } });
+    const reads = [];
+    chrome.storage.sync.get = (keys, cb) => {
+        assert.deepEqual(Array.from(keys), ["liveWatchHistoryEnabled", "liveWatchHistoryMinMinutes"]);
+        reads.push(cb);
+    };
+    const dom = createDom("history.html", "history.html", chrome);
+    t.after(() => dom.window.close());
+    for (const src of [
+        "shared/settings.js",
+        "shared/data.js",
+        "shared/donationHistory.js",
+        "shared/vodTimeline.js",
+        "history.js",
+    ])
+        evalRepoScript(dom, src);
+    const { document } = dom.window;
+    const notify = () => {
+        for (const listener of chrome.testState.storageChangeListeners)
+            listener({ liveWatchHistoryEnabled: { newValue: false } }, "sync");
+    };
+    await waitForCondition(() => reads.length === 1);
+    const stale = reads.shift();
+    notify();
+    reads.shift()({ liveWatchHistoryEnabled: false, liveWatchHistoryMinMinutes: 15 });
+    await waitForCondition(() => document.querySelector(".history-empty-hint").textContent.includes("꺼져"));
+    stale({ liveWatchHistoryEnabled: true, liveWatchHistoryMinMinutes: 1 });
+    await new Promise(setImmediate);
+    assert.equal(document.querySelector(".history-empty-hint strong"), null);
+    notify();
+    reads.shift()({ liveWatchHistoryEnabled: true, liveWatchHistoryMinMinutes: 15 });
+    await waitForCondition(() => document.querySelector(".history-empty-hint strong")?.textContent === "15분 이상");
+    assert.deepEqual(chrome.testState.runtimeMessages, []);
+    assert.deepEqual(chrome.testState.local, {});
+    assert.deepEqual(chrome.testState.sync, { liveWatchHistoryEnabled: false, liveWatchHistoryMinMinutes: 15 });
 });
 
 const REPLAY_CHANNEL = "0123456789abcdef0123456789abcdef";

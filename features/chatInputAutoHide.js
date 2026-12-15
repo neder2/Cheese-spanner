@@ -22,11 +22,15 @@
     const RELATIVE_ATTR = "data-bcia-relative";
     const INPUT_ATTR = "data-bcia-input";
     const ASIDE_SELECTOR = "aside#aside-chatting";
+    const HIDDEN_ASIDE_SELECTOR = `${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"]:not([${OPEN_ATTR}="1"])`;
+    const HIDDEN_INPUT_SELECTOR = `${HIDDEN_ASIDE_SELECTOR} > [${INPUT_ATTR}="1"]`;
     const INPUT_AREA_SELECTOR = ':is([class^="_area_"], [class*=" _area_"])';
     const EDITABLE_SELECTOR = 'textarea, input[type="text"], [contenteditable]:not([contenteditable="false"])';
     const POPUP_SELECTOR =
         '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [role="tabpanel"], button[aria-expanded="true"], [role="button"][aria-expanded="true"]';
-    const ASIDE_POPUP_SELECTOR = ':scope > [role="alertdialog"], :scope > [role="dialog"]';
+    const DIALOG_SELECTOR = '[role="alertdialog"], [role="dialog"]';
+    const WATCH_NOTICE_LABEL_RE = /^\d+시간시청통나무파워배달완료!$/;
+    const WATCH_NOTICE_BUTTON_RE = /^\d+시간시청통나무파워배달완료!\d[\d,.]*받기$/;
     const CLOSE_DELAY_MS = 1000;
 
     let options = CheeseSpannerSettings.normalizeOptions();
@@ -64,13 +68,17 @@ ${ASIDE_SELECTOR}[${OPEN_ATTR}="1"] > #${SENSOR_ID}{pointer-events:none}
 ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"] > [${INPUT_ATTR}="1"]{
   position:absolute!important;left:0!important;right:0!important;bottom:0!important;z-index:1000!important;
   background-color:var(--bct-bg)!important;
+  transform:translateY(0)!important;
   transition:opacity 180ms ease,transform 180ms ease;
 }
-${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"]:not([${OPEN_ATTR}="1"]) > [${INPUT_ATTR}="1"]{
-  opacity:0!important;pointer-events:none!important;transform:translateY(12px)!important;
+${HIDDEN_INPUT_SELECTOR}{opacity:0!important}
+/* 채팅 팝업에서는 아래로 이동한 만큼 문서가 늘어나 하단 감지 영역이 스크롤로 밀린다. */
+@media (prefers-reduced-motion:no-preference){
+  ${HIDDEN_ASIDE_SELECTOR}:not([class*="_is_popup_chat_"]) > [${INPUT_ATTR}="1"]{transform:translateY(12px)!important}
 }
+${HIDDEN_INPUT_SELECTOR}:not([data-bcia-pointer-check]){pointer-events:none!important}
 ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
-  opacity:1!important;pointer-events:auto!important;transform:translateY(0)!important;
+  opacity:1!important;pointer-events:auto!important;
 }
 @media (prefers-reduced-motion:reduce){
   ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"] > [${INPUT_ATTR}="1"]{transition:none!important;transform:none!important}
@@ -125,6 +133,55 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
         return css.display !== "none" && css.visibility !== "hidden";
     }
 
+    function isVisibleWithin(node, boundary) {
+        for (let cur = node; cur instanceof Element && cur !== boundary; cur = cur.parentElement) {
+            if (!isNodeVisible(cur)) return false;
+        }
+        return true;
+    }
+
+    function compactText(value) {
+        return String(value || "")
+            .toLowerCase()
+            .replace(/[\s_-]+/g, "");
+    }
+
+    function hasClassPrefix(node, prefix) {
+        return Array.from(node.classList).some((name) => name.startsWith(prefix));
+    }
+
+    function isWatchRewardNoticeButton(node) {
+        if (
+            !(node instanceof Element) ||
+            node.tagName !== "BUTTON" ||
+            node.getAttribute("type") !== "button" ||
+            node.hasAttribute("aria-haspopup") ||
+            node.hasAttribute("aria-expanded") ||
+            hasClassPrefix(node, "_ranking_button_") ||
+            !hasClassPrefix(node, "_button_")
+        )
+            return false;
+        if (!WATCH_NOTICE_BUTTON_RE.test(compactText(node.textContent))) return false;
+        const children = Array.from(node.children);
+        return (
+            children.length === 2 &&
+            children[0].tagName === "SPAN" &&
+            hasClassPrefix(children[0], "_text_") &&
+            WATCH_NOTICE_LABEL_RE.test(compactText(children[0].textContent)) &&
+            children[1].localName === "svg" &&
+            (hasClassPrefix(children[1], "_icon_power_") || hasClassPrefix(children[1], "icon_power_"))
+        );
+    }
+
+    function hasManualWatchRewardNotice() {
+        if (options.rewardAutoCollectEnabled === true || !inputArea?.isConnected) return false;
+        for (const button of inputArea.querySelectorAll('button[type="button"]')) {
+            if (button.closest('[disabled], [aria-disabled="true"], [inert]')) continue;
+            if (isWatchRewardNoticeButton(button) && isVisibleWithin(button, inputArea)) return true;
+        }
+        return false;
+    }
+
     function hasOpenPopup() {
         if (inputArea?.isConnected) {
             for (const candidate of inputArea.querySelectorAll(POPUP_SELECTOR)) {
@@ -132,8 +189,8 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
             }
         }
         if (aside?.isConnected) {
-            for (const candidate of aside.querySelectorAll(ASIDE_POPUP_SELECTOR)) {
-                if (isNodeVisible(candidate)) return true;
+            for (const candidate of aside.children) {
+                if (candidate.matches(DIALOG_SELECTOR) && isNodeVisible(candidate)) return true;
             }
         }
         return false;
@@ -149,7 +206,7 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
         if (inputArea.contains(document.activeElement)) return true;
         if (composing || hasDraftText()) return true;
         if (hasOpenPopup()) return true;
-        return false;
+        return hasManualWatchRewardNotice() && (aside.hasAttribute(OPEN_ATTR) || !isResizingHeight());
     }
 
     function applyOpenAttribute(open) {
@@ -251,6 +308,7 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
         inputObserver?.disconnect();
         inputObserver = null;
         if (sensor) {
+            if (sensor.parentElement !== aside) aside.querySelector(`:scope > #${SENSOR_ID}`)?.remove();
             sensor.removeEventListener("pointerenter", onSensorEnter);
             sensor.removeEventListener("pointerleave", onSensorLeave);
             sensor.remove();
@@ -280,6 +338,47 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
         composing = false;
     }
 
+    function attachSensor() {
+        if (sensor.parentElement === aside) return;
+        pointerOnSensor = false;
+        aside.querySelector(`:scope > #${SENSOR_ID}`)?.remove();
+        aside.append(sensor);
+    }
+
+    function observeInputState() {
+        if (!inputObserver) return;
+        inputObserver.disconnect();
+        inputObserver.observe(inputArea, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+            attributeFilter: [
+                "role",
+                "type",
+                "aria-haspopup",
+                "aria-expanded",
+                "hidden",
+                "aria-hidden",
+                "style",
+                "class",
+                "disabled",
+                "aria-disabled",
+                "inert",
+            ],
+        });
+        // 입력 영역 밖의 높이 핸들이 드래그를 끝내면 남아 있는 수동 수령 알림을 다시 확인한다.
+        inputObserver.observe(aside, { subtree: true, attributeFilter: ["data-bcpr-dragging"] });
+        // 채팅 행에는 연결하지 않고, 입력창과 나란히 놓이는 대화상자만 표시 상태를 관찰한다.
+        for (const child of aside.children) {
+            if (child === inputArea || child === sensor) continue;
+            inputObserver.observe(child, {
+                attributeFilter: child.matches(DIALOG_SELECTOR)
+                    ? ["role", "hidden", "aria-hidden", "style", "class"]
+                    : ["role"],
+            });
+        }
+    }
+
     function attachBinding(nextAside, nextInput) {
         aside = nextAside;
         inputArea = nextInput;
@@ -290,7 +389,7 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
         sensor = document.createElement("div");
         sensor.id = SENSOR_ID;
         sensor.setAttribute("aria-hidden", "true");
-        aside.append(sensor);
+        attachSensor();
 
         sensor.addEventListener("pointerenter", onSensorEnter);
         sensor.addEventListener("pointerleave", onSensorLeave);
@@ -305,13 +404,13 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
         inputArea.addEventListener("compositionend", onCompositionEnd);
 
         if (typeof MutationObserver === "function") {
-            inputObserver = new MutationObserver(() => syncOpenState());
-            inputObserver.observe(inputArea, {
-                childList: true,
-                subtree: true,
-                attributes: true,
-                attributeFilter: ["aria-expanded", "hidden", "aria-hidden", "style", "class"],
+            inputObserver = new MutationObserver((rows) => {
+                if (rows.some((row) => row.attributeName === "role" && row.target.parentElement === aside)) {
+                    observeInputState();
+                }
+                syncOpenState();
             });
+            observeInputState();
         }
         syncOpenState({ immediate: true });
     }
@@ -325,12 +424,9 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
             return;
         }
         if (aside === nextAside && inputArea === nextInput) {
-            if (!sensor?.isConnected || sensor.parentElement !== aside) {
-                detachBinding();
-                attachBinding(nextAside, nextInput);
-            } else {
-                syncOpenState({ immediate: shouldStayOpen() });
-            }
+            attachSensor();
+            observeInputState();
+            syncOpenState();
             return;
         }
         detachBinding();
@@ -342,7 +438,9 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
     }
 
     function relevantMutations(rows) {
+        if (sensor && sensor.parentElement !== aside) return true;
         return rows.some((row) => {
+            if (row.type === "attributes") return row.target === aside || row.target.matches(ASIDE_SELECTOR);
             if (isSensorNode(row.target) || sensor?.contains(row.target)) return false;
             if (
                 row.target instanceof Element &&
@@ -373,7 +471,7 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
         styles();
         discovery = createMutationObserverSync({
             target: () => document.body,
-            options: { childList: true, subtree: true },
+            options: { childList: true, subtree: true, attributeFilter: ["id"] },
             shouldSchedule: relevantMutations,
             schedule,
             onBodyReady: () => schedule(),
@@ -410,9 +508,11 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
     });
     bindFeatureOptions((next) => {
         if (disposed) return;
+        const rewardChanged = options.rewardAutoCollectEnabled !== next.rewardAutoCollectEnabled;
         options = next;
         if (!enabled()) stopUI();
         else if (!active) start();
+        else if (rewardChanged) syncOpenState();
     });
     onReady(() => {
         ready = true;

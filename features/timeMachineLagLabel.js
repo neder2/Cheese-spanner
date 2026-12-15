@@ -226,6 +226,7 @@
 
     function scoreButton(button, video) {
         if (!(button instanceof HTMLElement) || !button.isConnected) return null;
+        if (button.closest("#aside-chatting, #sidebar")) return null;
         if (!containsAnyTerm(getCandidateText(button), LIVE_EDGE_BUTTON_TERMS)) return null;
         if (!findLiveTextNode(button)) return null;
         if (!isVisibleControlTarget(button)) return null;
@@ -521,7 +522,13 @@
             fallbackLabelEl = label;
         }
 
-        if (label.textContent !== labelText) label.textContent = labelText;
+        // Keep the text node so each tick leaves control-remount observers idle.
+        const text = label.firstChild;
+        if (text instanceof Text && !text.nextSibling) {
+            if (text.data !== labelText) text.data = labelText;
+        } else {
+            label.textContent = labelText;
+        }
         syncFallbackLabelTypography(label, container);
 
         if (label.parentElement !== container) {
@@ -666,7 +673,7 @@
     function mutationCouldAffectText(mutation) {
         // Changes inside our label cannot change native candidates; removing it still targets its parent.
         const target = mutation.target instanceof Element ? mutation.target : mutation.target?.parentElement;
-        if (target?.closest?.(`#${FALLBACK_LABEL_ID}`)) return false;
+        if (target?.closest(`#${FALLBACK_LABEL_ID}, #aside-chatting, #sidebar`)) return false;
         if (mutation.type === "characterData") {
             return Boolean(mutation.target?.parentElement?.closest?.(LIVE_EDGE_TARGET_SELECTOR));
         }
@@ -782,6 +789,7 @@
 
     function teardownRuntime() {
         runtimeInstalled = false;
+        scheduleSync.cancel();
         clearRuntimeTimers();
         stopFallbackInterval();
         restoreLiveText();
@@ -796,6 +804,7 @@
 
     function applyOptions(options) {
         featureOptions = options;
+        if (runtimeInstalled === isFeatureEnabled()) return;
         if (!isFeatureEnabled()) {
             teardownRuntime();
             return;

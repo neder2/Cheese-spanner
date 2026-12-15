@@ -1,7 +1,7 @@
 /**
  * features/rewardAutoCollect.js — 채팅 사이드바의 통나무 수령 버튼과 서버가 제공한 비시청 claim을 자동 수집한다.
  *
- * 동작 위치: chzzk.naver.com 전역 중 aside#aside-chatting(채팅 사이드바) 내부.
+ * 동작 위치: 라이브와 채팅 팝업의 aside#aside-chatting(채팅 사이드바) 내부.
  * 하는 일:
  *   - aside#aside-chatting 하위에서 실측된 시청 보상 알림과 보상 창 수령 버튼만 클릭한다.
  *     문구만 비슷한 채팅·랭킹·프로필 버튼은 허용하지 않는다.
@@ -10,17 +10,19 @@
  *   - MutationObserver를 채팅 aside에만 연결하고, 변경된 버튼 후보만 모아 증분 검사한다.
  *   - 라이브 채널의 log-power claim 목록을 주기적으로 확인하고 WATCH_1_HOUR를 제외한 claim만 API로 수령한다.
  *     1시간 시청 보상은 치지직이 표시한 버튼을 통해서만 수령한다.
- * 의존: 전역 CheeseSpannerSettings.normalizeOptions, CheeseSpanner.utils(bindFeatureOptions,
- *   createMutationObserverSync, normSpace, startPageChangeDetection).
+ * 의존: CheeseSpanner.utils(bindFeatureOptions, createMutationObserverSync, isLiveRoute, normSpace, startPageChangeDetection).
  * 옵션 키: rewardAutoCollectEnabled.
  * DOM 마커: data-bcra-clicked(현재 보상 상태의 클릭 완료 표시 attribute).
  */
 (() => {
-    const { normalizeOptions } = CheeseSpannerSettings;
-    const { bindFeatureOptions, createMutationObserverSync, normSpace, startPageChangeDetection } = CheeseSpanner.utils;
+    const { bindFeatureOptions, createMutationObserverSync, isLiveRoute, normSpace, startPageChangeDetection } =
+        CheeseSpanner.utils;
 
     const CLICKED_ATTR = "data-bcra-clicked";
     const SCAN_ROOT_SELECTOR = "aside#aside-chatting";
+    const CHAT_INPUT_HIDDEN_SELECTOR =
+        'aside#aside-chatting[data-bcia-active="1"]:not([data-bcia-open="1"]) > [data-bcia-input="1"]';
+    const POINTER_CHECK_ATTR = "data-bcia-pointer-check";
     const CANDIDATE_SELECTOR = 'button, [role="button"], a[href]';
     const SCAN_THROTTLE_MS = 250;
     const COMPLETED_SIGNATURE_RELEASE_MS = 750;
@@ -39,6 +41,9 @@
         "disabled",
         "hidden",
         "inert",
+        "data-bcia-active",
+        "data-bcia-open",
+        "data-bcia-input",
     ]);
 
     const WATCH_REWARD_ROW_SIGNAL_RE = /^(?:1시간|60분)(?:라이브)?시청(?:후)?(?:보상|인증)$/;
@@ -48,7 +53,9 @@
     const BLOCKED_ACTION_RE =
         /구독|팔로우|로그인|결제|쿠폰|선물|기프트|후원|충전|구매|subscribe|follow|login|payment|pay|coupon|gift|present|donate|donation|purchase|membership/;
 
-    let featureOptions = normalizeOptions();
+    let enabled = false;
+    let pageHidden = false;
+    let routePath = "";
     let domObserver = null;
     let removePageChangeDetection = null;
     let scanRoot = null;
@@ -73,7 +80,7 @@
     }
 
     function isEnabled() {
-        return featureOptions.rewardAutoCollectEnabled === true;
+        return enabled && !pageHidden && isLiveRoute();
     }
 
     function getElementText(el) {
@@ -92,6 +99,28 @@
         return normSpace(parts.join(" "));
     }
 
+    function isPointerBlockedOnlyByChatInputAutoHide(el) {
+        const hiddenInput = el.closest(CHAT_INPUT_HIDDEN_SELECTOR);
+        if (!hiddenInput || hiddenInput.hasAttribute(POINTER_CHECK_ATTR)) return false;
+        if (hiddenInput.style?.pointerEvents === "none") return false;
+        if (hiddenInput.parentElement && getComputedStyle(hiddenInput.parentElement).pointerEvents === "none")
+            return false;
+        for (let node = el; node && node !== hiddenInput; node = node.parentElement) {
+            if (node.style?.pointerEvents === "none") return false;
+            if (node !== el) {
+                const nodeStyle = getComputedStyle(node);
+                if (nodeStyle.display === "none" || nodeStyle.visibility === "hidden") return false;
+            }
+        }
+        // 자동 숨김의 포인터 규칙만 잠시 제외해 입력 영역 자체에 걸린 사이트의 차단도 확인한다.
+        hiddenInput.setAttribute(POINTER_CHECK_ATTR, "1");
+        try {
+            return getComputedStyle(el).pointerEvents !== "none";
+        } finally {
+            hiddenInput.removeAttribute(POINTER_CHECK_ATTR);
+        }
+    }
+
     function isUsableButton(el) {
         if (!(el instanceof HTMLElement)) return false;
         if (!el.isConnected) return false;
@@ -100,7 +129,8 @@
         const rect = el.getBoundingClientRect();
         if (rect.width <= 0 || rect.height <= 0) return false;
         const style = getComputedStyle(el);
-        return style.display !== "none" && style.visibility !== "hidden" && style.pointerEvents !== "none";
+        if (style.display === "none" || style.visibility === "hidden") return false;
+        return style.pointerEvents !== "none" || isPointerBlockedOnlyByChatInputAutoHide(el);
     }
 
     function hasClassPrefix(el, prefix) {
@@ -139,6 +169,16 @@
         );
     }
 
+    function canBeRewardButton(el) {
+        return (
+            el.tagName === "BUTTON" &&
+            el.getAttribute("type") === "button" &&
+            !el.hasAttribute("aria-haspopup") &&
+            !el.hasAttribute("aria-expanded") &&
+            !hasClassPrefix(el, "_ranking_button_")
+        );
+    }
+
     function scoreRewardButton(el) {
         const ownText = getElementText(el);
         const ownCompact = compactSignal(`${ownText} ${getAttributeSignal(el)}`);
@@ -146,11 +186,7 @@
         // Only the two recorded native button structures are authorized for automatic collection.
         // Recheck here at click time as React may reuse a previously valid node.
         if (
-            el.tagName !== "BUTTON" ||
-            el.getAttribute("type") !== "button" ||
-            el.hasAttribute("aria-haspopup") ||
-            el.hasAttribute("aria-expanded") ||
-            hasClassPrefix(el, "_ranking_button_") ||
+            !canBeRewardButton(el) ||
             BLOCKED_ACTION_RE.test(ownCompact) ||
             (!isWatchRewardNoticeButton(el, ownTextCompact) && !isWatchRewardPowerButton(el, ownTextCompact))
         ) {
@@ -291,8 +327,13 @@
         }, 0);
     }
 
-    function syncApiChannel() {
+    function startApiCollection() {
         const channelId = getLiveChannelId();
+        if (!channelId) {
+            stopApiCollection();
+            return;
+        }
+        if (apiPollTimer && channelId === apiChannelId) return;
         if (apiChannelId !== channelId) {
             apiRequestGeneration += 1;
             apiAbortController?.abort();
@@ -302,15 +343,10 @@
             completedApiClaims.clear();
         }
         scheduleApiClaimCheck();
+        apiPollTimer ||= window.setInterval(scheduleApiClaimCheck, API_CLAIM_POLL_MS);
     }
 
-    function startApiCollection() {
-        syncApiChannel();
-        if (apiPollTimer) return;
-        apiPollTimer = window.setInterval(scheduleApiClaimCheck, API_CLAIM_POLL_MS);
-    }
-
-    function stopApiCollection() {
+    function stopApiCollection(preserveCompleted = false) {
         apiRequestGeneration += 1;
         apiAbortController?.abort();
         apiAbortController = null;
@@ -320,8 +356,10 @@
         if (apiPollTimer) window.clearInterval(apiPollTimer);
         apiCheckTimer = 0;
         apiPollTimer = 0;
-        apiChannelId = null;
-        completedApiClaims.clear();
+        if (!preserveCompleted) {
+            apiChannelId = null;
+            completedApiClaims.clear();
+        }
     }
 
     function getScanRoot() {
@@ -348,12 +386,19 @@
         return matches.map(({ button }) => button);
     }
 
-    function getButtonSignature(button) {
-        const context = normSpace(location.pathname || "/").slice(0, 120);
+    function getButtonSignal(button) {
         const stateSignal = normSpace(
             `${getElementText(button)} ${button.getAttribute("aria-label") || ""} ${getWatchRewardRowSignal(button)}`
         );
-        return `${context}@${compactSignal(stateSignal).slice(0, 180)}`;
+        return compactSignal(stateSignal).slice(0, 180);
+    }
+
+    function getButtonSignature(button, signal = getButtonSignal(button)) {
+        // SPA 주소가 먼저 바뀌어도 같은 버튼의 완료된 상태는 새 방송의 보상이 아니다.
+        for (const [signature, state] of completedSignatures) {
+            if (state.button === button && state.signal === signal) return signature;
+        }
+        return `${normSpace(location.pathname || "/").slice(0, 120)}@${signal}`;
     }
 
     function clearCompletedSignatureState(state) {
@@ -378,10 +423,10 @@
         return true;
     }
 
-    function rememberCompletedSignature(signature, button) {
+    function rememberCompletedSignature(signature, button, signal) {
         clearCompletedSignatureState(completedSignatures.get(signature));
         completedSignatures.delete(signature);
-        completedSignatures.set(signature, { button, releaseTimerId: 0 });
+        completedSignatures.set(signature, { button, signal, releaseTimerId: 0 });
         while (completedSignatures.size > MAX_COMPLETED_SIGNATURES) {
             const oldestSignature = completedSignatures.keys().next().value;
             clearCompletedSignatureState(completedSignatures.get(oldestSignature));
@@ -422,9 +467,11 @@
 
     function clickRewardButton(button, signature) {
         if (!isEnabled() || !(button instanceof HTMLElement)) return false;
-        const root = scanRoot?.isConnected ? scanRoot : getScanRoot();
+        // A previous aside may still be connected after its id moved to the current chat.
+        const root = getScanRoot();
         if (!(root instanceof HTMLElement) || !root.contains(button)) return false;
-        if (getButtonSignature(button) !== signature) {
+        const signal = getButtonSignal(button);
+        if (getButtonSignature(button, signal) !== signature) {
             scheduleClick(button);
             return false;
         }
@@ -433,7 +480,7 @@
 
         button.click();
         button.setAttribute(CLICKED_ATTR, "1");
-        rememberCompletedSignature(signature, button);
+        rememberCompletedSignature(signature, button, signal);
         return true;
     }
 
@@ -506,6 +553,10 @@
         if (!(candidate instanceof HTMLElement) || !(root instanceof HTMLElement) || !root.contains(candidate)) {
             return false;
         }
+        if (!canBeRewardButton(candidate)) {
+            knownRewardCandidates.delete(candidate);
+            return false;
+        }
         dirtyCandidates.add(candidate);
         if (!rebindCompleted) return false;
         const signature = getButtonSignature(candidate);
@@ -516,10 +567,6 @@
         const element = node instanceof Element ? node : node?.parentElement;
         if (!(element instanceof Element) || !(root instanceof HTMLElement) || !root.contains(element)) return false;
         let reboundCompleted = false;
-
-        if (element.matches(CANDIDATE_SELECTOR)) {
-            reboundCompleted = rememberDirtyCandidate(element, root, rebindCompleted) || reboundCompleted;
-        }
 
         const closest = element.closest(CANDIDATE_SELECTOR);
         reboundCompleted = rememberDirtyCandidate(closest, root, rebindCompleted) || reboundCompleted;
@@ -622,21 +669,32 @@
     }
 
     function handlePageChange() {
+        if (!isEnabled()) {
+            stopObserver();
+            stopApiCollection();
+            return;
+        }
+        if (domObserver && routePath === location.pathname) return;
+        routePath = location.pathname;
         clearPendingClicks();
         dirtyCandidates.clear();
-        requestFullScan();
-        syncApiChannel();
+        startObserver();
+        startApiCollection();
     }
 
     function startObserver() {
-        if (!removePageChangeDetection) removePageChangeDetection = startPageChangeDetection(handlePageChange);
         if (domObserver) {
             requestFullScan();
             return;
         }
 
         domObserver = createMutationObserverSync({
-            target: getScanRoot,
+            target: SCAN_ROOT_SELECTOR,
+            targetAttributeFilter: ["id"],
+            onTargetLost: () => {
+                clearScanRoot();
+                refreshCompletedSignatureLifetimes();
+            },
             options: {
                 childList: true,
                 subtree: true,
@@ -656,23 +714,19 @@
                     "title",
                     "role",
                     "type",
+                    "data-bcia-active",
+                    "data-bcia-open",
+                    "data-bcia-input",
                 ],
             },
             onMutations: collectDirtyCandidates,
             shouldSchedule: () => dirtyCandidates.size > 0,
             schedule: scheduleScan,
             onObserved: observeScanRoot,
-            onBodyReady: observeScanRoot,
         });
     }
 
-    function stopObserver() {
-        domObserver?.disconnectAll?.();
-        domObserver?.disconnect?.();
-        domObserver = null;
-        removePageChangeDetection?.();
-        removePageChangeDetection = null;
-
+    function clearScanRoot() {
         if (scanTimer) window.clearTimeout(scanTimer);
         scanTimer = 0;
         scanRoot = null;
@@ -681,24 +735,48 @@
         knownRewardCandidates.clear();
 
         clearPendingClicks();
-        clearCompletedSignatures();
     }
 
-    function applyOptions(options) {
-        featureOptions = options;
-
-        if (!isEnabled()) {
-            stopObserver();
-            stopApiCollection();
+    function stopObserver(preserveCompleted = false) {
+        domObserver?.disconnectAll();
+        domObserver = null;
+        clearScanRoot();
+        if (!preserveCompleted) {
+            clearCompletedSignatures();
             return;
         }
-
-        // 기본값이 이미 true여도 observer를 반드시 설치한다. startObserver는 멱등이다.
-        startObserver();
-        // Unrelated sync options re-run this with the feature still on; the poll timer and route changes
-        // already schedule checks, so only an off→on transition triggers an immediate log-power check.
-        if (!apiPollTimer) startApiCollection();
+        for (const state of completedSignatures.values()) {
+            clearCompletedSignatureState(state);
+            state.releaseTimerId = 0;
+            state.button = null;
+        }
     }
 
-    bindFeatureOptions(applyOptions);
+    function syncRuntime(preserveCompleted = false) {
+        if (!enabled || pageHidden) {
+            removePageChangeDetection?.();
+            removePageChangeDetection = null;
+            stopObserver(preserveCompleted);
+            stopApiCollection(preserveCompleted);
+            return;
+        }
+        removePageChangeDetection ||= startPageChangeDetection(handlePageChange);
+        handlePageChange();
+    }
+
+    window.addEventListener("pagehide", (event) => {
+        pageHidden = true;
+        syncRuntime(event.persisted === true);
+    });
+    window.addEventListener("pageshow", () => {
+        if (!pageHidden) return;
+        pageHidden = false;
+        syncRuntime();
+    });
+    bindFeatureOptions((options) => {
+        const next = options.rewardAutoCollectEnabled === true;
+        if (enabled === next) return;
+        enabled = next;
+        syncRuntime();
+    });
 })();

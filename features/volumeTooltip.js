@@ -53,6 +53,8 @@
     let handlersInstalled = false;
     let removePageChangeDetection = null;
     let hoverObserver = null;
+    let expansionObserver = null;
+    let expansionPointer = null;
 
     function isEnabled() {
         return featureOptions.volumeTooltipEnabled;
@@ -181,25 +183,61 @@
         watchedVideo = null;
     }
 
-    function showTooltip(control, video) {
-        const text = getVolumeText(video);
-        if (!text) return;
-
+    function watchHover(control, video) {
+        if (hoverControl === control && watchedVideo === video) return;
+        hideTooltip();
         hoverControl = control;
-        const tooltip = ensureTooltipElement();
-        tooltip.textContent = text;
-        if (!positionTooltip(tooltip, control, video)) {
-            hideTooltip();
+        watchVideo(video);
+        const player = control.closest(".pzp-pc");
+        const visible = () => player?.classList.contains("pzp-pc--controls");
+        let controlsShown = visible();
+        hoverObserver = new MutationObserver((records) => {
+            const moved = records.some(({ removedNodes }) =>
+                Array.from(removedNodes).some((node) => node.contains(control) || node.contains(video))
+            );
+            if (moved || !control.isConnected || !video.isConnected || (controlsShown && !visible())) hideTooltip();
+            controlsShown = visible();
+        });
+        // Observe detachments without subscribing to unrelated chat and sidebar subtrees.
+        for (const node of [control, video]) {
+            for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+                hoverObserver.observe(
+                    parent,
+                    parent === player
+                        ? { childList: true, attributes: true, attributeFilter: ["class"] }
+                        : { childList: true }
+                );
+            }
+        }
+    }
+
+    function showTooltip(control, video, pointer) {
+        watchHover(control, video);
+        if (!control.getBoundingClientRect().width) {
+            // The first mouseover reaches us before the native width transition starts.
+            if (typeof ResizeObserver !== "function") return;
+            expansionPointer = { target: pointer.target, clientX: pointer.clientX, clientY: pointer.clientY };
+            if (expansionObserver) return;
+            const observer = new ResizeObserver(() => {
+                if (expansionObserver !== observer || !control.getBoundingClientRect().width) return;
+                const { target, clientX, clientY } = expansionPointer;
+                const current = document.elementFromPoint ? document.elementFromPoint(clientX, clientY) : target;
+                if (!control.isConnected || !video.isConnected || !current?.isConnected) {
+                    hideTooltip();
+                    return;
+                }
+                handleMouseOver({ target: current, clientX, clientY });
+            });
+            expansionObserver = observer;
+            observer.observe(control);
             return;
         }
+        expansionObserver?.disconnect();
+        expansionObserver = null;
+        expansionPointer = null;
+        const tooltip = ensureTooltipElement();
         tooltip.style.opacity = "1";
-        watchVideo(video);
-        if (!hoverObserver) {
-            hoverObserver = new MutationObserver(() => {
-                if (!hoverControl?.isConnected || !watchedVideo?.isConnected) hideTooltip();
-            });
-            hoverObserver.observe(document.body, { childList: true, subtree: true });
-        }
+        updateTooltipText();
     }
 
     function hideTooltip() {
@@ -207,6 +245,9 @@
         unwatchVideo();
         hoverObserver?.disconnect();
         hoverObserver = null;
+        expansionObserver?.disconnect();
+        expansionObserver = null;
+        expansionPointer = null;
         if (tooltipEl?.isConnected) tooltipEl.remove();
     }
 
@@ -217,10 +258,10 @@
             const slider = control.matches(VOLUME_SLIDER_SELECTOR)
                 ? control
                 : control.querySelector(VOLUME_SLIDER_SELECTOR);
-            if (!slider || !getVolumeControlForVideo([slider], video)) continue;
+            if (!slider) continue;
             const rect = slider.getBoundingClientRect();
+            if (!getVolumeControlForVideo([rect.width ? slider : control], video)) continue;
             if (
-                rect.width > 0 &&
                 rect.height > 0 &&
                 event.clientY >= rect.top - HOVER_VERTICAL_PADDING &&
                 event.clientY <= rect.bottom + HOVER_VERTICAL_PADDING
@@ -241,7 +282,7 @@
         }
         const video = aux?.video || getMainVideoElement();
         const control = getTooltipSlider(event, video, controls);
-        if (control) showTooltip(control, video);
+        if (control) showTooltip(control, video, event);
         else if (hoverControl) hideTooltip();
     }
 
@@ -251,7 +292,7 @@
         const controls = getVolumeControlCandidates(pointer, watchedVideo?.closest("[data-bcvm-video-no]"));
         const next = getTooltipSlider(pointer, watchedVideo, controls);
         if (next) {
-            showTooltip(next, watchedVideo);
+            showTooltip(next, watchedVideo, pointer);
             return;
         }
         hideTooltip();
@@ -374,6 +415,7 @@
     let audioRecoveryStopped = false;
     let buttonEl = null;
     let controlEl = null;
+    let volumeSlider = null;
     let runtimeInstalled = false;
     let removePageChangeDetection = null;
     const auxiliaryViews = new Map();
@@ -840,16 +882,10 @@
         return buttons[0] || null;
     }
 
-    function currentButton() {
-        if (buttonEl && (buttonEl.isConnected || controlEl?.contains(buttonEl))) return buttonEl;
-        buttonEl = document.getElementById(BUTTON_ID);
-        return buttonEl;
-    }
-
     function findExternalCompressor() {
         if (auxiliary) return null;
         for (const el of document.querySelectorAll(EXTERNAL_COMPRESSOR_SELECTOR)) {
-            if (el instanceof HTMLElement && el.id !== BUTTON_ID && !el.contains(currentButton())) return el;
+            if (el instanceof HTMLElement && el.id !== BUTTON_ID && !el.contains(buttonEl)) return el;
         }
         return null;
     }
@@ -881,7 +917,7 @@
         button.style.transition = reference.style.transition || "";
     }
 
-    function syncButtonState(button = currentButton()) {
+    function syncButtonState(button = buttonEl) {
         if (!(button instanceof HTMLButtonElement)) return;
         const video = targetVideo();
         const active = compressorEnabled();
@@ -897,7 +933,7 @@
     }
 
     function syncVolumeControl() {
-        const slider = controlEl?.querySelector("input");
+        const slider = volumeSlider;
         if (!slider) return;
         const maxPercent = Math.round(maxCompressorVolume() * 100);
         const maxValue = String(maxPercent);
@@ -961,6 +997,7 @@
             },
             { passive: false }
         );
+        volumeSlider = slider;
         controlEl = control;
         return control;
     }
@@ -1027,10 +1064,10 @@
     }
 
     function removeButton() {
-        const button = currentButton();
-        if (button) button.remove();
+        buttonEl?.remove();
         controlEl?.remove();
         controlEl = null;
+        volumeSlider = null;
         buttonEl = null;
     }
 
@@ -1048,10 +1085,17 @@
             removeButton();
             return;
         }
-        const button = currentButton() || createButton();
+        if (controlEl && !controlEl.contains(volumeSlider)) removeButton();
+        const button = buttonEl || createButton();
         syncButtonClass(button, container);
         const control = controlEl || createControl(button);
-        if (button.parentElement !== control) control.prepend(button);
+        if (button.parentElement !== control) {
+            CheeseSpanner.utils.removeClonedPlayerControls(control, BUTTON_ID);
+            control.prepend(button);
+        }
+        if (control.parentElement !== container.parentElement) {
+            CheeseSpanner.utils.removeClonedPlayerControls(container.parentElement, CONTROL_ID);
+        }
         if (control.previousElementSibling !== container || control.parentElement !== container.parentElement) {
             container.insertAdjacentElement("afterend", control);
         }
@@ -1163,6 +1207,15 @@
             onMutations(mutations) {
                 const auxiliaryPlayer = auxiliary ? auxiliaryTarget()?.player : null;
                 if (auxiliary && !auxiliaryPlayer) return;
+                if (
+                    controlEl &&
+                    (!controlEl.isConnected ||
+                        buttonEl?.parentElement !== controlEl ||
+                        !controlEl.contains(volumeSlider))
+                ) {
+                    scheduleSync();
+                    return;
+                }
                 if (
                     mutations.some(
                         (mutation) =>

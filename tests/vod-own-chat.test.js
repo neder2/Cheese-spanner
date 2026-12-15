@@ -184,6 +184,83 @@ test("new and reused replay rows follow the message now shown in them", async ()
     await waitFor(() => ownTexts(document).length === 0, "a reused row kept the previous highlight");
 });
 
+test("a detached replay message reused as a notice loses both account markers", async () => {
+    const { dom, document } = createVodDom({ rows: [{ user: ME, text: "처음" }] });
+    load(dom);
+    await waitFor(() => ownTexts(document).length === 1);
+    const item = document.querySelector("._item_61avy_82");
+    const container = item.querySelector("[data-bcoc-own]");
+    const parent = item.parentElement;
+    item.remove();
+    await new Promise((resolve) => setImmediate(resolve));
+    setMessage(item, OTHER);
+    container.className = "notice";
+    container.replaceChildren("안내");
+    parent.append(item);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(item.querySelector("[data-bcoc-own], [data-bcoc-source-user]"), null);
+});
+
+test("a replay message group does not duplicate the highlight or keep it after inner row reuse", async () => {
+    const { dom, document } = createVodDom({ rows: [{ user: ME }] });
+    const item = document.querySelector("._item_61avy_82");
+    const group = item.firstElementChild;
+    group.classList.add("chat-message-group");
+    const message = group.firstElementChild;
+    load(dom);
+    await waitFor(() => message.hasAttribute("data-bcoc-own"));
+    assert.equal(item.querySelectorAll("[data-bcoc-own]").length, 1);
+    assert.equal(group.hasAttribute("data-bcoc-source-user"), false);
+    setMessage(item, OTHER);
+    message.dataset.rowKey = "new";
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(item.querySelector("[data-bcoc-own]"), null);
+});
+
+test("replay ownership follows position-only reuse and a message class change", async () => {
+    const { dom, document } = createVodDom({ rows: [{ user: ME }] });
+    load(dom);
+    await waitFor(() => ownTexts(document).length === 1);
+    const item = document.querySelector("._item_61avy_82");
+    const container = item.querySelector("[data-bcoc-own]");
+    setMessage(item, OTHER);
+    item.setAttribute("data-row-position", "45");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(ownTexts(document).length, 0);
+    setMessage(item, ME);
+    item.setAttribute("data-list-key", "new");
+    await waitFor(() => ownTexts(document).length === 1);
+    container.className = "notice";
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(item.querySelector("[data-bcoc-own], [data-bcoc-source-user]"), null);
+});
+
+test("replay ownership follows the active log and clears the account marker at logout", async () => {
+    const { dom, document, state } = createVodDom({ rows: [{ user: ME, text: "첫 항목" }] });
+    load(dom);
+    await waitFor(() => ownTexts(document).length === 1);
+    const item = document.querySelector("._item_61avy_82");
+    const log = item.closest("[role=log]");
+    const next = log.cloneNode(true);
+    const current = next.querySelector("._item_61avy_82");
+    setMessage(current, OTHER);
+    next.removeAttribute("role");
+    log.after(next);
+    log.removeAttribute("role");
+    next.setAttribute("role", "log");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(document.querySelector("[data-bcoc-own]"), null);
+    assert.equal(log.querySelector("[data-bcoc-source-user]"), null);
+    setMessage(current, ME);
+    current.setAttribute("data-chat-id", "mine");
+    await waitFor(() => next.querySelector("[data-bcoc-own]"));
+    state.user = "";
+    dom.window.dispatchEvent(new dom.window.StorageEvent("storage", { key: "userStatus.idhash" }));
+    await waitFor(() => !next.querySelector("[data-bcoc-own]"));
+    assert.equal(next.querySelector("[data-bcoc-source-user]"), null);
+    assert.deepEqual(dom.window.chrome.testState.localWrites, []);
+});
+
 test("logged-out, failed, malformed, or live pages leave chats unmarked", async () => {
     const loggedOut = createVodDom({ rows: [{ user: ME, text: "내 채팅" }], user: "" });
     load(loggedOut.dom);
