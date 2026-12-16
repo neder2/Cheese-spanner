@@ -238,7 +238,7 @@
         }
     }
 
-    function checkSession(source, target) {
+    function checkSession(source, target, legacyTiming = false) {
         const { dailySeconds, watchedRanges, ...fields } = source;
         checkValues(fields, target);
         checkDays(dailySeconds, target.dailySeconds);
@@ -269,7 +269,14 @@
             );
             checkValues(range, { startAt, endAt });
         }
-        if (!identical) checkValues(mergeWatchRanges(watchedRanges, 0), mergeWatchRanges(target.watchedRanges, 0));
+        if (!identical) {
+            const ranges = mergeWatchRanges(watchedRanges, 0);
+            // 구버전의 정수 벽시계와 소수점 재생 표본 간 반올림 차이만 허용한다.
+            const first = ranges[0];
+            if (legacyTiming && first && first.startAt === target.enteredAt - 1 && first.endAt > target.enteredAt)
+                first.startAt = target.enteredAt;
+            checkValues(ranges, mergeWatchRanges(target.watchedRanges, 0));
+        }
     }
 
     function checkRows(source, target, check = checkValues) {
@@ -316,7 +323,12 @@
                 const link = normalizeChzzkLiveUrl(entry.liveUrl);
                 if (link) requirePreserved(channel === storage.channelKey(link.split("/").at(-1)));
             }
-            if (entry.sessionDetails !== null) checkRows(entry.sessionDetails, saved.sessionDetails, checkSession);
+            // 1.2.2의 저장 형식에는 세션 퇴역 시각 장벽이 없었다.
+            const legacyTiming = !Object.hasOwn(entry, "retiredSessionStartedAtBarrier");
+            if (entry.sessionDetails !== null)
+                checkRows(entry.sessionDetails, saved.sessionDetails, (row, target) =>
+                    checkSession(row, target, legacyTiming)
+                );
             checkRows(entry.retiredSessionCheckpoints, saved.retiredSessionCheckpoints, checkSession);
             checkRows(entry.activities, saved.activities);
             checkDays(entry.dailySeconds, saved.dailySeconds);

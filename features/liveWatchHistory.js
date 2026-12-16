@@ -350,14 +350,41 @@
         metadataTimer = setTimeout(refreshMetadata, delayMs);
     }
 
-    function recheckMediaSource() {
+    function suspendMediaTracking(current) {
+        current.liveUnconfirmed = true;
+        // 이전 영상의 마지막 시각을 고정하고, 새 영상의 시청 구간은 방송 확인까지 분리한다.
+        current.mediaBoundaryAt ??= Date.now();
+        current.mediaSamples = [];
+    }
+
+    function recheckMediaSource(replaced = true) {
         if (!session || inPageCache) return;
         // 같은 주소에서도 영상이 교체될 수 있다. 교체 전에 시작한 응답은 폐기하고,
         // 플레이어가 재시작을 반복할 때는 한 표본 간격에 한 번만 다시 요청한다.
         metadataRequestSeq++;
-        if (getPinnedLiveId(session)) session.liveUnconfirmed = true;
+        if (replaced || getPinnedLiveId(session)) suspendMediaTracking(session);
         session.mediaCheckPending = true;
         scheduleMetadataRefresh(Math.max(0, (session.nextMediaCheckAt || 0) - performance.now()));
+    }
+
+    function acceptMediaSamples(current, samples) {
+        if (!samples?.length) return;
+        for (const { startAt, endAt, seconds } of samples) {
+            current.startedAt = Math.min(current.startedAt, startAt);
+            recordWatchTime(current, startAt, endAt, seconds);
+        }
+    }
+
+    function switchBroadcast(current, metadata) {
+        // 종료 표본까지 이전 세션의 대기열에 넣은 뒤 확인된 재생 구간만 넘긴다.
+        endSession();
+        startSession(metadata);
+        if (!session) return;
+        session.nextMediaCheckAt = current.nextMediaCheckAt;
+        if (metadata && current.mediaSamples?.length) {
+            acceptMediaSamples(session, current.mediaSamples);
+            void flushSession({ force: true });
+        }
     }
 
     async function refreshMetadata() {
@@ -398,8 +425,7 @@
             if (liveConfirmed && !nextMetadata.liveId) throw new Error("Missing live-detail broadcast ID");
             const pinnedLiveId = getPinnedLiveId(current);
             if (pinnedLiveId && nextMetadata.liveId && nextMetadata.liveId !== pinnedLiveId) {
-                endSession();
-                startSession(liveConfirmed ? nextMetadata : null);
+                switchBroadcast(current, liveConfirmed ? nextMetadata : null);
                 return;
             }
             if (!pinnedLiveId && !liveConfirmed) {
@@ -409,8 +435,7 @@
             }
             if (!pinnedLiveId && (current.liveUnconfirmed || isLiveConfirmationStale(current))) {
                 // 방송 확인 전 세션의 시작 시각·활동은 나중에 확인된 방송에도 붙이지 않고 새 세션으로 시작한다.
-                endSession();
-                startSession(nextMetadata);
+                switchBroadcast(current, nextMetadata);
                 return;
             }
             // 같은 방송의 종료·미확인 응답은 시청 세션과 기존 활동을 유지하고 새 활동 연결만 멈춘다.
@@ -418,8 +443,15 @@
             if (liveConfirmed) current.liveConfirmedAt = requestedAt;
             mergeMetadata(current, pageMetadata);
             mergeMetadata(current, nextMetadata, { persistThumbnail: true, persistTitle: true });
+            const samples = nextMetadata.liveId === pinnedLiveId ? current.mediaSamples : null;
+            if (samples) {
+                current.mediaSamples = null;
+                current.mediaBoundaryAt = null;
+                acceptMediaSamples(current, samples);
+            }
             await promoteSessionRecordId(current);
-            if (current.activities.length) void flushSession({ target: current });
+            if (current.activities.length || samples?.length)
+                void flushSession({ target: current, force: Boolean(samples?.length) });
         } catch (_) {
             if (isCurrentMetadataRequest(current, requestId, channelId)) {
                 mergeMetadata(current, pageMetadata);
@@ -589,6 +621,7 @@
         if (!current || current.closed === true || session !== current) return;
         const now = Math.max(Date.now(), Math.round(Number(barrier) || 0) + 1);
         current.sessionId = createSessionId();
+        if (current.mediaSamples) current.mediaSamples = [];
         current.enteredAt = now;
         current.startedAt = now;
         current.lastWatchedAt = now;
@@ -803,11 +836,27 @@
         // 영상이 표본 사이 시간만큼 계속 진행했고 두 시계의 차이가 1ms 미만일 때만
         // 같은 경계를 재사용한다. 실제 정지·탐색이나 늦은 타이머의 빈틈은 합치지 않는다.
         const continuous =
-            previousWallAt === current.lastWatchedAt &&
+            previousWallAt === (current.mediaSamples?.at(-1)?.endAt ?? current.lastWatchedAt) &&
             elapsedMs <= MAX_TICK_SECONDS * 1000 &&
             deltaSeconds === elapsedSeconds &&
             Math.abs(watchedAt - previousWallAt - elapsedMs) < 1;
         const rangeStartAt = continuous ? previousWallAt : Math.max(0, Math.round(watchedAt - deltaSeconds * 1000));
+        const samples = current.mediaSamples;
+        if (samples) {
+            const last = samples.at(-1);
+            if (last && last.endAt === rangeStartAt) {
+                last.endAt = watchedAt;
+                last.seconds += deltaSeconds;
+            } else {
+                samples.push({ startAt: rangeStartAt, endAt: watchedAt, seconds: deltaSeconds });
+                if (samples.length > maxSessionRanges) samples.shift();
+            }
+            return;
+        }
+        recordWatchTime(current, rangeStartAt, watchedAt, deltaSeconds);
+    }
+
+    function recordWatchTime(current, rangeStartAt, watchedAt, deltaSeconds) {
         current.watchedSeconds += deltaSeconds;
         addPendingRange(current, rangeStartAt, watchedAt);
         // 시계가 전날로 되감겼다가 다시 자정을 넘어도 양쪽 날짜의 실제 관측 범위를 보낸다.
@@ -873,7 +922,7 @@
         const current = session;
         accrueWatchTime({ finalTick: true });
         current.closed = true;
-        current.lastSeenAt = Math.max(current.lastSeenAt, Date.now());
+        current.lastSeenAt = Math.max(current.lastSeenAt, current.mediaBoundaryAt ?? Date.now());
         // 저장 재시도에는 마지막 시청 값과 미전송 활동만 필요하다. 이전 채널의 영상과
         // 그 DOM 트리, 수집 중복 확인용 ID는 응답을 기다리는 동안에도 붙잡지 않는다.
         current.lastSampleVideo = null;
@@ -981,8 +1030,9 @@
     function attachVideo(video) {
         if (!(video instanceof HTMLVideoElement)) video = null;
         if (attachedVideo === video) return;
+        const replaced = Boolean(attachedVideo);
         detachVideo();
-        recheckMediaSource();
+        recheckMediaSource(replaced);
         if (!video) return;
 
         attachedVideo = video;
@@ -1121,7 +1171,7 @@
         if (event.persisted) {
             accrueWatchTime({ finalTick: true });
             inPageCache = true;
-            if (session) session.liveUnconfirmed = true;
+            if (session) suspendMediaTracking(session);
             metadataRequestSeq++;
             if (metadataTimer) clearTimeout(metadataTimer);
             metadataTimer = 0;

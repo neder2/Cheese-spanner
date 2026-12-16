@@ -1178,11 +1178,13 @@ async function liveHistoryFixture(t, { detail, pausedVideo = false, failDetail =
         evalRepoScript(dom, file);
     // The next refresh is scheduled only after the first live-detail response has been applied.
     await waitForCondition(() => f.identityRequests === 1 && refreshCallback !== null);
-    f.appendChat = (text) => {
+    f.appendChat = (text, overrides = {}) => {
         const row = dom.window.document.createElement("div");
         row.className = "_item_8lqsk_7";
         row.__reactProps$fixture = {
-            children: { props: { chatMessage: message({ time: NOW + f.elapsed + 1, originalContent: text }) } },
+            children: {
+                props: { chatMessage: message({ time: NOW + f.elapsed + 1, originalContent: text, ...overrides }) },
+            },
         };
         row.textContent = text;
         dom.window.document.querySelector("[class*='_wrapper_']").appendChild(row);
@@ -1832,6 +1834,94 @@ test("a live-detail reply delayed across suspension cannot renew an outdated con
     f.appendChat("확인 후");
     await waitForCondition(() => f.activityTexts("live:101").includes("확인 후"));
     assert.deepEqual(f.activityTexts("live:101"), ["확인 후"]);
+});
+
+test("attaching the first video preserves recent chats awaiting the first successful lookup", async (t) => {
+    const f = await liveHistoryFixture(t, { detail: liveDetail(), failDetail: true });
+    f.elapsed = 1000;
+    f.appendChat("재생 전 채팅");
+    await f.settle();
+    f.failDetail = false;
+    const video = f.dom.window.document.createElement("video");
+    video.getBoundingClientRect = () => ({ width: 640, height: 360, top: 0, left: 0, bottom: 360, right: 640 });
+    f.dom.window.document.body.appendChild(video);
+    f.watch(10);
+    await waitForCondition(() => f.activityTexts("live:100").length === 1);
+    assert.deepEqual(f.activityTexts("live:100"), ["재생 전 채팅"]);
+});
+
+test("a source reset retires unconfirmed activities even before the first successful lookup", async (t) => {
+    const f = await liveHistoryFixture(t, { detail: liveDetail(), pausedVideo: true, failDetail: true });
+    f.elapsed = 1000;
+    f.appendChat("이전 방송");
+    f.elapsed += 1000;
+    f.appendChat("이전 방송 후원", { type: 10, extras: { donationType: "CHAT", payAmount: 1000 } });
+    await f.settle();
+    f.elapsed = 10000;
+    f.failDetail = false;
+    f.detail = liveDetail({ liveId: "101" });
+    const held = holdNextLiveDetail(f);
+    f.dom.window.document.querySelector("video").dispatchEvent(new f.dom.window.Event("emptied"));
+    await waitForCondition(held.ready);
+    f.elapsed += 300;
+    f.appendChat("확인 중");
+    await f.settle();
+    held.release();
+    await waitForCondition(() => f.identityRequests === 2);
+    await f.settle();
+    f.elapsed += 2500;
+    f.appendChat("확인 완료");
+    await waitForCondition(() => f.activityTexts("live:101").includes("확인 완료"));
+    assert.deepEqual(f.activityTexts("live:101"), ["확인 완료"]);
+});
+
+for (const liveId of ["100", "101"]) {
+    test("watch time waits for a delayed source check returning live " + liveId, async (t) => {
+        const f = await liveHistoryFixture(t, { detail: liveDetail(), pausedVideo: true });
+        f.paused = false;
+        f.watch(60);
+        await waitForCondition(() => f.entries()["live:100"]?.watchedSeconds === 60);
+        f.detail = liveDetail({ liveId });
+        const held = holdNextLiveDetail(f);
+        const video = f.dom.window.document.querySelector("video");
+        video.dispatchEvent(new f.dom.window.Event("emptied"));
+        video.dispatchEvent(new f.dom.window.Event("play"));
+        await waitForCondition(held.ready);
+        f.watch(60);
+        await f.settle();
+        assert.equal(f.entries()["live:100"].watchedSeconds, 60);
+        held.release();
+        const expected = liveId === "100" ? 120 : 60;
+        await waitForCondition(() => f.entries()["live:" + liveId]?.watchedSeconds === expected);
+        assert.equal(f.entries()["live:100"].watchedSeconds, expected);
+        assert.equal(f.entries()["live:" + liveId].sessionDetails.length, 1);
+        if (liveId === "101") {
+            await waitForCondition(() => f.entries()["live:100"].sessionDetails[0].closed);
+            assert.equal(f.entries()["live:100"].sessionDetails[0].leftAt, NOW + 60000);
+            assert.equal(f.entries()["live:101"].sessionDetails[0].enteredAt, NOW + 60000);
+        }
+    });
+}
+
+test("closing before a restored page confirms the broadcast cannot extend the previous session", async (t) => {
+    const f = await liveHistoryFixture(t, { detail: liveDetail(), pausedVideo: true });
+    f.paused = false;
+    f.watch(60);
+    await waitForCondition(() => f.entries()["live:100"]?.watchedSeconds === 60);
+    dispatchTransition(f, "pagehide", true);
+    f.elapsed += 30000;
+    f.detail = liveDetail({ liveId: "101" });
+    const held = holdNextLiveDetail(f);
+    dispatchTransition(f, "pageshow", true);
+    await waitForCondition(held.ready);
+    f.watch(20);
+    dispatchTransition(f, "pagehide", false);
+    held.release();
+    await new Promise((resolve) => setImmediate(resolve));
+    const previous = f.entries()["live:100"];
+    assert.equal(previous.watchedSeconds, 60);
+    assert.equal(previous.sessionDetails[0].leftAt, NOW + 60000);
+    assert.equal(f.entries()["live:101"], undefined);
 });
 
 for (const boundary of ["emptied", "detached video"]) {

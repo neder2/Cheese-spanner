@@ -2127,6 +2127,25 @@ test("recent title rotation retains new observations after the oldest title roll
     assert.equal(row.titleHistory.at(-1).title, "방송 20");
 });
 
+test("migration tolerates only a one millisecond rounding lead on the first watch range", async () => {
+    for (const lead of [1, 2]) {
+        const worker = openWorker();
+        const raw = plain(load().store.applyMutation(null, snapshot(), NOW).history);
+        delete raw.entries["live:100"].retiredSessionStartedAtBarrier;
+        raw.entries["live:100"].sessionDetails[0].watchedRanges[0].startAt -= lead;
+        worker.local[worker.storage.key] = plain(raw);
+        if (lead === 2) {
+            await assert.rejects(worker.read(), { code: "MIGRATION_BLOCKED" });
+            assert.deepEqual(worker.local[worker.storage.key], raw);
+            continue;
+        }
+        const row = (await worker.read()).entries["live:100"];
+        assert.equal(row.sessionDetails[0].watchedRanges[0].startAt, ENTERED);
+        assert.equal(row.watchedSeconds, 60);
+        assert.equal((await worker.restart().send(request("export"))).ok, true);
+    }
+});
+
 test("migration refuses conflicting broadcast identities and truncated metadata before replacing the original", async () => {
     const { store } = load();
     const source = store.applyMutation(null, snapshot({ activities: [chat(1)] }), NOW).history;

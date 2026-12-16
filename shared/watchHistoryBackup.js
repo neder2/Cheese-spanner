@@ -567,7 +567,7 @@
             channelName: storedString(value.channelName),
             title: storedString(value.title),
             titleHistory: array(value.titleHistory ?? [], LIMITS.titleHistory).map((row) => storedTitle(row, now)),
-            liveOpenDate: typeof openDate === "string" ? normalizeWatchOpenDate(openDate, now) || openDate : openDate,
+            liveOpenDate: typeof openDate === "string" ? normalizeWatchOpenDate(openDate, now) || "" : openDate,
             liveUrl: storedLiveUrl(value.liveUrl, channelId),
             thumbnailUrl: globalThis.CheeseSpanner.utils.normalizeHistoryThumbnailUrl(value.thumbnailUrl),
             replayVideoNo: storedReplayVideoNo(value),
