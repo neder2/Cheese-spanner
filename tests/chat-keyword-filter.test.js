@@ -181,6 +181,7 @@ function fixture(t, rows, { url = "/live/test-channel", options = {}, extra = ""
     }
     dom.window.document.dispatchEvent(new dom.window.Event("DOMContentLoaded", { bubbles: true }));
     t.after(() => {
+        dom.window.CheeseSpanner.chatTimestamp?.teardownRuntime();
         dom.window.dispatchEvent(new dom.window.Event("pagehide"));
         dom.window.close();
     });
@@ -211,6 +212,88 @@ function fixture(t, rows, { url = "/live/test-channel", options = {}, extra = ""
 
 const hidden = (node) => node.hasAttribute(FILTERED);
 const body = (node) => node.querySelector("._text_w9pvh_1");
+
+test("a display-only hidden tab parses just the returning list before paint and honors hidden option changes", async (t) => {
+    for (const url of ["/live/test-channel", "/live/test-channel/chat", "/video/123"]) {
+        await t.test(url, async (t) => {
+            const f = fixture(t, row("ready", "금지"), { url });
+            const { document, dom } = f;
+            const hide = (value) => {
+                Object.defineProperty(document, "hidden", { value, configurable: true });
+                document.dispatchEvent(new dom.window.Event("visibilitychange"));
+            };
+            await waitForCondition(() => hidden(document.querySelector('[data-chat-id="ready"]')));
+            hide(true);
+            const count = f.parseCount;
+            const old = document.querySelector('[role="log"]');
+            old.insertAdjacentHTML("beforeend", row("past", "금지"));
+            await Promise.resolve();
+            const current = old.cloneNode(false);
+            current.innerHTML = row("a", "금지") + row("b", "다른말");
+            old.replaceWith(current);
+            f.set({ chatKeywordFilterWords: "다른말" });
+            dom.window.dispatchEvent(new dom.window.Event("cheese-spanner:chat-timestamp-page-ready"));
+            await Promise.resolve();
+            assert.equal(f.parseCount, count);
+            hide(false);
+            assert.equal(f.parseCount, count + 2);
+            assert.equal(hidden(current.firstElementChild), false);
+            assert.equal(hidden(current.lastElementChild), true);
+            hide(true);
+            f.set({ chatKeywordFilterEnabled: false });
+            hide(false);
+            assert.equal(f.parseCount, count + 2);
+            assert.equal(hidden(current.lastElementChild), false);
+        });
+    }
+});
+
+test("a display-only filter does not parse new rows again when the timestamp attaches later on return", async (t) => {
+    const f = fixture(t, row("first", "금지"));
+    const { document, dom } = f;
+    const list = document.querySelector('[role="log"]');
+    await waitForCondition(() => hidden(list.firstElementChild));
+    document.addEventListener("cheese-spanner:chat-timestamp-source-request", (event) => {
+        event.target.setAttribute("data-bcmt-source-time", String(Date.now()));
+    });
+    dom.window.eval(read("features/chatTimestamp.js"));
+    f.set({ chatTimestampEnabled: true });
+    for (const value of [true, false]) {
+        Object.defineProperty(document, "hidden", { value, configurable: true });
+        document.dispatchEvent(new dom.window.Event("visibilitychange"));
+        await Promise.resolve();
+    }
+    await waitForCondition(() => list.querySelector("[data-bcmt-time]"));
+    const before = f.parseCount;
+    list.insertAdjacentHTML("beforeend", row("later", "금지"));
+    await Promise.resolve();
+    await Promise.resolve();
+    const next = list.lastElementChild;
+    const message = next.querySelector("._chatting_message_w9pvh_21");
+    assert.ok(message.hasAttribute("data-bcmt-time"));
+    assert.equal(hidden(next), true);
+    assert.equal(f.parseCount - before, 1);
+    message.setAttribute("data-bcmt-time", "09:00");
+    body(next).textContent = "다른말";
+    await Promise.resolve();
+    assert.equal(hidden(next), false);
+});
+
+test("enabling live collection or original text while hidden immediately resumes chat reads", async (t) => {
+    for (const key of ["chatToolsModeratorBoxEnabled", "chatToolsShowBlindEnabled"]) {
+        const f = fixture(t, row("ready", "금지"));
+        const log = f.document.querySelector('[role="log"]');
+        await waitForCondition(() => hidden(log.firstElementChild));
+        Object.defineProperty(f.document, "hidden", { value: true, configurable: true });
+        f.document.dispatchEvent(new f.dom.window.Event("visibilitychange"));
+        f.set({ [key]: true });
+        const reads = f.parseCount;
+        log.insertAdjacentHTML("beforeend", row("added", "금지"));
+        await Promise.resolve();
+        assert.ok(f.parseCount > reads);
+        assert.equal(hidden(log.lastElementChild), true);
+    }
+});
 
 test("chat bursts and recycled rows are filtered in the mutation turn before the deferred chat scan", async (t) => {
     for (const url of ["/live/test-channel", "/live/test-channel/chat", "/video/123"]) {

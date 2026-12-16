@@ -80,6 +80,55 @@ test("a scroll that moves the pending title still cancels its open", async () =>
     assert.equal(title.hasAttribute("data-bctt-active"), false);
 });
 
+test("an open title tooltip closes when its card, list or container disappears without a pointer event", async () => {
+    for (const remove of [
+        (title) => title.remove(),
+        (title) => title.closest("main").replaceChildren(),
+        (title) => title.closest("main").replaceWith(title.ownerDocument.createElement("main")),
+    ]) {
+        const { document, dom, title } = await createTitleTooltipDom();
+        title.dispatchEvent(new dom.window.Event("pointerover", { bubbles: true }));
+        await waitForTitleTooltipDelay();
+        const tip = document.querySelector(".bctt-tooltip[data-show='1']");
+        assert.ok(tip);
+        document.getElementById("chatList").append(document.createElement("div"));
+        await waitForFrame(dom);
+        assert.equal(tip.dataset.show, "1");
+        remove(title);
+        await waitForFrame(dom);
+        assert.equal(tip.hasAttribute("data-show"), false);
+        assert.equal(title.hasAttribute("data-bctt-active"), false);
+    }
+});
+
+for (const change of ["title", "link", "move first"]) {
+    test(`moving a card and updating its title together dismisses the previous hover (${change})`, async () => {
+        const { document, dom, title } = await createTitleTooltipDom();
+        const nextList = document.createElement("section");
+        document.body.append(nextList);
+        title.dispatchEvent(new dom.window.Event("pointerover", { bubbles: true }));
+        await waitForTitleTooltipDelay();
+        const tip = document.querySelector(".bctt-tooltip[data-show='1']");
+        assert.ok(tip);
+
+        const card = title.closest("article");
+        if (change === "move first") nextList.append(card);
+        if (change === "link") title.href = "/live/other";
+        else title.textContent = "같은 카드에 들어온 다른 방송의 긴 제목";
+        if (change !== "move first") nextList.append(card);
+        await waitForFrame(dom);
+        assert.equal(tip.hasAttribute("data-show"), false);
+        assert.equal(title.hasAttribute("data-bctt-active"), false);
+
+        title.dispatchEvent(new dom.window.Event("pointerover", { bubbles: true }));
+        await waitForTitleTooltipDelay();
+        assert.equal(tip.dataset.show, "1");
+        nextList.replaceChildren();
+        await waitForFrame(dom);
+        assert.equal(tip.hasAttribute("data-show"), false);
+    });
+}
+
 test("an open tooltip follows a reused title and closes when its replacement fits", async () => {
     const { document, dom, title } = await createTitleTooltipDom();
     title.dispatchEvent(new dom.window.Event("pointerover", { bubbles: true }));

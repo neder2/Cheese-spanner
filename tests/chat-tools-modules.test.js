@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
+const { countRetainedReferences } = require("./helpers/extension-page-fixture.js");
 
 const repoRoot = path.join(__dirname, "..");
 
@@ -407,6 +408,30 @@ test("collected explicit IDs are retired without connected rows and released by 
     assert.deepEqual(collectNewNode("b1", "A 공지"), ["data-chat-id:a1"]);
 });
 
+test("removing rows only walks all descendants while DOM originals may be cached", (t) => {
+    const h = createModules(t, "<section>" + moderatorRow() + "</section>");
+    const wrapper = h.root.firstElementChild;
+    const row = wrapper.firstElementChild;
+    const scans = t.mock.method(wrapper, "querySelectorAll");
+    const remove = () => {
+        scans.mock.resetCalls();
+        wrapper.remove();
+        h.store.removeSubtrees([wrapper], []);
+        h.root.append(wrapper);
+        return scans.mock.calls.filter((call) => call.arguments[0] === "*").length;
+    };
+    h.collect(row);
+    assert.equal(remove(), 0);
+    assert.equal(h.store.hasBinding(row), false);
+    const parsed = h.store.parseChatMessage(row);
+    h.store.cacheOriginal(row, parsed);
+    assert.equal(h.store.originalText(row, parsed), "안내");
+    assert.equal(remove(), 1);
+    assert.equal(h.store.originalText(row, parsed), "");
+    h.store.clearOriginals();
+    assert.equal(remove(), 0);
+});
+
 test("subtree replacement transfers collection ownership but drops an original-text cache from the removed DOM", (t) => {
     const h = createModules(t, moderatorRow());
     const oldRow = h.root.firstElementChild;
@@ -428,6 +453,53 @@ test("subtree replacement transfers collection ownership but drops an original-t
     assert.equal(h.snapshot()[0].recordId, first.recordId);
     assert.equal(h.snapshot()[0].unread, false);
     assert.equal(h.store.hasBinding(nextRow), true);
+});
+
+test("a removed collection panel releases its detached chat tree before mounting another log", async (t) => {
+    const h = createModules(t);
+    const panel = h.namespace.createPanel({ onRead() {}, onRequestSync() {} });
+    h.cleanup.push(() => panel.remove());
+    // Keep the panel alive, but give neither the fixture nor the store a reference to this temporary log.
+    function leaveChat() {
+        const log = h.root.cloneNode(false);
+        for (let i = 0; i < 150; i++) log.append(h.dom.window.document.createElement("div"));
+        h.root.after(log);
+        panel.mount(log);
+        assert.ok(h.dom.window.document.querySelector(".bcct-moderator-trigger"));
+        const refs = [...log.children].map((row) => new WeakRef(row));
+        log.remove();
+        panel.remove();
+        return refs;
+    }
+    assert.equal(await countRetainedReferences(leaveChat()), 0);
+    panel.mount(h.root);
+    assert.equal(h.dom.window.document.querySelectorAll(".bcct-moderator-trigger").length, 1);
+});
+
+test("checking an intact chat header does not redraw a previous snapshot ahead of the next collection batch", (t) => {
+    const h = createModules(t);
+    const panel = h.namespace.createPanel({ onRead() {}, onRequestSync() {} });
+    h.cleanup.push(() => panel.remove());
+    panel.mount(h.root);
+    let bodyReads = 0;
+    const message = {
+        id: "chat-id:sample",
+        recordId: 1,
+        author: "안내",
+        role: "manager",
+        get text() {
+            bodyReads++;
+            return "첫 안내";
+        },
+        unread: true,
+    };
+    panel.render([message]);
+    assert.ok(bodyReads > 0);
+    bodyReads = 0;
+    panel.mount(h.root);
+    assert.equal(bodyReads, 0);
+    panel.render([{ ...message, text: "다음 안내" }]);
+    assert.equal(h.dom.window.document.querySelector(".bcct-moderator-row__text").textContent, "다음 안내");
 });
 
 test("panel snapshots preserve text nodes on backfill and replace a new record even if the native ID repeats", (t) => {
@@ -482,6 +554,38 @@ function collectCapacityBacklog(h, rowsHtml) {
 const idlessBacklog = () => ["공지 0", "공지 1", "공지 2"].map((text) => moderatorRow({ text })).join("");
 const explicitBacklog = () =>
     ["c0", "c1", "c2"].map((id, index) => moderatorRow({ id, text: `공지 ${index}` })).join("");
+
+test("losing a chat root releases bindings but keeps capped unread history for one same-channel remount", (t) => {
+    const h = createModules(t);
+    const before = collectCapacityBacklog(h, idlessBacklog());
+    h.root.remove();
+    h.store.adoptRoot(null);
+    for (const row of h.root.children) {
+        assert.equal(h.store.hasBinding(row), false);
+        assert.equal(row.hasAttribute("data-bcct-moderator-collected"), false);
+    }
+    const replacement = h.root.cloneNode(false);
+    h.dom.window.document.querySelector("aside").append(replacement);
+    h.store.adoptRoot(replacement);
+    h.store.finishScan(false);
+    replacement.innerHTML = idlessBacklog();
+    for (const row of replacement.children) h.collect(row);
+    h.store.finishScan(true);
+    assert.deepEqual(moderatorRowTexts(h), before);
+
+    replacement.remove();
+    h.store.adoptRoot(null);
+    h.store.configure({ enabled: false, maximum: 2 });
+    h.store.configure({ enabled: true, maximum: 2 });
+    const afterOff = replacement.cloneNode(false);
+    afterOff.innerHTML = moderatorRow({ text: "공지 2" });
+    h.dom.window.document.querySelector("aside").append(afterOff);
+    h.store.adoptRoot(afterOff);
+    h.collect(afterOff.firstElementChild);
+    h.store.finishScan(true);
+    assert.equal(h.snapshot().at(-1).unread, true, "OFF cancels the old remount candidates");
+    assert.notEqual(h.snapshot().at(-1).recordId, before.at(-1)[1]);
+});
 
 test("a wholly replaced root re-binds capacity-evicted backlog rows instead of collecting them again", (t) => {
     for (const backlog of [idlessBacklog, explicitBacklog]) {
@@ -589,6 +693,217 @@ function enableNativeMessageBridge(h) {
     h.dom.window.history.replaceState({}, "", "/live/" + "f".repeat(32));
     h.dom.window.eval(fs.readFileSync(path.join(repoRoot, "features/chatTimestampPage.js"), "utf8"));
 }
+
+test("row discovery stops at the first visible character and never caches a prefix as the message", (t) => {
+    const h = createModules(
+        t,
+        '<div> \t <i class="blind">설명</i><span hidden>가림</span><i><em>첫째</em></i><b>둘째</b></div>'
+    );
+    const { parser } = h.namespace;
+    const row = h.root.firstElementChild;
+    const last = row.querySelector("b");
+    const before = h.dom.window.getComputedStyle;
+    let lastChecks = 0;
+    t.mock.method(h.dom.window, "getComputedStyle", function (el) {
+        if (el === last) lastChecks++;
+        return before.call(this, el);
+    });
+    const context = { presenceCache: new WeakMap(), visibleTextCache: new WeakMap(), hiddenCache: new WeakMap() };
+    assert.equal(parser.hasVisibleText(row, context), true);
+    assert.equal(lastChecks, 0);
+    assert.equal(parser.getVisibleText(row, context), "첫째 둘째");
+    assert.equal(lastChecks, 1);
+    row.querySelector("em").parentElement.hidden = true;
+    last.setAttribute("aria-hidden", "true");
+    assert.equal(parser.hasVisibleText(row), false);
+    assert.equal(parser.getVisibleText(row), "");
+});
+
+test("recursive body reads stop at hidden and extension ancestors without climbing from every child", (t) => {
+    const h = createModules(
+        t,
+        measuredChatRow({
+            nickname: "진행담당",
+            body: '<em><span><strong>표시</strong></span></em><i hidden><b>숨김</b></i><i class="bcct-blind-reveal"><b>도구</b></i><i class="blind"><b>설명</b></i>',
+        })
+    );
+    const { parser } = h.namespace;
+    const body = h.root.querySelector("._text_w9pvh_1");
+    const closest = h.dom.window.Element.prototype.closest;
+    let walks = 0;
+    t.mock.method(h.dom.window.Element.prototype, "closest", function (selector) {
+        if (selector.includes("bcct-blind-reveal")) walks++;
+        return closest.call(this, selector);
+    });
+    assert.equal(parser.getVisibleText(body), "표시");
+    assert.equal(walks, 1);
+    assert.equal(parser.getVisibleText(body.querySelector(".bcct-blind-reveal b")), "");
+    enableNativeMessageBridge(h);
+    const row = h.root.firstElementChild;
+    const source = attachNativeMessage(row);
+    source.originalContent = "표시";
+    source.profile.userRoleCode = "streaming_chat_manager";
+    assert.equal(h.store.parseChatMessage(row).nativeCoherent, true);
+    body.querySelector("em").setAttribute("aria-hidden", "true");
+    assert.equal(parser.getVisibleText(body), "");
+    assert.notEqual(h.store.parseChatMessage(row).nativeCoherent, true);
+});
+
+test("plain native text reuses only the confirmed fragments with their original spaces", (t) => {
+    const h = createModules(t, measuredChatRow({ nickname: "진행담당", body: "공<em>지</em> 사항" }));
+    enableNativeMessageBridge(h);
+    const row = h.root.firstElementChild;
+    const source = attachNativeMessage(row);
+    source.originalContent = "공지 사항";
+    source.profile.userRoleCode = "streaming_chat_manager";
+    const fragment = row.querySelector("em").firstChild;
+    const read = t.mock.getter(fragment, "nodeValue");
+    const first = h.store.parseChatMessage(row);
+    assert.equal(first.nativeCoherent, true);
+    assert.equal(first.text, "공 지 사항");
+    assert.equal(read.mock.callCount(), 2, "read once on each side of the bridge");
+    source.originalContent = "공 지 사항";
+    assert.equal(h.store.parseChatMessage(row).nativeCoherent, false);
+    row.addEventListener(
+        "cheese-spanner:chat-blind-source-request",
+        () => {
+            fragment.nodeValue = " 지";
+        },
+        { once: true }
+    );
+    assert.equal(h.store.parseChatMessage(row).nativeCoherent, true, "use the post-request spacing");
+});
+
+test("confirmed native fragments compare emoji order and URLs beyond the panel image limit", (t) => {
+    const a = "https://ssl.pstatic.net/static/nng/glive/a/same.png";
+    const b = "https://ssl.pstatic.net/static/nng/glive/b/same.png";
+    const image = (src) => `<img alt="그림" src="${src}">`;
+    const body = "시<em>작</em>" + image(a).repeat(64) + "가<b>운데</b>" + image(b) + "끝";
+    const h = createModules(t, measuredChatRow({ nickname: "진행담당", body }));
+    enableNativeMessageBridge(h);
+    const row = h.root.firstElementChild;
+    const source = attachNativeMessage(row);
+    source.originalContent = "시작" + "{:one:}".repeat(64) + "가운데{:two:}끝";
+    source.extras = { emojis: { one: a, two: b } };
+    source.profile.userRoleCode = "streaming_chat_manager";
+    const first = h.store.parseChatMessage(row);
+    assert.equal(first.nativeCoherent, true);
+    assert.equal(first.bodyParts.filter((part) => part.type === "image").length, 64);
+    const last = row.querySelectorAll("img")[64];
+    last.src = a;
+    assert.equal(h.store.parseChatMessage(row).nativeCoherent, false, "the 65th URL still matters");
+    last.src = b;
+    last.parentElement.append(last);
+    assert.equal(h.store.parseChatMessage(row).nativeCoherent, false, "the emoji moved past the last word");
+});
+
+test("a positive browser visibility check saves a style read while uncertain elements keep native CSS checks", (t) => {
+    const h = createModules(
+        t,
+        '<span class="message">기본<em>표시</em><b style="display:contents">내용</b><i style="opacity:0">숨김</i></span>'
+    );
+    const body = h.root.firstElementChild;
+    const visible = body.querySelector("em");
+    const style = t.mock.method(h.dom.window, "getComputedStyle");
+    for (const el of body.children) {
+        el.checkVisibility = (options) => {
+            assert.equal(options.checkOpacity, true);
+            assert.equal(options.checkVisibilityCSS, true);
+            return el === visible;
+        };
+    }
+    assert.equal(h.namespace.parser.getVisibleText(body), "기본 표시 내용");
+    assert.equal(
+        style.mock.calls.some((call) => call.arguments[0] === visible),
+        false
+    );
+    visible.setAttribute("aria-hidden", "true");
+    assert.equal(h.namespace.parser.getVisibleText(body), "기본 내용");
+});
+
+test("chat parsing shares style reads within a pass but rechecks native visibility across the page request", (t) => {
+    const h = createModules(t, measuredChatRow({ nickname: "진행담당", body: "공지 <em>사항</em>" }));
+    enableNativeMessageBridge(h);
+    const row = h.root.firstElementChild;
+    const text = row.querySelector("em");
+    const source = attachNativeMessage(row);
+    source.originalContent = "공지 사항";
+    source.profile.userRoleCode = "streaming_chat_manager";
+    const style = t.mock.method(h.dom.window, "getComputedStyle");
+    const first = h.store.parseChatMessage(row);
+    assert.equal(first.nativeCoherent, true);
+    assert.equal(first.role, "manager");
+    const reads = style.mock.calls.filter(({ arguments: args }) => args[0] === text).length;
+    assert.equal(reads, 2, "read once before and once after the native request");
+    row.addEventListener(
+        "cheese-spanner:chat-blind-source-request",
+        () => {
+            text.style.visibility = "hidden";
+        },
+        { once: true }
+    );
+    const changed = h.store.parseChatMessage(row);
+    assert.equal(changed.nativeCoherent, false);
+    assert.equal(changed.role, "");
+    assert.equal(changed.pageSource.message, null);
+    text.style.visibility = "visible";
+    assert.equal(h.store.parseChatMessage(row).nativeCoherent, true);
+});
+
+test("chat confirmation validates the final style after removing response attributes and drops it after parsing", (t) => {
+    const h = createModules(t, measuredChatRow({ nickname: "진행담당", body: "공지 <em>사항</em>" }));
+    enableNativeMessageBridge(h);
+    const row = h.root.firstElementChild;
+    const text = row.querySelector("em");
+    const source = attachNativeMessage(row);
+    source.originalContent = "공지 사항";
+    source.profile.userRoleCode = "streaming_chat_manager";
+    const style = h.dom.window.document.createElement("style");
+    style.textContent = "[data-bcct-source-message] em { display: none }";
+    h.dom.window.document.head.append(style);
+    const parsed = h.store.parseChatMessage(row);
+    assert.equal(parsed.nativeCoherent, true);
+    assert.equal(parsed.role, "manager");
+    assert.equal(row.querySelector("[data-bcct-source-message]"), null);
+    assert.equal(row.querySelector("[data-bcct-source-original]"), null);
+    text.style.display = "none";
+    assert.equal(h.namespace.parser.enrichChatRole(parsed, parsed.pageSource).nativeCoherent, false);
+    assert.equal(h.store.parseChatMessage(row).nativeCoherent, false);
+    text.style.display = "";
+    assert.equal(h.store.parseChatMessage(row).nativeCoherent, true);
+});
+
+test("page confirmation rechecks role changes without scanning an unrelated hidden original twice", (t) => {
+    const h = createModules(t, measuredChatRow({ badge: ROLE_BADGE, nickname: "진행담당", body: "방송 공지" }));
+    enableNativeMessageBridge(h);
+    const row = h.root.firstElementChild;
+    const extra = h.dom.window.document.createElement("span");
+    extra.style.display = "none";
+    extra.textContent = "보이지 않는 내용";
+    row.append(extra);
+    const source = attachNativeMessage(row);
+    source.originalContent = "방송 공지";
+    const style = t.mock.method(h.dom.window, "getComputedStyle");
+    const before = h.store.parseChatMessage(row);
+    assert.equal(before.nativeCoherent, true);
+    assert.equal(before.role, "manager");
+    assert.equal(before.hiddenText, "");
+    assert.equal(style.mock.calls.filter(({ arguments: args }) => args[0] === extra).length, 0);
+    row.setAttribute("data-message-type", "deleted");
+    const withSignal = h.store.parseChatMessage(row);
+    assert.equal(withSignal.hiddenText, "보이지 않는 내용");
+    assert.equal(style.mock.calls.filter(({ arguments: args }) => args[0] === extra).length, 1);
+    row.removeAttribute("data-message-type");
+    const badge = row.querySelector('img[alt="채팅 운영자"]');
+    row.addEventListener("cheese-spanner:chat-blind-source-request", () => badge.remove(), { once: true });
+    const changed = h.store.parseChatMessage(row);
+    assert.equal(changed.nativeCoherent, false);
+    assert.equal(changed.pageSource.message, null);
+    assert.equal(changed.role, "");
+    const next = h.store.parseChatMessage(row);
+    assert.equal(next.nativeCoherent, true);
+    assert.equal(next.role, "");
+});
 
 test("native identity preserves a message that leaves the rendered window and reappears later", (t) => {
     const html = measuredChatRow({ badge: ROLE_BADGE, nickname: "진행담당", body: "다시 표시되는 공지" });
@@ -807,6 +1122,34 @@ test("retired native messages cannot be collected from new nodes after a channel
     attachNativeMessage(replacement, { key: "new-channel-message" });
     h.collect(replacement);
     assert.equal(h.snapshot().length, 1);
+});
+
+test("the MAIN request keeps image tokens out of visible text while the same native row loads an image", (t) => {
+    const h = createModules(t, measuredChatRow({ nickname: "진행담당", body: "앞 <img> 뒤" }));
+    enableNativeMessageBridge(h);
+    const row = h.root.firstElementChild;
+    const img = row.querySelector("img");
+    const source = attachNativeMessage(row);
+    source.originalContent = "앞 {:wave:} 뒤";
+    const sent = [];
+    row.addEventListener("cheese-spanner:chat-blind-source-request", (event) => sent.push(JSON.parse(event.detail)));
+    const emoji = "https://ssl.pstatic.net/static/nng/glive/icon/wave.png";
+    for (const src of ["", "https://example.test/wave.png", emoji, ""]) {
+        if (src) img.setAttribute("src", src);
+        else img.removeAttribute("src");
+        const parsed = h.store.parseChatMessage(row);
+        assert.match(parsed.text, /이모티콘/);
+        assert.equal(parsed.hasPendingBodyImage, !src);
+        assert.equal(sent.at(-1)[1], "앞 뒤");
+        for (const identityOnly of [false, true]) {
+            const parser = h.namespace.parser;
+            const context = parser.createRowParseContext(row, { identityOnly });
+            const { textEl } = parser.parseChatRow(row, context);
+            assert.equal(parser.getVisibleText(textEl, context), "앞 뒤");
+            assert.equal(parser.getVisibleText(textEl), "앞 뒤");
+        }
+    }
+    assert.equal(sent.length, 4);
 });
 
 test("message bodies keep emoticon images as ordered tokens without mixing nickname badges", (t) => {
@@ -1453,6 +1796,32 @@ function clearListRowByRow(h, root = h.root) {
     h.store.finishScan(false);
 }
 
+test("removing identified moderators does not walk the list for an id-less remount", (t) => {
+    const h = createModules(t, moderatorRow({ id: "identified" }) + moderatorRow({ text: "아이디 없는 공지" }));
+    const [identified, idless] = h.root.children;
+    h.collect(identified);
+    h.collect(idless);
+    h.store.finishScan(true);
+    assert.equal(h.snapshot().length, 2);
+    let scans = 0;
+    const isListCleared = () => {
+        scans++;
+        return !h.root.children.length;
+    };
+    identified.remove();
+    h.store.removeSubtrees([identified], [], { isListCleared });
+    assert.equal(scans, 0);
+    idless.remove();
+    h.store.removeSubtrees([idless], [], { isListCleared });
+    assert.equal(scans, 1);
+    h.store.finishScan(false);
+    h.root.append(idless, identified);
+    h.collect(idless);
+    h.collect(identified);
+    h.store.finishScan(true);
+    assert.equal(h.snapshot().length, 2);
+});
+
 test("a list cleared row by row does not merge a repeated message into the missing earlier record", (t) => {
     const h = createModules(t, moderatorRow({ text: "가" }) + moderatorRow({ text: "나" }));
     for (const row of h.root.children) h.collect(row);
@@ -1580,6 +1949,59 @@ test("a list cleared row by row still re-binds every record redrawn in the same 
         });
     }
 }
+
+test("only rows with a blind signal read unrelated hidden elements for possible originals", (t) => {
+    const h = createModules(
+        t,
+        '<div class="chat-row"><span class="nickname">방문자</span><span class="message">일반 본문</span>' +
+            '<span class="extra" style="display:none">숨은 본문</span></div>'
+    );
+    const row = h.root.firstElementChild;
+    const extra = row.querySelector(".extra");
+    const read = () => h.namespace.parser.parseChatRow(row);
+    const getStyle = h.dom.window.getComputedStyle.bind(h.dom.window);
+    let extraReads = 0;
+    h.dom.window.getComputedStyle = (element, ...args) => {
+        if (element === extra) extraReads++;
+        return getStyle(element, ...args);
+    };
+    const normal = read();
+    assert.equal(normal.text, "일반 본문");
+    assert.equal(normal.isBlind, false);
+    assert.equal(extraReads, 0);
+
+    row.setAttribute("data-message-type", "deleted");
+    const marked = read();
+    assert.equal(marked.isBlind, true);
+    assert.equal(marked.hiddenText, "숨은 본문");
+    assert.ok(extraReads > 0);
+    row.removeAttribute("data-message-type");
+    row.querySelector(".message").textContent = "블라인드 처리된 메시지입니다.";
+    extra.textContent = "교체된 원문";
+    const notice = read();
+    assert.equal(notice.isBlind, true);
+    assert.equal(notice.hiddenText, "교체된 원문");
+    row.querySelector(".message").textContent = "다른 본문";
+    extraReads = 0;
+    assert.equal(read().isBlind, false);
+    assert.equal(extraReads, 0);
+});
+
+test("row parsing stops at its descendant budget without materializing every node of a wide row", (t) => {
+    const h = createModules(t, '<div class="chat-row">' + "<span><b>채팅</b><em>글</em></span>".repeat(240) + "</div>");
+    const row = h.root.firstElementChild;
+    const expected = [row, ...Array.from(row.querySelectorAll("*")).slice(0, 160)];
+    const query = row.querySelectorAll.bind(row);
+    let fullScans = 0;
+    row.querySelectorAll = (selector) => {
+        if (selector === "*") fullScans++;
+        return query(selector);
+    };
+    const context = h.namespace.parser.createRowParseContext(row);
+    assert.equal(context.elements.length, expected.length);
+    assert.ok(context.elements.every((el, i) => el === expected[i]));
+    assert.equal(fullScans, 0);
+});
 
 test("blind notice grammar recognizes Korean and English service labels and leaves normal sentences readable", (t) => {
     const { namespace } = createModules(t);

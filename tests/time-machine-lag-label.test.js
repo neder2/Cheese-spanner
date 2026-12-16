@@ -69,6 +69,55 @@ test("live lag replaces the live button text behind the edge and restores it at 
     assert.equal(h.button.hasAttribute(PATCHED_ATTR), false);
 });
 
+test("hidden lag labels release rendering, then measure the new video once on return", async (t) => {
+    const h = fixture(t);
+    await waitForCondition(() => h.button.textContent === "-0:20");
+    const remove = t.mock.method(h.main, "removeEventListener");
+    const hidden = (value) => {
+        Object.defineProperty(h.document, "hidden", { value, configurable: true });
+        h.document.dispatchEvent(new h.window.Event("visibilitychange"));
+    };
+    hidden(true);
+    assert.equal(h.button.textContent, "실시간");
+    assert.deepEqual(
+        remove.mock.calls.map((call) => call.arguments[0]),
+        ["timeupdate", "progress"]
+    );
+    const next = h.main.cloneNode();
+    Object.defineProperty(next, "seekable", { value: h.main.seekable });
+    Object.defineProperty(next, "currentTime", { value: 60 });
+    h.main.replaceWith(next);
+    const added = t.mock.method(next, "addEventListener");
+    const frames = t.mock.method(h.window, "requestAnimationFrame");
+    h.main.dispatchEvent(new h.window.Event("progress"));
+    h.window.dispatchEvent(new h.window.Event("resize"));
+    await Promise.resolve();
+    assert.equal(frames.mock.callCount(), 0);
+    assert.equal(added.mock.callCount(), 0);
+    hidden(false);
+    assert.equal(h.button.textContent, "-0:40");
+    assert.deepEqual(
+        added.mock.calls.map((call) => call.arguments[0]),
+        ["timeupdate", "progress"]
+    );
+    hidden(true);
+    h.setEnabled(false);
+    hidden(false);
+    assert.equal(h.button.textContent, "실시간");
+});
+
+test("old lag labels never restart when their extension context goes away", async (t) => {
+    const h = fixture(t);
+    await waitForCondition(() => h.button.textContent === "-0:20");
+    delete h.window.chrome.runtime.id;
+    h.document.body.append(h.document.createElement("div"));
+    await Promise.resolve();
+    assert.equal(h.button.textContent, "실시간");
+    h.setEnabled(true);
+    h.document.dispatchEvent(new h.window.Event("visibilitychange"));
+    assert.equal(h.button.hasAttribute(PATCHED_ATTR), false);
+});
+
 test("live lag follows the main player video instead of larger native ad media", async (t) => {
     const h = fixture(t, { ad: true });
     await waitForCondition(() => h.button.hasAttribute(PATCHED_ATTR));
@@ -111,6 +160,70 @@ test("a shown fallback label does not wake its own observer into a continuous re
     assert.ok(scans <= 12, `document scans in 600ms: ${scans}`);
     assert.equal(label.textContent, "-0:20");
     assert.equal(h.button.textContent, "실시간");
+});
+
+test("a fallback lag tick updates the displayed time without triggering skip control discovery", async (t) => {
+    const h = fixture(t, { buttonAttrs: 'aria-disabled="true"' });
+    const { window, document, main } = h;
+    // Only count video lookups by skipControl. The lag label already holds its own getter.
+    const utils = window.CheeseSpanner.utils;
+    const getVideo = utils.getMainVideoElement;
+    let scans = 0;
+    utils.getMainVideoElement = () => {
+        scans++;
+        return getVideo();
+    };
+    window.eval(readRepoFile("features/skipControl.js"));
+    utils.getMainVideoElement = getVideo;
+    try {
+        const pill = () => document.getElementById("cheese-spanner-skip-pill");
+        await waitForCondition(() => pill() && document.getElementById(LABEL_ID));
+        await new Promise((resolve) => setTimeout(resolve, 1200)); // Both delayed startup checks have run.
+        const label = document.getElementById(LABEL_ID);
+        const previous = label.textContent;
+        scans = 0;
+        main.currentTime = 40;
+        main.dispatchEvent(new window.Event("timeupdate"));
+        await waitForCondition(() => label.textContent !== previous);
+        await new Promise((resolve) => setTimeout(resolve, 240));
+        assert.match(label.textContent, /^-1:0\d$/);
+        assert.equal(scans, 0);
+        pill().remove();
+        await waitForCondition(() => pill());
+        assert.ok(scans > 0, "a real control removal must still trigger repair");
+    } finally {
+        for (const listener of window.chrome.testState.storageChangeListeners) {
+            listener({ skipControlEnabled: { newValue: false } }, "sync");
+        }
+    }
+});
+
+test("chat nickname buttons do not invalidate the live lag label's native candidate", async (t) => {
+    const h = fixture(t, { buttonAttrs: 'aria-disabled="true"' });
+    const chat = h.document.createElement("aside");
+    chat.id = "aside-chatting";
+    chat.innerHTML = '<div role="log"></div>';
+    h.document.body.append(chat);
+    await waitForCondition(() => h.document.getElementById(LABEL_ID));
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    const query = h.document.querySelectorAll.bind(h.document);
+    let scans = 0;
+    h.document.querySelectorAll = (selector) => {
+        if (selector.includes("LiveButton")) scans++;
+        return query(selector);
+    };
+    for (let i = 0; i < 14; i++) {
+        const button = h.document.createElement("button");
+        chat.firstChild.append(button);
+        button.setAttribute("aria-label", "프로필");
+        button.textContent = "닉네임";
+        await Promise.resolve();
+    }
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    assert.equal(scans, 0);
+    h.button.removeAttribute("aria-disabled");
+    await waitForCondition(() => h.button.hasAttribute(PATCHED_ATTR));
+    assert.ok(scans > 0);
 });
 
 test("fallback lag reuses its button candidate while checking style changes, resize and enabled controls", async (t) => {

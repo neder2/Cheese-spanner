@@ -63,6 +63,39 @@ function createSnapshot(now, overrides = {}) {
     };
 }
 
+test("an incremental save compares the changed session without re-reading older watch ranges", () => {
+    const { store } = loadStore();
+    const now = Date.parse("2026-07-10T12:00:00+09:00");
+    const old = createSnapshot(now - 600000, { sessionId: "old", closed: true });
+    const first = store.applyMutation(null, old, now);
+    const current = createSnapshot(now);
+    const base = store.applyMutation(first.history, current, now).history;
+    const entry = base.entries[current.recordId];
+    const archived = entry.sessionDetails.find((row) => row.id === "old");
+    const ranges = archived.watchedRanges;
+    let reads = 0;
+    Object.defineProperty(archived, "watchedRanges", {
+        get() {
+            reads++;
+            return ranges;
+        },
+        enumerable: true,
+    });
+    Object.freeze(archived);
+    Object.freeze(entry.sessionDetails);
+    assert.equal(store.applySessionUpdate(base, current, now).changed, false);
+    const closed = createSnapshot(now, { closed: true });
+    const next = store.applySessionUpdate(base, closed, now);
+    assert.equal(next.changed, true);
+    assert.equal(entry.sessionDetails[0].closed, false);
+    assert.equal(next.history.entries[current.recordId].sessionDetails[0].closed, true);
+    assert.equal(store.applySessionUpdate(next.history, closed, now).changed, false);
+    const longer = store.applySessionUpdate(next.history, createSnapshot(now, { watchedSeconds: 75 }), now);
+    assert.equal(longer.changed, true);
+    assert.equal(longer.history.entries[current.recordId].watchedSeconds, 135);
+    assert.equal(reads, 0);
+});
+
 for (const initialCount of [1999, 2000]) {
     test(`history capacity with ${initialCount} entries only materializes pruning rows on overflow`, () => {
         const { context, store } = loadStore();
@@ -286,6 +319,86 @@ test("unique watch totals deduplicate overlapping tabs while preserving range an
 
     assert.equal(totals.watchedSeconds, 650);
     assert.equal(totals.dailySeconds[dateKey], 650);
+});
+
+test("daily aggregation shares KST splits across overlapping sessions without merging pauses or mutating source ranges", () => {
+    const { context } = loadStore();
+    const utils = context.CheeseSpanner.utils;
+    const midnight = Date.parse("2026-07-01T00:00:00+09:00");
+    const range = (from, to) => ({ startAt: midnight + from, endAt: midnight + to });
+    const sessions = [
+        { watchedRanges: [range(-60000, 10000), range(10500, 20500), range(21000, 30500)] },
+        { watchedRanges: [range(-90000, -70000), range(-60000, 0), range(0, 5000), range(21000, 31000)] },
+        { watchedRanges: [range(-86460000, -86400000), range(-40000, -15000)] },
+    ];
+    const source = JSON.stringify(sessions);
+    const expected = {};
+    for (const sess of sessions)
+        for (const item of utils.normalizeSessionWatchRanges(sess)) utils.addWatchRangeToRangesByDate(expected, item);
+    const breakdown = utils.getWatchTimeBreakdown({}, sessions);
+    assert.equal(JSON.stringify(sessions), source);
+    assert.deepEqual(structuredClone(breakdown.rangesByDate), structuredClone(expected));
+    assert.deepEqual(structuredClone(breakdown.dailySeconds), { "2026-06-29": 60, "2026-06-30": 80, "2026-07-01": 30 });
+    assert.equal(breakdown.watchedSeconds, 170);
+});
+
+test("range normalization sorts aliases, clips independently and keeps even a one millisecond gap", () => {
+    const { context } = loadStore();
+    const { mergeWatchRanges, normalizeSessionWatchRanges } = context.CheeseSpanner.utils;
+    const watchedRanges = Object.freeze([
+        Object.freeze({ start: "501", end: "900" }),
+        Object.freeze({ startAt: 300, endAt: 500 }),
+        Object.freeze({ startAt: 100, endAt: 400 }),
+        Object.freeze({ startAt: 100, endAt: 200 }),
+        Object.freeze({ startAt: 1, endAt: 2 }),
+        Object.freeze({ startAt: 900, endAt: Infinity }),
+        null,
+    ]);
+    const session = Object.freeze({ watchedRanges, startedAt: 150, endedAt: 701 });
+    const clipped = normalizeSessionWatchRanges(session);
+    assert.deepEqual(structuredClone(clipped), [
+        { startAt: 150, endAt: 500 },
+        { startAt: 501, endAt: 701 },
+    ]);
+    assert.deepEqual(structuredClone(normalizeSessionWatchRanges(session, { mergeGapMs: 1 })), [
+        { startAt: 150, endAt: 701 },
+    ]);
+    const copied = mergeWatchRanges(clipped);
+    copied[0].endAt = 210;
+    assert.equal(clipped[0].endAt, 500);
+});
+
+test("time totals round fractional clip boundaries consistently across KST midnight", () => {
+    const { context } = loadStore();
+    const { getWatchTimeBreakdown } = context.CheeseSpanner.utils;
+    const midnight = Date.parse("2026-07-01T00:00:00+09:00");
+    const session = {
+        enteredAt: midnight - 1000.4,
+        leftAt: midnight + 1499.6,
+        watchedRanges: [{ startAt: midnight - 2000, endAt: midnight + 2100 }],
+        watchedSeconds: 3,
+        dailySeconds: { "2026-06-30": 1.5, "2026-07-01": 1.5 },
+    };
+    const breakdown = getWatchTimeBreakdown({}, [session]);
+    assert.equal(breakdown.watchedSeconds, 3);
+    assert.equal(breakdown.residualSeconds, 0.5);
+    assert.deepEqual(structuredClone(breakdown.exactDailySeconds), { "2026-06-30": 1, "2026-07-01": 1.5 });
+    assert.deepEqual(structuredClone(breakdown.dailySeconds), session.dailySeconds);
+});
+
+test("session normalization bounds the raw tail before filtering or sorting and retains its last valid range", () => {
+    const { context } = loadStore();
+    const { normalizeSessionWatchRanges } = context.CheeseSpanner.utils;
+    const watchedRanges = Array.from({ length: 8193 }, (_, index) => ({
+        startAt: index * 10 + 1,
+        endAt: index * 10 + 8,
+    }));
+    watchedRanges[600] = null;
+    const result = normalizeSessionWatchRanges({ watchedRanges });
+    assert.equal(result.length, 8191);
+    assert.deepEqual(structuredClone(result[0]), watchedRanges[1]);
+    assert.deepEqual(structuredClone(result.at(-1)), watchedRanges.at(-1));
+    assert.notEqual(result.at(-1), watchedRanges.at(-1));
 });
 
 test("record migration merges distinct and legacy session totals and redirects late provisional snapshots", () => {
@@ -817,6 +930,43 @@ test("tombstone compaction stays bounded and its global barrier blocks an evicte
     assert.equal(outcome.history.entries["live:deleted-0"], undefined);
 });
 
+test("one bulk deletion preserves single-deletion ordering, ties and compaction barriers", () => {
+    const { store } = loadStore();
+    const now = Date.parse("2026-07-10T12:00:00+09:00");
+    const cap = store.HISTORY_MAX_TOMBSTONES;
+    const tombstones = Object.fromEntries(
+        Array.from({ length: cap }, (_, i) => ["live:old-" + i, now - 5000 + Math.floor(i / 2)])
+    );
+    const entryIds = [
+        "live:new-a",
+        "live:old-1",
+        "live:old-0",
+        "live:old-500",
+        "live:new-b",
+        "live:old-1999",
+        "live:new-b",
+        "live:old-3",
+        "live:new-c",
+        "live:old-2",
+    ];
+    for (const cutoffAt of [now, now - 4750, now - 4002, now - 5000, now - 5100]) {
+        const initial = store.normalizeStoredHistory({ tombstones });
+        let expected = { ...initial.tombstones };
+        let barrier = initial.compactedSessionBarrierAt;
+        for (const id of new Set(entryIds)) {
+            expected[id] = Math.max(expected[id] || 0, cutoffAt);
+            const ordered = Object.entries(expected).sort((a, b) => b[1] - a[1]);
+            expected = Object.fromEntries(ordered.slice(0, cap));
+            if (ordered.length > cap) barrier = Math.max(barrier, ordered[cap][1]);
+        }
+        const operation = { kind: "deleteEntries", entryIds, cutoffAt };
+        const result = store.applyMutation(initial, operation, now);
+        assert.deepEqual(Object.entries(result.history.tombstones), Object.entries(expected));
+        assert.equal(result.history.compactedSessionBarrierAt, barrier);
+        assert.equal(store.applyMutation(result.history, operation, now).changed, false);
+    }
+});
+
 test("mutation schema rejects unsupported operations and malformed record ids", () => {
     const { store } = loadStore();
     assert.throws(() => store.normalizeMutation({ kind: "replaceEverything" }), /unsupported/);
@@ -919,8 +1069,9 @@ test("stored and incoming live URLs are canonicalized from trusted channel data"
     assert.equal(outcome.history.entries["live:100"].liveUrl, "https://chzzk.naver.com/live/channel-a");
 });
 
-function createBackgroundHarness({ Date: ClockDate } = {}) {
-    const local = {};
+function createBackgroundHarness({ Date: ClockDate, local = {} } = {}) {
+    const reads = [];
+    const writes = [];
     let failNextSet = false;
     let onMessageListener = null;
     const runtime = {
@@ -938,19 +1089,23 @@ function createBackgroundHarness({ Date: ClockDate } = {}) {
         runtime,
         storage: {
             local: {
-                get(key, callback) {
-                    setTimeout(() => callback(Object.hasOwn(local, key) ? { [key]: local[key] } : {}), 0);
+                get(keys, callback) {
+                    reads.push([keys].flat());
+                    const data = {};
+                    for (const key of [keys].flat()) if (Object.hasOwn(local, key)) data[key] = local[key];
+                    setTimeout(() => callback(structuredClone(data)), 0);
                 },
                 set(values, callback) {
+                    writes.push(Object.keys(values));
                     setTimeout(() => {
                         if (failNextSet) {
+                            runtime.lastError = { message: failNextSet };
                             failNextSet = false;
-                            runtime.lastError = { message: "local write failed" };
                             callback();
                             runtime.lastError = null;
                             return;
                         }
-                        Object.assign(local, values);
+                        Object.assign(local, structuredClone(values));
                         callback();
                     }, 0);
                 },
@@ -993,10 +1148,15 @@ function createBackgroundHarness({ Date: ClockDate } = {}) {
 
     return {
         chrome,
-        failNextSet() {
-            failNextSet = true;
+        failNextSet(message = "local write failed") {
+            failNextSet = message;
         },
         local,
+        reads,
+        writes,
+        storage: context.CheeseSpanner.utils.watchHistoryStorage,
+        read: context.readWatchHistory,
+        mutate: context.enqueueWatchHistoryMutation,
         send,
         store: context.CheeseSpannerWatchHistoryStore,
     };
@@ -1005,6 +1165,236 @@ function createBackgroundHarness({ Date: ClockDate } = {}) {
 function mutationMessage(store, operation) {
     return { type: store.MESSAGE_TYPE, version: store.MESSAGE_VERSION, operation };
 }
+
+function largeHistory(now, count = 150) {
+    const h = createBackgroundHarness();
+    const entries = Array.from({ length: count }, (_, i) => ({
+        id: `live:old-${i}`,
+        channelId: "channel-a",
+        watchedSeconds: 60,
+        lastWatchedAt: now - 900000 + i,
+    }));
+    h.local[h.storage.key] = structuredClone(h.store.normalizeStoredHistory({ updatedAt: now - 1, entries }));
+    return h;
+}
+
+test("large history writes only changed broadcasts, survives a worker restart and preserves concurrent tabs", async () => {
+    const now = Date.now();
+    const h = largeHistory(now);
+    const { key, recentKey } = h.storage;
+    const base = structuredClone(h.local[key]);
+    const snapshot = (sessionId, watchedSeconds) => createSnapshot(now, { sessionId, watchedSeconds });
+    await Promise.all([h.mutate(snapshot("a", 60)), h.mutate(snapshot("b", 60)), h.mutate(snapshot("a", 90))]);
+    await h.mutate(snapshot("a", 90));
+    assert.deepEqual(h.writes, [[recentKey], [recentKey], [recentKey]]);
+    assert.deepEqual(h.reads, [[key, recentKey], [recentKey], [recentKey], [recentKey]]);
+    assert.deepEqual(h.local[key], base);
+    assert.deepEqual(Object.keys(h.local[recentKey].entries), ["live:100"]);
+    assert.equal(h.local[recentKey].entries["live:100"].watchedSeconds, 150);
+    const restarted = createBackgroundHarness({ local: structuredClone(h.local) });
+    await restarted.mutate(snapshot("b", 80));
+    await restarted.mutate(createSnapshot(now, { recordId: "live:200" }));
+    const history = await restarted.read();
+    assert.equal(history.entries["live:100"].watchedSeconds, 170);
+    assert.equal(history.entries["live:200"].watchedSeconds, 60);
+    assert.equal(Object.keys(history.entries).length, 152);
+    assert.deepEqual(restarted.local[key], base);
+    assert.equal(history.updatedAt, restarted.local[recentKey].updatedAt);
+});
+
+test("initial readers use the worker projection even before migration and never fall back to a stale copy", async () => {
+    const messages = [];
+    let fail = false;
+    const chrome = {
+        runtime: {
+            sendMessage(message, reply) {
+                messages.push(structuredClone(message));
+                reply(fail ? { ok: false } : { ok: true, history: { updatedAt: 17, seconds: [["channel", 66]] } });
+            },
+        },
+    };
+    const { context } = loadStore({ chrome });
+    Object.defineProperty(context, "indexedDB", {
+        get() {
+            throw new Error("no content database access");
+        },
+    });
+    const store = context.CheeseSpanner.utils.watchHistoryStorage;
+    let reads = 0;
+    const legacy = { updatedAt: 8, entries: {}, donationImport: { owner: "local-only" } };
+    const area = {
+        get(keys, reply) {
+            reads++;
+            reply({ [store.key]: legacy });
+        },
+    };
+    const history = await store.read(area, { view: "ranking" });
+    assert.equal(history.updatedAt, 17);
+    assert.equal(history.donationImport, undefined);
+    assert.deepEqual(messages, [{ type: store.readType, version: 1, since: 0, view: "ranking" }]);
+    fail = true;
+    const channelId = "a".repeat(32);
+    await assert.rejects(store.read(area, { view: "vod", channelId, since: 17 }), /read failed/);
+    assert.deepEqual(messages[1], { type: store.readType, version: 1, since: 17, view: "vod", channelId });
+    assert.equal(reads, 0);
+    const fallback = loadStore({ chrome }).context.CheeseSpanner.utils.watchHistoryStorage;
+    assert.equal((await fallback.read(area)).updatedAt, 8);
+    assert.equal(reads, 1);
+    await assert.rejects(
+        fallback.read(area, { changes: { [store.key]: { newValue: { database: store.database, updatedAt: 19 } } } }),
+        /read failed/
+    );
+    assert.equal(reads, 1);
+});
+
+test("a recent storage notification carries physical evictions and cannot patch a different generation", () => {
+    const { context } = loadStore();
+    const storage = context.CheeseSpanner.utils.watchHistoryStorage;
+    const base = { updatedAt: 10, recentRequired: true, entries: { "live:base": { id: "live:base" } } };
+    const oldValue = { baseUpdatedAt: 10, updatedAt: 11, entries: { "live:old": { id: "live:old" } } };
+    const newValue = { baseUpdatedAt: 10, updatedAt: 12, entries: { "live:new": { id: "live:new" } } };
+    const snapshot = storage.combine(base, oldValue);
+    const changes = { [storage.recentKey]: { oldValue, newValue } };
+    const next = storage.update(snapshot, changes);
+    assert.deepEqual(next, storage.combine(base, newValue));
+    assert.equal(storage.recentChange(11, changes).entries["live:old"], null);
+    assert.equal(snapshot.entries["live:old"].id, "live:old");
+    assert.equal(storage.update(next, changes), next);
+    assert.equal(storage.recentChange(10, changes), null);
+    assert.equal(storage.recentChange(11, { ...changes, [storage.key]: { newValue: base } }), null);
+    assert.equal(
+        storage.recentChange(11, { [storage.recentKey]: { oldValue, newValue: { ...newValue, baseUpdatedAt: 9 } } }),
+        null
+    );
+});
+
+test("session failures keep the last durable state and only a quota failure retries without duplicate rows", async () => {
+    const now = Date.now();
+    const h = largeHistory(now);
+    const { key, recentKey } = h.storage;
+    await h.mutate(createSnapshot(now));
+    const saved = structuredClone(h.local);
+    h.failNextSet();
+    await assert.rejects(h.mutate(createSnapshot(now, { sessionId: "failed" })), { message: "local write failed" });
+    assert.deepEqual(h.local, saved);
+    h.failNextSet("Resource::kQuotaBytes quota exceeded");
+    await h.mutate(createSnapshot(now, { watchedSeconds: 90 }));
+    assert.deepEqual(h.writes.slice(-2), [[recentKey], [key, recentKey]]);
+    assert.equal(h.local[recentKey], null);
+    assert.equal(h.local[key].entries["live:100"].watchedSeconds, 90);
+    assert.equal(h.local[key].entries["live:100"].sessions, 1);
+    await h.mutate(createSnapshot(now, { watchedSeconds: 100 }));
+    assert.equal(h.local[recentKey].baseUpdatedAt, h.local[key].updatedAt);
+    assert.equal((await h.read()).entries["live:100"].watchedSeconds, 100);
+});
+
+test("provisional history, alias, deletion and clear keep one writer barrier across recent updates", async () => {
+    const now = Date.now();
+    const h = largeHistory(now);
+    const { key, recentKey } = h.storage;
+    const sourceRecordId = "channel:channel-a:session-a";
+    const targetRecordId = "live:100";
+    const provisional = (watchedSeconds) => {
+        const op = createSnapshot(now, { recordId: sourceRecordId, watchedSeconds });
+        op.entry.liveId = "";
+        return op;
+    };
+    await h.mutate(provisional(60));
+    await h.mutate({ kind: "migrateRecordId", sourceRecordId, targetRecordId });
+    assert.equal(h.local[recentKey], null);
+    assert.equal(h.local[key].entries[sourceRecordId], undefined);
+    await h.mutate(provisional(90));
+    assert.deepEqual(Object.keys(h.local[recentKey].entries), [targetRecordId]);
+    assert.equal((await h.read()).entries[targetRecordId].watchedSeconds, 90);
+    const deletedRecent = structuredClone(h.local[recentKey]);
+    const deletion = { kind: "deleteEntries", entryIds: [targetRecordId], cutoffAt: now };
+    h.failNextSet();
+    await assert.rejects(h.mutate(deletion));
+    assert.equal((await h.read()).entries[targetRecordId].watchedSeconds, 90);
+    await h.mutate(deletion);
+    assert.deepEqual(h.writes.at(-1), [key, recentKey]);
+    assert.equal(h.local[recentKey], null);
+    assert.equal(h.storage.combine(h.local[key], deletedRecent).entries[targetRecordId], undefined);
+    assert.equal((await h.mutate(provisional(100))).reason, "deleted");
+    const other = createSnapshot(now, { recordId: "live:200", sessionId: "new" });
+    await h.mutate(other);
+    await h.mutate({ kind: "clearHistory", cutoffAt: now });
+    assert.equal(h.local[recentKey], null);
+    assert.equal((await h.mutate(other)).reason, "deleted");
+    assert.equal(Object.keys((await h.read()).entries).length, 0);
+});
+
+test("a near-quota active record moves out of the base once and keeps using small writes", async () => {
+    const now = Date.now();
+    const h = largeHistory(now);
+    const { key, recentKey } = h.storage;
+    const update = (watchedSeconds) => createSnapshot(now, { recordId: "live:old-1", watchedSeconds });
+    h.failNextSet("Resource::kQuotaBytes quota exceeded");
+    await h.mutate(update(60));
+    assert.deepEqual(h.writes, [[recentKey], [key, recentKey]]);
+    assert.equal(h.local[key].entries["live:old-1"], undefined);
+    assert.equal(h.local[recentKey].entries["live:old-1"].watchedSeconds, 120);
+    await h.mutate(update(90));
+    assert.deepEqual(h.writes.at(-1), [recentKey]);
+    assert.equal((await h.read()).entries["live:old-1"].watchedSeconds, 150);
+});
+
+test("reaching the record limit persists the eviction and cannot leave an older recent copy", async () => {
+    const now = Date.now();
+    const h = largeHistory(now, 1999);
+    const { key, recentKey } = h.storage;
+    await h.mutate(createSnapshot(now));
+    await h.mutate(createSnapshot(now, { recordId: "live:200" }));
+    assert.equal(h.local[key].recentRequired, true);
+    assert.equal(Object.keys(h.local[key].entries).length + Object.keys(h.local[recentKey].entries).length, 2000);
+    assert.equal(h.local[key].entries["live:old-0"], undefined);
+    assert.equal(h.local[recentKey].entries["live:old-0"], undefined);
+    assert.equal(h.local[key].entries["live:100"].watchedSeconds, 60);
+    assert.equal(h.local[key].entries["live:200"].watchedSeconds, 60);
+    const restarted = createBackgroundHarness({ local: structuredClone(h.local) });
+    for (let i = 1; i <= 5; i++) {
+        await restarted.mutate(createSnapshot(now, { recordId: `live:new-${i}` }));
+        const history = await restarted.read();
+        assert.deepEqual(restarted.writes.at(-1), [recentKey]);
+        assert.equal(Object.keys(history.entries).length, 2000);
+        assert.equal(history.entries[`live:old-${i}`], undefined);
+        assert.equal(history.entries[`live:old-${i + 1}`].watchedSeconds, 60);
+        assert.equal(history.entries[`live:new-${i}`].watchedSeconds, 60);
+        assert.equal(restarted.local[recentKey].entries[`live:old-${i}`], undefined);
+        assert.equal(restarted.local[key].entries[`live:old-${i}`], undefined);
+    }
+    for (const recent of [null, { ...h.local[recentKey], entries: {} }, { ...h.local[recentKey], baseUpdatedAt: 1 }]) {
+        const incomplete = createBackgroundHarness({ local: { [key]: h.local[key], [recentKey]: recent } });
+        await assert.rejects(incomplete.read(), /recent watch history/);
+        await assert.rejects(incomplete.mutate(createSnapshot(now)), /recent watch history/);
+        assert.deepEqual(incomplete.writes, []);
+    }
+});
+
+test("many changed records compact in a single write and keep every cumulative snapshot", async () => {
+    const now = Date.now();
+    const h = largeHistory(now);
+    const { key, recentKey, maxRecentEntries } = h.storage;
+    for (let i = 0; i <= maxRecentEntries; i++) await h.mutate(createSnapshot(now, { recordId: `live:new-${i}` }));
+    assert.deepEqual(h.writes.at(-1), [key, recentKey]);
+    assert.equal(h.local[recentKey], null);
+    const history = await h.read();
+    assert.equal(Object.keys(history.entries).length, 150 + maxRecentEntries + 1);
+    for (let i = 0; i <= maxRecentEntries; i++) assert.equal(history.entries[`live:new-${i}`].watchedSeconds, 60);
+});
+
+test("legacy arrays stay readable and normalize before the first partial write", async () => {
+    const now = Date.now();
+    const h = largeHistory(now);
+    const { key, recentKey } = h.storage;
+    h.local[key].entries = Object.values(h.local[key].entries);
+    await h.mutate(createSnapshot(now));
+    assert.deepEqual(h.writes.at(-1), [key, recentKey]);
+    assert.equal(h.local[key].entries["live:old-149"].watchedSeconds, 60);
+    await h.mutate(createSnapshot(now, { watchedSeconds: 100 }));
+    assert.deepEqual(h.writes.at(-1), [recentKey]);
+    assert.equal((await h.read()).entries["live:100"].watchedSeconds, 100);
+});
 
 test("the background receiver queues a running session after the clock goes back and stores nothing it refuses", async () => {
     const enteredAt = Date.parse("2026-07-10T12:00:00+09:00");
@@ -1428,4 +1818,23 @@ test("writer bounds optional metadata and scopes record migration to an observed
     assert.equal(mismatched.result.reason, "channel-mismatch");
     assert.ok(mismatched.history.entries[sourceRecordId]);
     assert.equal(mismatched.history.entries["live:100"].channelId, "channel-a");
+});
+
+test("long input is clipped to session bounds before limiting each union component", () => {
+    const { context } = loadStore();
+    const { normalizeSessionWatchRanges, mergeWatchRanges } = context.CheeseSpanner.utils;
+    const day = 86400000;
+    const t = Date.parse("2022-01-01T00:00:00Z");
+    const span = (start, end) => ({ startAt: t + start * day, endAt: t + end * day });
+    const normalize = (start, end, ...watchedRanges) =>
+        structuredClone(
+            normalizeSessionWatchRanges({ enteredAt: t + start * day, leftAt: t + end * day, watchedRanges })
+        );
+    assert.deepEqual(normalize(50, 55, span(0, 400)), [span(50, 55)]);
+    assert.deepEqual(normalize(0, 400, span(0, 400)), []);
+    const source = [span(350, 400), span(0, 366), span(355, 397), span(367, 385), span(370, 400)];
+    const bounded = normalize(0, 400, ...source);
+    assert.deepEqual(bounded, [span(0, 366), span(366, 400)]);
+    assert.deepEqual(normalize(0, 400, ...bounded), bounded);
+    assert.deepEqual(structuredClone(mergeWatchRanges(bounded)), [span(0, 400)]);
 });

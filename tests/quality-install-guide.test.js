@@ -42,6 +42,7 @@ function fixture(t, pathname = "/live/measured") {
         pretendToBeVisual: true,
     });
     const w = dom.window;
+    w.chrome = { runtime: { id: "test-context" } };
     w.HTMLButtonElement.prototype.getBoundingClientRect = () => ({ width: 180, height: 40 });
     const active = new Set();
     const NativeObserver = w.MutationObserver;
@@ -109,6 +110,30 @@ function fixture(t, pathname = "/live/measured") {
         state: () => JSON.parse(w.document.documentElement.getAttribute("data-cheese-spanner-auto-quality-guide")),
     };
 }
+
+test("an invalidated guide observer stops before a hidden choice appears and stays stopped", async (t) => {
+    const f = fixture(t);
+    f.options();
+    const first = f.guide();
+    first.root.hidden = true;
+    first.mount();
+    await flush();
+    assert.equal(first.calls.decline, 0);
+    assert.ok(f.active.size > 0);
+    delete f.w.chrome.runtime.id;
+    first.root.hidden = false;
+    await flush();
+    assert.deepEqual(first.calls, { install: 0, decline: 0 });
+    assert.equal(f.active.size, 0);
+    assert.equal(f.state().enabled, false);
+    f.options();
+    f.route("/live/new-channel");
+    const next = f.guide();
+    next.mount();
+    await flush();
+    assert.deepEqual(next.calls, { install: 0, decline: 0 });
+    assert.equal(f.active.size, 0);
+});
 
 test("native decline initializes the player and also closes the next quality guide", async (t) => {
     const f = fixture(t);
@@ -374,6 +399,41 @@ test("SPA transitions stop observation outside main live pages and bind the next
     await flush();
     assert.equal(next.calls.decline, 1);
     f.route("/");
+    assert.equal(f.active.size, 0);
+});
+
+test("simple live declines each distinct installation guide once and leaves chat and unknown routes alone", async (t) => {
+    const f = fixture(t, "/live/measured/simple");
+    const first = f.guide({ variant: "extension", remove: false });
+    first.mount();
+    f.options();
+    await flush();
+    assert.deepEqual(first.calls, { decline: 1, install: 0 });
+    first.root.classList.add("visible");
+    await flush();
+    assert.equal(first.calls.decline, 1);
+    first.root.remove();
+    const second = f.guide();
+    second.mount();
+    await flush();
+    assert.deepEqual(second.calls, { decline: 1, install: 0 });
+    assert.deepEqual(f.state(), { enabled: true, attempts: 2 });
+
+    for (const suffix of ["chat", "simple/chat", "simple-other", "simple//"]) {
+        f.route("/live/measured/" + suffix);
+        const other = f.guide();
+        other.mount();
+        await flush();
+        assert.deepEqual(other.calls, { decline: 0, install: 0 });
+        assert.equal(f.active.size, 0);
+        other.root.remove();
+    }
+    f.route("/live/another/simple/");
+    const last = f.guide({ variant: "connectorLower" });
+    last.mount();
+    await flush();
+    assert.deepEqual(last.calls, { decline: 1, install: 0 });
+    f.options({ adblockPopupEnabled: false });
     assert.equal(f.active.size, 0);
 });
 

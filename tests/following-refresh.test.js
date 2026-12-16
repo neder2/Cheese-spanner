@@ -38,6 +38,62 @@ async function start(page) {
 const CATEGORY_SECTION =
     '<nav aria-label="인기 카테고리"><header><strong>인기 카테고리</strong><button id="categoryRefresh" type="button" aria-label="새로고침"></button></header><ul><li><a href="/category/GAME/talk">토크</a></li></ul></nav>';
 
+test("disconnected following refresh stops on return or on the next tick without pressing the native button", async (t) => {
+    for (const first of ["return", "tick"]) {
+        const page = createPage(
+            t,
+            '<aside id="sidebar"><nav aria-label="팔로우"><button id="refresh" aria-label="새로고침"></button></nav></aside>'
+        );
+        const { window } = page.dom;
+        const cleared = [];
+        window.clearInterval = (id) => cleared.push(id);
+        const tick = await start(page);
+        tick();
+        assert.deepEqual(page.clicks, ["refresh"]);
+        assert.ok(window.chrome.runtime.id);
+        window.chrome.runtime.id = undefined;
+        const show = () => window.document.dispatchEvent(new window.Event("visibilitychange"));
+        if (first === "tick") tick();
+        else show();
+        assert.deepEqual(cleared, [1]);
+        tick();
+        show();
+        assert.deepEqual(page.clicks, ["refresh"]);
+        assert.equal(page.intervals.length, 1);
+    }
+});
+
+test("unrelated option changes preserve the next following refresh; changes to the interval replace it once", async (t) => {
+    const page = createPage(
+        t,
+        '<aside id="sidebar"><nav aria-label="팔로우"><button id="refresh" aria-label="새로고침"></button></nav></aside>'
+    );
+    const { window } = page.dom;
+    const cleared = [];
+    window.clearInterval = (id) => cleared.push(id);
+    const tick = await start(page);
+    const change = (key, newValue) => {
+        for (const receive of window.chrome.testState.storageChangeListeners) receive({ [key]: { newValue } }, "sync");
+    };
+    change("optionsTheme", "dark");
+    change("skipSeconds", 10);
+    assert.equal(page.intervals.length, 1);
+    assert.deepEqual(cleared, []);
+    tick();
+    assert.deepEqual(page.clicks, ["refresh"]);
+    change("followingRefreshSeconds", 20);
+    assert.deepEqual(
+        page.intervals.map(({ ms }) => ms),
+        [10000, 20000]
+    );
+    change("followingRefreshEnabled", false);
+    assert.deepEqual(cleared, [1, 2]);
+    change("followingRefreshEnabled", true);
+    assert.equal(page.intervals.length, 3);
+    page.intervals[2].fn();
+    assert.deepEqual(page.clicks, ["refresh", "refresh"]);
+});
+
 test("following refresh rechecks ownership when a cached button is reused outside its section", async (t) => {
     const page = createPage(
         t,

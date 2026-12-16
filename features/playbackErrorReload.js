@@ -13,6 +13,7 @@
 
     const {
         bindFeatureOptions,
+        createContextLossGuard,
         createMutationObserverSync,
         elementMatchesOrContains,
         getLiveChannelIdFromPath,
@@ -70,6 +71,7 @@
         "An error occurred while loading the video.",
     ]);
 
+    let unbindOptions = null;
     let enabled = false;
     let suspended = false;
     let reloaded = false;
@@ -207,6 +209,12 @@
         pending = null;
     }
 
+    const stopIfContextLost = createContextLossGuard(() => {
+        enabled = false;
+        detach();
+        unbindOptions?.();
+    });
+
     function canReloadNow(routeKey) {
         return Boolean(
             enabled &&
@@ -220,7 +228,7 @@
     }
 
     function executeReload(state) {
-        if (pending !== state) return;
+        if (pending !== state || stopIfContextLost()) return;
         pending = null;
         const routeKey = currentPlaybackRouteKey();
         if (routeKey !== state.routeKey || !canReloadNow(routeKey)) return;
@@ -231,12 +239,16 @@
     }
 
     function sync() {
+        if (stopIfContextLost()) return;
         const routeKey = currentPlaybackRouteKey();
         if (routeKey !== lastRouteKey) {
             lastRouteKey = routeKey;
             reloaded = false;
             cancelPending();
         }
+        // 숨긴 탭은 원래 재시도 대상이 아니다. 화면을 다시 볼 때 현재 상태부터 확인한다.
+        if (enabled && !suspended && routeKey && document.visibilityState !== "hidden") observePlayer();
+        else stopObserving();
         if (!canReloadNow(routeKey)) {
             cancelPending();
             return;
@@ -294,6 +306,7 @@
 
     function onPageHide() {
         suspended = true;
+        stopObserving();
         cancelPending();
     }
 
@@ -303,7 +316,7 @@
         sync();
     }
 
-    function attach() {
+    function observePlayer() {
         if (observer) return;
         observer = createMutationObserverSync({
             target: () => document.body,
@@ -314,11 +327,19 @@
                 attributeFilter: ["class", "style", "hidden", "aria-hidden", "aria-pressed"],
                 characterData: true,
             },
-            shouldSchedule: (mutations) => mutations.some(isMutationRelevant),
+            shouldSchedule: (mutations) => !stopIfContextLost() && mutations.some(isMutationRelevant),
             schedule: sync,
-            onObserved: sync,
             onBodyReady: sync,
         });
+    }
+
+    function stopObserving() {
+        observer?.disconnectAll();
+        observer = null;
+    }
+
+    function attach() {
+        if (removeRouteListener) return;
         removeRouteListener = startPageChangeDetection(sync);
         document.addEventListener("visibilitychange", onVisibilityChange);
         window.addEventListener("online", onOnline);
@@ -327,8 +348,7 @@
     }
 
     function detach() {
-        observer?.disconnectAll();
-        observer = null;
+        stopObserving();
         removeRouteListener?.();
         removeRouteListener = null;
         document.removeEventListener("visibilitychange", onVisibilityChange);
@@ -345,7 +365,8 @@
         MAX_RELOADS_PER_WINDOW,
     };
 
-    bindFeatureOptions((options) => {
+    unbindOptions = bindFeatureOptions((options) => {
+        if (stopIfContextLost()) return;
         enabled = options?.playbackErrorReloadEnabled === true;
         if (enabled) attach();
         else detach();

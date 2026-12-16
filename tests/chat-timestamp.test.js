@@ -244,6 +244,82 @@ function waitForCondition(predicate, { timeoutMs = 1600, intervalMs = 20 } = {})
     });
 }
 
+test("a disconnected chat stops asking for timestamps and cleans up existing markers across a list replacement", async (t) => {
+    const message = { chatId: "first", nickname: "시청자", text: "안녕하세요", messageTime: serverTime(17, 52) };
+    const dom = createPageDom([message]);
+    t.after(() => closePageDom(dom));
+    installMutableClock(dom);
+    const { document, chrome } = dom.window;
+    chrome.runtime.id = "cheese-spanner";
+    let requests = 0;
+    document.addEventListener("cheese-spanner:chat-timestamp-source-request", () => requests++, true);
+    loadChatTimestamp(dom);
+    assert.equal(document.querySelector("[data-bcmt-time]")?.dataset.bcmtTime, "17:52");
+    const log = document.querySelector('[role="log"]');
+    const wrapper = log.firstElementChild;
+    wrapper.append(createChatRow(dom, { ...message, chatId: "second" }));
+    await waitForCondition(() => wrapper.querySelectorAll("[data-bcmt-time]").length === 2);
+    const active = requests;
+    assert.ok(active >= 2);
+    delete chrome.runtime.id;
+    wrapper.append(createChatRow(dom, { ...message, chatId: "third" }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(requests, active);
+    assert.equal(wrapper.querySelector("[data-bcmt-time], [data-bcmt-source-time]"), null);
+    assert.equal(document.getElementById("cheese-spanner-chat-timestamp-style"), null);
+    chrome.runtime.id = "cheese-spanner";
+    const fresh = log.cloneNode(false);
+    fresh.append(createChatRow(dom, { ...message, chatId: "fourth" }));
+    log.replaceWith(fresh);
+    dom.window.dispatchEvent(new dom.window.Event("cheese-spanner:chat-timestamp-page-ready"));
+    dom.window.dispatchEvent(new dom.window.Event("popstate"));
+    await new Promise((resolve) => setTimeout(resolve, 170));
+    assert.equal(requests, active);
+    assert.equal(fresh.querySelector("[data-bcmt-time], [data-bcmt-source-time]"), null);
+});
+
+test("hidden timestamps wait for the current log except when live collection needs the original time", async (t) => {
+    const msg = { chatId: "one", nickname: "사용자", text: "메시지", messageTime: serverTime(10, 15) };
+    const dom = createPageDom([msg]);
+    t.after(() => closePageDom(dom));
+    installMutableClock(dom);
+    const { document, chrome } = dom.window;
+    let requests = 0;
+    document.addEventListener("cheese-spanner:chat-timestamp-source-request", () => requests++, true);
+    const hide = (value) => {
+        Object.defineProperty(document, "hidden", { value, configurable: true });
+        document.dispatchEvent(new dom.window.Event("visibilitychange"));
+    };
+    hide(true);
+    loadChatTimestamp(dom);
+    const log = document.querySelector('[role="log"]');
+    const current = log.cloneNode(false);
+    current.append(createChatRow(dom, { ...msg, chatId: "two", messageTime: serverTime(11, 20) }));
+    log.replaceWith(current);
+    dom.window.dispatchEvent(new dom.window.Event("cheese-spanner:chat-timestamp-page-ready"));
+    await Promise.resolve();
+    assert.equal(requests, 0);
+    hide(false);
+    assert.equal(requests, 1);
+    assert.equal(current.querySelector("[data-bcmt-time]").dataset.bcmtTime, "11:20");
+    hide(true);
+    current.replaceChildren(createChatRow(dom, msg));
+    await Promise.resolve();
+    assert.equal(requests, 1);
+    chrome.testState.setSync({ chatToolsModeratorBoxEnabled: true });
+    assert.equal(requests, 2);
+    current.append(createChatRow(dom, { ...msg, chatId: "three" }));
+    await Promise.resolve();
+    assert.equal(requests, 3);
+    hide(false);
+    assert.equal(requests, 3);
+    hide(true);
+    chrome.testState.setSync({ chatToolsModeratorBoxEnabled: false, chatTimestampEnabled: false });
+    hide(false);
+    assert.equal(requests, 3);
+    assert.equal(current.querySelector("[data-bcmt-time]"), null);
+});
+
 test("existing server-loaded chats use their original time and timestamp CSS has no brackets", () => {
     const messageTime = serverTime(17, 52, 30);
     const dom = createPageDom([{ chatId: "first", nickname: "시청자", text: "안녕하세요", messageTime }]);
@@ -309,13 +385,200 @@ test("a new row issues one source request instead of rescanning the existing bac
 
     requestCount = 0;
     const wrapper = dom.window.document.querySelector("._wrapper_sg7hy_25");
+    const query = dom.window.document.querySelector.bind(dom.window.document);
+    let logLookups = 0;
+    dom.window.document.querySelector = (selector) => {
+        if (selector.includes("aside-chatting")) logLookups++;
+        return query(selector);
+    };
     wrapper.append(createChatRow(dom, { chatId: "only-new", text: "새 채팅", messageTime: serverTime(17, 55) }));
     await waitForCondition(
         () => wrapper.querySelector('[data-chat-id="only-new"] [data-bcmt-time]')?.dataset.bcmtTime === "17:55"
     );
     assert.equal(requestCount, 1);
+    assert.equal(logLookups, 0);
     closePageDom(dom);
 });
+
+test("in manifest order a new stamped row needs just one chat read before paint", async (t) => {
+    const dom = createPageDom([], {
+        sync: {
+            chatTimestampEnabled: true,
+            chatKeywordFilterEnabled: true,
+            chatKeywordFilterWords: "테스트",
+            chatToolsModeratorBoxEnabled: true,
+        },
+    });
+    t.after(() => {
+        dom.window.chrome.testState.setSync({
+            chatTimestampEnabled: false,
+            chatKeywordFilterEnabled: false,
+            chatToolsModeratorBoxEnabled: false,
+        });
+        closePageDom(dom);
+    });
+    installMutableClock(dom);
+    const { document } = dom.window;
+    const files = JSON.parse(readRepoFile("manifest.json")).content_scripts.find((s) => s.js.includes("content.js")).js;
+    evalRepoScript(dom, "features", "chatTimestampPage.js");
+    for (const f of files) {
+        if (
+            [
+                "shared/settings.js",
+                "shared/data.js",
+                "content.js",
+                "features/chatTimestamp.js",
+                "features/chatTools.js",
+            ].includes(f) ||
+            /^features\/chatTools\/(?:parser|messageStore|panel)\.js$/.test(f)
+        )
+            evalRepoScript(dom, f);
+    }
+    document.dispatchEvent(new dom.window.Event("DOMContentLoaded", { bubbles: true }));
+    await waitForCondition(() => document.querySelector(".bcct-moderator-trigger"));
+    const row = createChatRow(dom, { chatId: "stamp", text: "테스트", messageTime: serverTime(18, 8) });
+    let reads = 0;
+    row.addEventListener("cheese-spanner:chat-blind-source-request", () => reads++);
+    document.querySelector("._wrapper_sg7hy_25").append(row);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(row.querySelector("[data-bcmt-time]")?.dataset.bcmtTime, "18:08");
+    assert.equal(reads, 1);
+    row.querySelector("._nickname_1vemp_37").remove();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(row.querySelector("[data-bcmt-time], [data-bcmt-source-time]"), null);
+});
+
+test("unrelated settings do not rescan the document while both timestamps are disabled", (t) => {
+    const dom = createPageDom([], { sync: {} });
+    t.after(() => closePageDom(dom));
+    loadChatTimestamp(dom);
+    const document = dom.window.document;
+    const queryAll = document.querySelectorAll.bind(document);
+    let scans = 0;
+    document.querySelectorAll = (selector) => {
+        if (selector.includes("data-bcmt-")) scans++;
+        return queryAll(selector);
+    };
+    dom.window.chrome.testState.setSync({ skipSeconds: 7 });
+    assert.equal(scans, 0);
+});
+
+for (const [route, create] of [
+    ["live", createPageDom],
+    ["VOD", createVodPageDom],
+]) {
+    test(`${route} drops both old time markers when a detached chat returns as a notice`, async (t) => {
+        const dom = create([{ chatId: "old", messageTime: serverTime(18, 5) }]);
+        t.after(() => closePageDom(dom));
+        installMutableClock(dom);
+        loadChatTimestamp(dom);
+        const row = dom.window.document.querySelector('[data-chat-id="old"]');
+        const parent = row.parentElement;
+        const message = row.querySelector("[data-bcmt-time]");
+        const original = message.cloneNode(true);
+        assert.equal(message.dataset.bcmtTime, "18:05");
+
+        row.remove();
+        await new Promise((resolve) => setImmediate(resolve));
+        row.dataset.chatId = "new";
+        replaceReactMessage(row, serverTime(19, 28));
+        message.className = "notice";
+        message.replaceChildren("안내");
+        parent.append(row);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(row.querySelector("[data-bcmt-time], [data-bcmt-source-time]"), null);
+
+        message.replaceWith(original);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(original.dataset.bcmtTime, "19:28");
+        assert.equal(original.dataset.bcmtSourceTime, String(serverTime(19, 28)));
+    });
+
+    test(`${route} applies a timestamp only to the nearest message around the nickname`, async (t) => {
+        const dom = create([{ chatId: "one", messageTime: serverTime(18, 5) }]);
+        t.after(() => closePageDom(dom));
+        installMutableClock(dom);
+        const row = dom.window.document.querySelector('[data-chat-id="one"]');
+        const message = row.querySelector("[class*='chatting_message']");
+        const wrapper = message.parentElement;
+        wrapper.classList.add("chat-message-group");
+        loadChatTimestamp(dom);
+        assert.equal(message.dataset.bcmtTime, "18:05");
+        assert.equal(row.querySelectorAll("[data-bcmt-time]").length, 1);
+
+        message.querySelector("button").removeAttribute("aria-haspopup");
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(row.querySelector("[data-bcmt-time], [data-bcmt-source-time]"), null);
+    });
+
+    test(`${route} transfers timestamps when a different connected list takes the log role`, async (t) => {
+        const dom = create([{ chatId: "old", messageTime: serverTime(18, 5) }]);
+        t.after(() => closePageDom(dom));
+        installMutableClock(dom);
+        const doc = dom.window.document;
+        const first = doc.querySelector("[role=log]");
+        const next = doc.createElement("div");
+        const row = createChatRow(dom, { chatId: "new", messageTime: serverTime(18, 11) });
+        next.append(row);
+        first.after(next);
+        loadChatTimestamp(dom);
+        assert.equal(first.querySelector("[data-bcmt-time]").dataset.bcmtTime, "18:05");
+        first.removeAttribute("role");
+        next.setAttribute("role", "log");
+        await waitForCondition(() => row.querySelector("[data-bcmt-time]")?.dataset.bcmtTime === "18:11");
+        assert.equal(first.querySelector("[data-bcmt-time], [data-bcmt-source-time]"), null);
+        replaceReactMessage(row, serverTime(18, 21));
+        row.dataset.chatId = "later";
+        await waitForCondition(() => row.querySelector("[data-bcmt-time]")?.dataset.bcmtTime === "18:21");
+
+        next.removeAttribute("role");
+        replaceReactMessage(row, serverTime(18, 32));
+        row.dataset.chatId = "reused";
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(next.querySelector("[data-bcmt-time], [data-bcmt-source-time]"), null);
+        next.setAttribute("role", "log");
+        await waitForCondition(() => row.querySelector("[data-bcmt-time]")?.dataset.bcmtTime === "18:32");
+    });
+
+    test(`${route} timestamps follow nickname and message eligibility without a text or row mutation`, async (t) => {
+        const dom = create([
+            { chatId: "one", messageTime: serverTime(18, 5) },
+            { chatId: "two", messageTime: serverTime(18, 6) },
+        ]);
+        t.after(() => closePageDom(dom));
+        installMutableClock(dom);
+        loadChatTimestamp(dom);
+        const doc = dom.window.document;
+        const row = doc.querySelector('[data-chat-id="one"]');
+        const message = row.querySelector("[class*='chatting_message']");
+        const button = message.querySelector("button");
+        let requests = 0;
+        doc.addEventListener(SOURCE_REQUEST_EVENT, () => requests++, true);
+        const check = async (expected, reads) => {
+            await new Promise((resolve) => setImmediate(resolve));
+            assert.equal(message.dataset.bcmtTime, expected);
+            assert.equal(message.hasAttribute("data-bcmt-source-time"), !!expected);
+            assert.equal(requests, reads);
+        };
+        await check("18:05", 0);
+        button.removeAttribute("aria-haspopup");
+        await check(undefined, 0);
+        replaceReactMessage(row, serverTime(18, 9));
+        button.setAttribute("aria-haspopup", "true");
+        await check("18:09", 1);
+        const cls = message.className;
+        message.className = "notice";
+        await check(undefined, 1);
+        replaceReactMessage(row, serverTime(18, 11));
+        message.className = cls;
+        await check("18:11", 2);
+        row.classList.add("highlight");
+        button.setAttribute("aria-expanded", "true");
+        doc.querySelector("[role=log]").classList.add("scrolling");
+        await check("18:11", 2);
+        assert.equal(doc.querySelector('[data-chat-id="two"] [data-bcmt-time]').dataset.bcmtTime, "18:06");
+    });
+}
 
 test("id-less duplicate rows retain their own server times", () => {
     const dom = createPageDom([

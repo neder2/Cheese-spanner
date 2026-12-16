@@ -534,6 +534,35 @@ test("accepts verified PZP 1.17.4 players and rejects unverified SDK versions", 
     assert.equal(f.players.length, 2);
 });
 
+test("PZP 1.17.6 synchronizes a public VOD and reuses the cleared slot without admitting another patch", async (t) => {
+    const f = fixture(t);
+    f.main.constructor.version = "1.17.6";
+    f.apply(true);
+    f.open();
+    const sdk = f.w.CheeseSpannerVodNative;
+    assert.equal(sdk.canAllocate(f.main), true);
+    for (const no of [2, 3]) {
+        f.add(no);
+        await flush();
+        const [slot] = sdk.getAuxiliaries();
+        assert.equal(f.players.length, 2);
+        assert.equal(slot.player, f.players[1]);
+        assert.equal(slot.player.src, src(`media_${no}`, `key_${no}`));
+        assert.equal(slot.media.muted, true);
+        slot.player.loaded(60);
+        slot.player.seeked();
+        await flush();
+        assert.match(f.status(), /맞췄습니다/);
+        f.remove();
+        assert.equal(await slot.idle, true);
+        assert.equal(slot.player._lastSrcObj, null);
+        assert.equal(sdk.getAuxiliaries().length, 0);
+        assert.deepEqual(f.main.seeks, []);
+    }
+    f.main.constructor.version = "1.17.7";
+    assert.equal(sdk.canAllocate(f.main), false);
+});
+
 test("compares the precise rewind duration at the resolution of the catalogue's whole seconds", async (t) => {
     const f = fixture(t);
     const replay = rewindDetail(2);

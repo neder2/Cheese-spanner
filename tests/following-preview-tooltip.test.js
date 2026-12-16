@@ -549,6 +549,37 @@ function previewLinkDefaultPrevented(dom, link, type = "click", init = {}) {
     return prevented;
 }
 
+test("preview context loss cancels a pending request and never opens a second hover", async (t) => {
+    const chrome = createFakeChrome();
+    chrome.runtime.id = "test-extension";
+    const { document, dom, link } = createFollowingPreviewDom(chrome);
+    t.after(() => dom.window.close());
+    const requests = [];
+    dom.window.fetch = (url, init) => {
+        requests.push({ url, init });
+        return new Promise(() => {});
+    };
+    evalFollowingPreviewTooltipScripts(dom);
+    document.dispatchEvent(new dom.window.Event("DOMContentLoaded", { bubbles: true }));
+    await waitForAsyncCallbacks();
+    const hover = () => link.dispatchEvent(new dom.window.Event("pointerover", { bubbles: true }));
+    hover();
+    await waitForFollowingPreviewFetchDelay();
+    assert.equal(requests.length, 1);
+    delete chrome.runtime.id;
+    document.body.append(document.createElement("div"));
+    await Promise.resolve();
+    assert.equal(requests[0].init.signal.aborted, true);
+    assert.equal(document.getElementById("cheese-spanner-following-preview"), null);
+    assert.deepEqual(
+        JSON.parse(document.documentElement.getAttribute("data-cheese-spanner-live-preview-fast-hover-options")),
+        { enabled: false }
+    );
+    hover();
+    await waitForFollowingPreviewFetchDelay();
+    assert.equal(requests.length, 1);
+});
+
 test("dragging a following link hides its hover card and cancels pending preview work", async () => {
     const { document, dom, link } = createFollowingPreviewDom();
     const requests = [];
@@ -2291,6 +2322,7 @@ test("hiding the tab ends an injected list preview and its enlargement", async (
 
 test("injected list cards keep their active marker without sidebar green border highlight", async (t) => {
     const injected = createInjectedListPreviewDom();
+    installFakeHls(injected.dom);
     t.after(() => injected.dom.window.close());
     injected.dom.window.fetch = async () => ({
         ok: true,
@@ -2312,6 +2344,7 @@ test("injected list cards keep their active marker without sidebar green border 
     );
 
     const sidebar = createFollowingPreviewDom();
+    installFakeHls(sidebar.dom);
     t.after(() => sidebar.dom.window.close());
     sidebar.dom.window.fetch = async () => ({
         ok: true,

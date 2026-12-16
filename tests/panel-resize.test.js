@@ -723,6 +723,22 @@ test("SPA comment-only replacement shares document selection; storage failures r
     assert.equal(aside.parentElement.getAttribute("data-bcvc-comment-only-host"), "1");
 });
 
+test("panel context loss cancels the active resize without saving or remounting on pageshow", async (t) => {
+    const f = await fixture(t);
+    f.pointer(f.handle("chat"), "pointerdown", 915);
+    f.pointer(f.win, "pointermove", 860);
+    const callbacks = [...f.frames.values()];
+    assert.ok(callbacks.length);
+    delete f.win.chrome.runtime.id;
+    f.pointer(f.win, "pointerup", 860);
+    for (const run of callbacks) run();
+    f.win.dispatchEvent(new f.win.Event("pageshow"));
+    await f.flush();
+    assert.equal(f.writes.length, 0);
+    assert.equal(f.doc.querySelectorAll('[role="separator"]').length, 0);
+    assert.equal(f.doc.querySelector("[data-bcpr-width]"), null);
+});
+
 test("chat rows do not rescan or loop; retired callbacks cannot remount", async (t) => {
     const f = await fixture(t);
     let reads = 0;

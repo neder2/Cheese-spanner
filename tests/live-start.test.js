@@ -494,7 +494,7 @@ test("fast wait requires active auto-open and clears when auto-open turns off wh
     await flush();
     const rejected = await m.send("start-wait", { channelId: CHANNEL });
     assert.equal(rejected.ok, false);
-    assert.match(rejected.error, /자동 입장/);
+    assert.match(rejected.error, /자동 탭 열기/);
     assert.equal(m.alarms.has(FAST_ALARM), false);
 
     await m.rules([{ ...rule(), notify: true, autoOpen: true }]);
@@ -1386,7 +1386,7 @@ test("channel editor validates, adds, toggles, deletes and reports failed saves 
     );
     doc.querySelector('[data-action="remove"]').click();
     await waitForCondition(() => !m.local[CHANNELS].length && !input.disabled);
-    assert.match(doc.getElementById("liveStartChannelList").textContent, /등록한 채널 없음/);
+    assert.match(doc.getElementById("liveStartChannelList").textContent, /등록 채널 없음/);
 });
 
 test("channel editor asks for withheld API site access in a click before looking channels up", async (t) => {

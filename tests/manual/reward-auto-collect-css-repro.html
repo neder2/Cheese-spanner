@@ -149,8 +149,11 @@
                             applyOptions(window.CheeseSpannerSettings.normalizeOptions());
                             return () => {};
                         },
+                        isLiveRoute() {
+                            return true;
+                        },
                         createMutationObserverSync(config) {
-                            const target = typeof config.target === "function" ? config.target() : config.target;
+                            const target = document.querySelector(config.target);
                             if (!(target instanceof HTMLElement)) {
                                 return {
                                     disconnect() {},

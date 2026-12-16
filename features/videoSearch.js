@@ -40,6 +40,7 @@
     const loadingReasons = new Set();
     let featureOptions = CheeseSpannerSettings.normalizeOptions();
     let currentChannelId = null;
+    let currentList = { sortType: "LATEST", videoType: "" };
     let currentQuery = "";
     let observer = null;
     let themeObserver = null;
@@ -97,7 +98,7 @@
     });
     const { shouldStartIndexBuild } = repository;
     function syncSearchContext() {
-        repository.setContext(currentChannelId, currentQuery, featureOptions);
+        repository.setContext(currentChannelId, currentQuery, featureOptions, currentList);
     }
     function resetCommentSearchView() {
         if (commentApplyTimer) {
@@ -155,6 +156,21 @@
     function getChannelIdFromUrl() {
         const m = location.pathname.match(/^\/([^/]+)\/videos/);
         return m ? m[1] : null;
+    }
+
+    function selectedVideoList() {
+        const params = new URLSearchParams(location.search);
+        const tabs = document.querySelectorAll('#videos-PANEL [role="tab"][aria-selected="true"]');
+        let videoType = params.get("videoType");
+        let sortType = params.get("sortType");
+        for (const tab of tabs) {
+            if (["REPLAY", "UPLOAD", ""].includes(tab.id)) videoType = tab.id;
+            if (["LATEST", "POPULAR"].includes(tab.id)) sortType = tab.id;
+        }
+        return {
+            videoType: ["REPLAY", "UPLOAD"].includes(videoType) ? videoType : "",
+            sortType: sortType === "POPULAR" ? "POPULAR" : "LATEST",
+        };
     }
 
     function injectStyleOnce() {
@@ -538,31 +554,41 @@
         const status = bar.querySelector(".bcvs-status");
         if (!status) return;
         const entry = getEntry();
-        if (!entry) {
+        if (!currentGrid?.isConnected || !entry || (!entry.videos.length && !entry.error && !entry.limitReached)) {
             status.textContent = "";
             return;
         }
         const total = entry.videos.length;
+        if (!hasActiveQuery()) {
+            status.textContent =
+                entry.complete && !entry.limitReached && !shouldStartIndexBuild(entry) && total ? `${total}개` : "";
+            return;
+        }
         if (entry.error && !total) {
             status.textContent = `오류: ${entry.error}`;
             return;
         }
-        if (!hasActiveQuery()) {
-            status.textContent = entry.loading ? `${total}개 로딩중` : total ? `${total}개` : "";
-            return;
-        }
-        const matches = findMatches(entry, normalize(currentQuery));
+        const query = normalize(currentQuery);
+        const matches = findMatches(entry, query);
         // A failed, cut-off or comment-failed lookup must not read like a complete "no more results" answer.
         const notes = [];
         if (entry.loading) notes.push("로딩중");
         else if (!entry.complete && entry.error) notes.push("일부 조회 실패");
-        else if (entry.complete && entry.limitReached) notes.push("조회 상한까지");
         const commentsEnabled = isCommentSearchEnabled();
+        let commentFailures = 0;
+        let limited = false;
         if (commentsEnabled) {
             if (loadingReasons.has("comments")) notes.push(`댓글 검색 중 · 영상 ${checkedCommentVideos}개 조회`);
-            const commentFailures = entry.videos.filter((video) => video.commentError).length;
-            if (commentFailures) notes.push(`댓글 ${commentFailures}개 조회 실패`);
+            for (const video of entry.videos) {
+                if (!video.commentError && (limited || !video.commentLimitReached)) continue;
+                if (video.titleNorm.includes(query)) continue;
+                if (video.commentError) commentFailures++;
+                else limited = true;
+            }
         }
+        if (entry.complete && entry.limitReached) notes.push(limited ? "영상·댓글 조회 상한까지" : "조회 상한까지");
+        else if (limited) notes.push("댓글 조회 상한까지");
+        if (commentFailures) notes.push(`댓글 ${commentFailures}개 조회 실패`);
         if (!notes.length && entry.complete && (!commentsEnabled || completedCommentSearchEntry === entry)) {
             notes.push("검색 완료");
         }
@@ -1647,7 +1673,7 @@
   <svg class="bcvs-icon" viewBox="0 0 24 24" aria-hidden="true">
     <path fill="currentColor" d="M10 4a6 6 0 1 0 3.74 10.7l4.28 4.29 1.42-1.42-4.29-4.28A6 6 0 0 0 10 4Zm0 2a4 4 0 1 1 0 8 4 4 0 0 1 0-8Z"/>
   </svg>
-  <input type="search" aria-label="이 채널의 영상 제목 검색" placeholder="이 채널의 영상 제목 검색" autocomplete="off" spellcheck="false" />
+  <input type="search" autocomplete="off" spellcheck="false" />
   <button type="button" class="bcvs-clear" aria-label="검색어 지우기">
     <svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true">
       <path fill="currentColor" d="M18.3 5.71 12 12.01l-6.3-6.3-1.41 1.41 6.3 6.3-6.3 6.3 1.41 1.41 6.3-6.3 6.3 6.3 1.41-1.41-6.3-6.3 6.3-6.3z"/>
@@ -1675,7 +1701,7 @@
             bar.setAttribute("data-has-query", val ? "1" : "0");
             if (!nextNorm) {
                 stopActiveFetch();
-            } else {
+            } else if (currentGrid?.isConnected) {
                 const entry = getEntry();
                 if (currentChannelId && shouldStartIndexBuild(entry)) {
                     buildIndex(currentChannelId);
@@ -1798,6 +1824,34 @@
         if (cs.color) bar.style.setProperty("--bcvs-text", cs.color);
     }
 
+    function releaseGrid() {
+        setPaginationHidden(false);
+        clearInjectedCards();
+        currentGrid?.removeAttribute(GRID_MARK_ATTR);
+        for (const child of currentGrid?.children || []) {
+            child.removeAttribute(HIDE_ATTR);
+            child.removeAttribute(CARD_MARK_ATTR);
+        }
+        currentGrid = null;
+        cardTemplate = null;
+        lastFilterKey = null;
+    }
+
+    function syncVideoSelection(channelId) {
+        const list = selectedVideoList();
+        const channelChanged = currentChannelId !== channelId;
+        if (!channelChanged && currentList.videoType === list.videoType && currentList.sortType === list.sortType)
+            return;
+        stopActiveFetch();
+        releaseGrid();
+        if (channelChanged) currentQuery = "";
+        currentChannelId = channelId;
+        currentList = list;
+        visibleMatchLimit = getRenderBatchSize();
+        syncSearchContext();
+        updateStatus();
+    }
+
     function ensureBarMounted() {
         if (!isFeatureEnabled()) {
             removeBar();
@@ -1812,22 +1866,34 @@
         const channelId = getChannelIdFromUrl();
         if (!channelId) return;
 
+        const channelChanged = currentChannelId !== channelId;
+        syncVideoSelection(channelId);
         const grid = findGrid();
-        if (!grid) return;
-        grid.setAttribute(GRID_MARK_ATTR, "1");
+        const restart = !currentGrid;
         const gridChanged = currentGrid !== grid;
-        if (gridChanged) setPaginationHidden(false);
-        currentGrid = grid;
-        if (gridChanged) {
-            cardTemplate = null;
-            lastFilterKey = null;
-        }
-
+        if (!grid && currentGrid) stopActiveFetch();
+        if (gridChanged && currentGrid) releaseGrid();
         let bar = document.getElementById(BAR_ID);
-        if (!bar) {
-            bar = buildBar();
+        // 등록된 영상이 없는 탭에서는 이전 결과 수와 원본의 빈 상태를 함께 표시하지 않는다.
+        if (!grid) {
+            bar?.remove();
+            return;
+        }
+        currentGrid = grid;
+        grid.setAttribute(GRID_MARK_ATTR, "1");
+        if (!bar || channelChanged) {
+            if (!bar) bar = buildBar();
+            bar.querySelector("input").value = currentQuery;
+            bar.setAttribute("data-has-query", currentQuery ? "1" : "0");
+            bar.setAttribute("data-loading", loadingReasons.size ? "1" : "0");
         }
 
+        const input = bar.querySelector("input");
+        const label = isCommentSearchEnabled() ? "이 채널의 영상 제목·댓글 검색" : "이 채널의 영상 제목 검색";
+        if (input.placeholder !== label) {
+            input.placeholder = label;
+            input.setAttribute("aria-label", label);
+        }
         const pillGroup = findFilterPillGroup();
         if (pillGroup) {
             bar.setAttribute("data-mode", "inline");
@@ -1843,24 +1909,18 @@
             }
         }
 
-        if (currentChannelId !== channelId) {
-            currentChannelId = channelId;
-            currentQuery = "";
-            visibleMatchLimit = getRenderBatchSize();
-            const input = bar.querySelector("input");
-            if (input) input.value = "";
-            bar.removeAttribute("data-has-query");
-            stopActiveFetch();
-            applyFilter();
-            updateStatus();
-        } else if (gridChanged || currentQuery) {
+        if (restart && hasActiveQuery()) {
+            if (shouldStartIndexBuild(getEntry())) buildIndex(channelId);
+            scheduleCommentSearch();
+        }
+        if (restart || gridChanged || currentQuery) {
             applyFilter();
             updateStatus();
         }
     }
 
     function removeBar() {
-        setPaginationHidden(false);
+        releaseGrid();
         removeCommentTooltip();
         const bar = document.getElementById(BAR_ID);
         if (bar) bar.remove();
@@ -1871,10 +1931,7 @@
         currentQuery = "";
         visibleMatchLimit = getRenderBatchSize();
         currentChannelId = null;
-        currentGrid = null;
-        cardTemplate = null;
         filterPillGroupCache = null;
-        lastFilterKey = null;
         stopActiveFetch();
     }
 
@@ -1946,6 +2003,10 @@
         scheduleThrottledMount();
     }
 
+    function isVideoTabChange(mutation) {
+        return mutation.type === "attributes" && mutation.target.matches('#videos-PANEL [role="tab"]');
+    }
+
     function startObserver() {
         if (observer) return;
         themeObserver = new MutationObserver(() => {
@@ -1956,16 +2017,22 @@
         let urlChanged = false;
         observer = createMutationObserverSync({
             target: () => document.body || document.documentElement,
-            options: { childList: true, subtree: true },
-            onMutations: () => {
+            options: { childList: true, subtree: true, attributeFilter: ["aria-selected"] },
+            onMutations: (mutations) => {
                 urlChanged = location.href !== lastUrl;
                 if (urlChanged) {
                     lastUrl = location.href;
                     const newChannel = getChannelIdFromUrl();
                     if (newChannel !== currentChannelId) removeBar();
                 }
+                // 탭 선택과 원본 카드 교체 사이에도 이전 결과를 한 프레임 더 보여 주지 않는다.
+                if (currentChannelId && (urlChanged || mutations.some(isVideoTabChange)))
+                    syncVideoSelection(currentChannelId);
             },
-            shouldIgnoreMutations: (mutations) => !urlChanged && (!isVideosTab() || mutations.every(isOurMutation)),
+            shouldIgnoreMutations: (mutations) =>
+                !urlChanged &&
+                (!isVideosTab() ||
+                    mutations.every((m) => (m.type === "attributes" ? !isVideoTabChange(m) : isOurMutation(m)))),
             shouldSchedule: () => {
                 if (!isFeatureEnabled() || !isVideosTab()) {
                     if (urlChanged) removeBarIfMounted();
@@ -2082,13 +2149,14 @@
 
         if (
             (!wasCommentEnabled || videoPageLimitChanged || commentLimitsChanged || commentBatchSizeChanged) &&
+            currentGrid?.isConnected &&
             isCommentSearchEnabled() &&
             hasActiveQuery()
         ) {
             scheduleCommentSearch();
         }
 
-        if (hasActiveQuery() && currentChannelId) {
+        if (hasActiveQuery() && currentChannelId && currentGrid?.isConnected) {
             const entry = getEntry();
             if (shouldStartIndexBuild(entry)) buildIndex(currentChannelId);
         }

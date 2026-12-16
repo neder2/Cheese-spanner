@@ -10,7 +10,7 @@
  * 공개 API: normalizeOptions, getOptions(callback), addOptionsChangeListener(callback),
  *   getStorageLastError, normalizeSkipSeconds, 배속 단축키 검증·표시 도우미, 각종 min/max 상수.
  *   background.js, options.js, 모든 feature가 의존하므로 키 이름과 시그니처를 바꾸지 말 것.
- * 통신: chrome.storage.sync(옵션 저장소), chrome.storage.onChanged 구독.
+ * 통신: chrome.storage.sync(옵션 저장소), sync 변경 구독.
  */
 (() => {
     const DEFAULT_QUALITY = "1080p";
@@ -31,6 +31,7 @@
     const VIDEO_BRIGHTNESS_DEFAULT = 100;
     const VIDEO_BRIGHTNESS_MIN = 50;
     const VIDEO_BRIGHTNESS_MAX = 200;
+    const EFFECT_SLIDER_STEP = 5;
     const CHAT_TOOLS_MIN_MODERATOR_MESSAGES = 20;
     const CHAT_TOOLS_MAX_MODERATOR_MESSAGES = 200;
     const CHAT_TOOLS_DEFAULT_MODERATOR_BOX_HEIGHT = 420;
@@ -345,6 +346,21 @@
         return Math.min(Math.max(Math.round(parsed), min), max);
     }
 
+    // Chromium snaps range values on assignment. A restored integer between five-percent
+    // stops needs a finer step until the user actually adjusts the effect.
+    function getEffectSliderStep(value) {
+        return value % EFFECT_SLIDER_STEP === 0 ? EFFECT_SLIDER_STEP : 1;
+    }
+
+    function snapEffectSliderEdit(value, previous) {
+        if (value === previous) return value;
+        const snapped = Math.round(value / EFFECT_SLIDER_STEP) * EFFECT_SLIDER_STEP;
+        // The first arrow press from between stops must move in the requested direction.
+        if (value > previous && snapped < previous) return snapped + EFFECT_SLIDER_STEP;
+        if (value < previous && snapped > previous) return snapped - EFFECT_SLIDER_STEP;
+        return snapped;
+    }
+
     function normalizeNumber(value, fallback, min, max, step) {
         const parsed = Number(value);
         if (!Number.isFinite(parsed)) return fallback;
@@ -569,31 +585,38 @@
     }
 
     function installOptionsChangeListener() {
-        if (optionsChangeListenerInstalled || !globalThis.chrome?.storage?.onChanged) return;
+        if (optionsChangeListenerInstalled) return;
+        const storage = globalThis.chrome?.storage;
+        if (typeof storage?.sync?.onChanged?.addListener === "function") {
+            storage.sync.onChanged.addListener(onOptionsChanged);
+        } else if (typeof storage?.onChanged?.addListener === "function") {
+            storage.onChanged.addListener((changes, area) => {
+                if (area === "sync") onOptionsChanged(changes);
+            });
+        } else return;
         optionsChangeListenerInstalled = true;
+    }
 
-        chrome.storage.onChanged.addListener((changes, areaName) => {
-            if (areaName !== "sync") return;
-            const changedKeys = OPTION_KEYS.filter((key) => Object.prototype.hasOwnProperty.call(changes, key));
-            if (!changedKeys.length) return;
+    function onOptionsChanged(changes) {
+        const changedKeys = OPTION_KEYS.filter((key) => Object.prototype.hasOwnProperty.call(changes, key));
+        if (!changedKeys.length) return;
 
-            // 첫 읽기가 성공하기 전 변경은 일부 키뿐이라 나머지가 기본값이에요. 읽기 결과에 합쳐 전달하고,
-            // 실패한 읽기를 기다리는 구독이 있으면 다시 읽어요. 기본값을 저장값처럼 넘기거나 고정하지 않아요.
-            if (!optionsLoaded) {
-                if (optionsLoadingChanges) {
-                    for (const key of changedKeys) optionsLoadingChanges[key] = changes[key]?.newValue;
-                } else if (optionsCallbacks.length) {
-                    readOptions();
-                }
-                return;
+        // 첫 읽기가 성공하기 전 변경은 일부 키뿐이라 나머지가 기본값이에요. 읽기 결과에 합쳐 전달하고,
+        // 실패한 읽기를 기다리는 구독이 있으면 다시 읽어요. 기본값을 저장값처럼 넘기거나 고정하지 않아요.
+        if (!optionsLoaded) {
+            if (optionsLoadingChanges) {
+                for (const key of changedKeys) optionsLoadingChanges[key] = changes[key]?.newValue;
+            } else if (optionsCallbacks.length) {
+                readOptions();
             }
+            return;
+        }
 
-            const nextRaw = { ...cachedOptions };
-            for (const key of changedKeys) nextRaw[key] = changes[key]?.newValue;
-            cachedOptions = normalizeOptions(nextRaw);
+        const nextRaw = { ...cachedOptions };
+        for (const key of changedKeys) nextRaw[key] = changes[key]?.newValue;
+        cachedOptions = normalizeOptions(nextRaw);
 
-            for (const listener of Array.from(optionListeners)) listener(cachedOptions);
-        });
+        for (const listener of Array.from(optionListeners)) listener(cachedOptions);
     }
 
     function getOptions(callback) {
@@ -640,8 +663,8 @@
     }
 
     function addOptionsChangeListener(callback) {
-        if (!globalThis.chrome?.storage?.onChanged) return () => {};
         installOptionsChangeListener();
+        if (!optionsChangeListenerInstalled) return () => {};
         optionListeners.add(callback);
         return () => optionListeners.delete(callback);
     }
@@ -729,6 +752,8 @@
         STORAGE_OPTION_KEYS,
         FEATURE_KEYS,
         DOWNLOAD_FOLDER_MAX_LENGTH,
+        getEffectSliderStep,
+        snapEffectSliderEdit,
         normalizeSkipSeconds,
         normalizeDownloadFolder,
         normalizeChatKeywordFilterWords,

@@ -11,6 +11,8 @@
     const namespace = (root.chatTools = root.chatTools || {});
     const {
         bindFeatureOptions,
+        createContextLossGuard,
+        CHAT_ROW_REUSE_ATTRIBUTES,
         createMutationObserverSync,
         createThrottledDomSync,
         getLiveChannelIdFromPath,
@@ -28,9 +30,11 @@
         BLIND_SIGNAL_RE,
         CHAT_TIMESTAMP_ATTR,
         isOwnUi,
+        matchesOwnUi,
         getAttr,
         getClassText,
         getElementAttrText,
+        hasVisibleText,
         getVisibleText,
         hasNativeMessageStructure,
         getCacheMessageIdentity,
@@ -56,6 +60,7 @@
     const OPEN_PROFILE_SELECTOR = "[aria-haspopup='true'][aria-expanded='true']";
 
     const PAGE_READY_EVENT = "cheese-spanner:chat-timestamp-page-ready";
+    const LIST_LAYOUT_READY_EVENT = "cheese-spanner:chat-list-layout-page-ready";
 
     const MODERATOR_CACHE_STORAGE_KEY = "betterChzzkChatToolsModeratorCache";
 
@@ -64,24 +69,15 @@
     const MAX_BLIND_SOURCE_RECHECKS = 4;
     const ROLE_RECHECK_MS = 100;
     const MAX_ROLE_RECHECKS = 2;
-
-    const ROW_REUSE_SIGNAL_ATTRIBUTES = [
-        "data-key",
-        "data-index",
-        "data-position",
-        "data-virtual-key",
-        "data-virtual-index",
-        "data-virtual-position",
-        "data-row-key",
-        "data-row-index",
-        "data-row-position",
-        "data-item-key",
-        "data-item-index",
-        "data-item-position",
-        "data-list-key",
-        "data-list-index",
-        "data-list-position",
-        "aria-posinset",
+    const CHAT_ROW_OPTIONS = [
+        "chatToolsShowBlindEnabled",
+        "chatToolsModeratorBoxEnabled",
+        "chatNicknameHidden",
+        "chatKeywordFilterEnabled",
+        "chatKeywordFilterWords",
+        "chatKeywordFilterApplyMode",
+        "chatKeywordFilterMatchMode",
+        "chatKeywordFilterExactWords",
     ];
 
     const CHAT_DIRTY_ATTRIBUTE_FILTER = [
@@ -96,8 +92,7 @@
         "aria-expanded",
         "data-message-original",
         CHAT_TIMESTAMP_ATTR,
-        ...MESSAGE_ID_ATTRS,
-        ...ROW_REUSE_SIGNAL_ATTRIBUTES,
+        ...CHAT_ROW_REUSE_ATTRIBUTES,
     ];
 
     // Role-less lists in the older chat layout and the pinned-message layout are children of the chat aside.
@@ -143,6 +138,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
 `;
 
     let featureOptions = CheeseSpannerSettings.normalizeOptions();
+    let optionsReady = false;
     let chatRoot = null;
     let observer = null;
     let removePageChangeDetection = null;
@@ -165,20 +161,15 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     let routeChannelId = "";
     let routePath = "";
     let pageHidden = false;
+    let contextLost = false;
     let keywordPhrases = [];
-    let moderatorSnapshot = [];
 
     const scheduleSync = createThrottledDomSync(syncChatTools, CHAT_SYNC_THROTTLE_MS);
     const panel = namespace.createPanel({
         onRead: (ids) => store.markRead(ids),
         onRequestSync: scheduleSync,
     });
-    const store = namespace.createMessageStore({
-        onChange: (messages) => {
-            moderatorSnapshot = messages;
-            renderModeratorMessages();
-        },
-    });
+    const store = namespace.createMessageStore({ onChange: panel.render });
     const {
         parseChatMessage,
         collect: collectModeratorMessage,
@@ -191,8 +182,23 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     } = store;
     const { remove: removeModeratorBox } = panel;
 
+    const stopIfContextLost = createContextLossGuard(() => {
+        contextLost = true;
+        unbindOptions?.();
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
+        window.removeEventListener(PAGE_READY_EVENT, handlePageReady);
+        window.removeEventListener(LIST_LAYOUT_READY_EVENT, handleListLayoutReady);
+        window.removeEventListener("pagehide", handlePageHide);
+        window.removeEventListener("pageshow", handlePageShow);
+        uninstallRuntime();
+        document.getElementById(WELCOME_MESSAGE_STYLE_ID)?.remove();
+    });
+
     function isFeatureEnabled() {
-        return isBlindRevealEnabled() || isModeratorBoxEnabled() || isKeywordFilterEnabled() || isNicknameHidden();
+        return (
+            !contextLost &&
+            (isBlindRevealEnabled() || isModeratorBoxEnabled() || isKeywordFilterEnabled() || isNicknameHidden())
+        );
     }
 
     function syncWelcomeMessageRemoval() {
@@ -229,10 +235,6 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         return keywordPhrases.some(({ phrase, matchMode }) =>
             matchMode === "exact" ? normalized === phrase : normalized.includes(phrase)
         );
-    }
-
-    function renderModeratorMessages() {
-        panel.render(moderatorSnapshot);
     }
 
     function clearKeywordFilters(container = document) {
@@ -274,9 +276,14 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         } else row.removeAttribute(KEYWORD_FILTERED_ATTR);
     }
 
-    function readChatRow(row, parsed = parseChatMessage(row, isLiveRoute() && isBlindRevealEnabled())) {
+    function readChatRow(row, parsed) {
         const live = isLiveRoute();
         const keepOriginal = live && isBlindRevealEnabled();
+        if (!parsed) {
+            const filterOnly =
+                isKeywordFilterEnabled() && !isNicknameHidden() && !isModeratorBoxEnabled() && !isBlindRevealEnabled();
+            parsed = parseChatMessage(row, keepOriginal, filterOnly ? matchesKeyword : null);
+        }
         if (live && isModeratorBoxEnabled() && getLiveChannelIdFromPath() === routeChannelId) store.observe(parsed);
         root.chatNicknameDisplay?.syncRole(parsed);
         if (live) {
@@ -326,6 +333,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
 
     function recheckRoles() {
         roleRecheckTimer = 0;
+        if (stopIfContextLost()) return;
         const candidates = [...pendingRoleRows];
         pendingRoleRows.clear();
         if (pageHidden || !needsImmediateChatRead() || !chatRoot?.isConnected) return;
@@ -368,14 +376,14 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
             pendingModeratorRows.delete(pendingModeratorRows.keys().next().value);
     }
 
-    function syncImmediateChatRows(rootEl = chatRoot) {
+    function syncImmediateChatRows(rootEl = chatRoot, discovered = null) {
         if (!needsImmediateChatRead() || pageHidden || !isCurrentChatRoot(rootEl) || routePath !== location.pathname)
             return;
         if (!isLiveRoute() && !isVodRoute()) return;
         // Hide before paint and retain complete candidates until the collection batch or their removal.
         const rows = forceFullImmediateScan
             ? findChatRows(rootEl)
-            : expandDirtyChatRows(dirtyImmediateChatRows, rootEl) || findChatRows(rootEl);
+            : expandDirtyChatRows(dirtyImmediateChatRows, rootEl, discovered) || findChatRows(rootEl);
         dirtyImmediateChatRows.clear();
         forceFullImmediateScan = false;
         for (const row of rows) {
@@ -557,6 +565,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
 
     function recheckBlindSources() {
         blindSourceRecheckTimer = 0;
+        if (stopIfContextLost()) return;
         const rootEl = chatRoot;
         if (
             !rootEl?.isConnected ||
@@ -617,8 +626,8 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         }
     }
 
-    function removeAllBlindReveals() {
-        for (const row of Array.from(document.querySelectorAll(`[${BLIND_PROCESSED_ATTR}]`))) {
+    function removeAllBlindReveals(container = document) {
+        for (const row of container.querySelectorAll(`[${BLIND_PROCESSED_ATTR}]`)) {
             removeBlindReveal(row);
         }
     }
@@ -642,11 +651,13 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
 
     function createRowDiscoveryContext() {
         // Only the current synchronous search shares text and visibility. A recycled row is read again.
-        return { visibleTextCache: new WeakMap(), hiddenCache: new WeakMap() };
+        return { presenceCache: new WeakMap(), hiddenCache: new WeakMap() };
     }
 
     function normalizeCandidateRow(el, rootEl, context) {
         if (el.closest(NATIVE_FIXED_CHAT_SELECTOR)) return null;
+        // 목록의 직속 자식에는 대신 고를 상위 행이 없다.
+        if (el.parentElement === rootEl) return el;
         const ancestors = [];
         for (
             let node = el;
@@ -658,15 +669,18 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         // Prefer the outermost visible row, then the outermost explicit identity. Only an
         // unrecognized chain needs the message text or native nickname/body fallback.
         ancestors.reverse();
+        const identity = ancestors.find(hasExplicitChatRowIdentity);
+        const structural = ancestors.filter((node) => /(^|[\s_-])(row|item)(?=$|[\s_-])/i.test(getClassText(node)));
+        // 구조상 후보가 하나뿐이고 명시된 행과 같으면 표시 여부에 따라 선택이 바뀌지 않아요.
+        if (structural.length === 1 && structural[0] === identity) return identity;
+
         return (
-            ancestors.find(
-                (node) => /(^|[\s_-])(row|item)(?=$|[\s_-])/i.test(getClassText(node)) && getVisibleText(node, context)
-            ) ||
-            ancestors.find(hasExplicitChatRowIdentity) ||
+            structural.find((node) => hasVisibleText(node, context)) ||
+            identity ||
             ancestors.find(
                 (node) =>
                     (/(^|[\s_-])(message|chat|comment)(?=$|[\s_-])/i.test(getClassText(node)) &&
-                        getVisibleText(node, context)) ||
+                        hasVisibleText(node, context)) ||
                     hasNativeMessageStructure(node)
             ) ||
             el
@@ -757,18 +771,24 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         let visited = 0;
         while (pending.length > 0) {
             const current = pending.pop();
-            if (!(current instanceof Element) || !rootEl.contains(current) || isOwnUi(current)) continue;
+            // 깊이 우선으로 진행할 때 다음 형제만 남긴다. 넓은 목록 전체를 배열로
+            // 복사하기 전에 방문 수 상한에서 멈추고, 시작 노드 바깥은 방문하지 않는다.
+            if (current !== el) {
+                if (current.nextElementSibling) pending.push(current.nextElementSibling);
+                if (matchesOwnUi(current)) continue;
+            }
 
             visited += 1;
             if (visited > MAX_MUTATION_SUBTREE_ELEMENTS) return { rows: [], overflow: true };
 
-            if (current.matches(CHAT_ROW_SELECTORS)) {
+            if (current.hasAttributes() && current.matches(CHAT_ROW_SELECTORS)) {
                 const row = normalizeCandidateRow(current, rootEl, context);
                 if (row instanceof HTMLElement && row !== rootEl && !isOwnUi(row)) rows.add(row);
+                // 명시적 ID의 행 안쪽은 중첩 후보 정리에서도 별도 행이 되지 않는다.
+                if (row === current && hasExplicitChatRowIdentity(row)) continue;
             }
 
-            const children = Array.from(current.children);
-            for (let index = children.length - 1; index >= 0; index -= 1) pending.push(children[index]);
+            if (current.firstElementChild) pending.push(current.firstElementChild);
         }
 
         return {
@@ -789,7 +809,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         return row;
     }
 
-    function markDirtyChatRow(node, rootEl = chatRoot) {
+    function markDirtyChatRow(node, rootEl, discovered) {
         const subtreeRows = findChatRowsInMutationSubtree(node, rootEl);
         if (subtreeRows.overflow) {
             requestFullChatScan({ reparse: false });
@@ -801,6 +821,9 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         const rows = subtreeRows.rows.length > 0 ? subtreeRows.rows : fallbackRow ? [fallbackRow] : [];
         if (rows.length === 0) return false;
 
+        // 추가된 요소 자체가 유일한 행이면 이 콜백의 즉시 판정에서만 탐색을 생략한다.
+        // 상위 행 안의 일부가 바뀌었거나 목록 전체가 들어온 경우에는 다시 범위를 확인한다.
+        if (rows.length === 1 && rows[0] === node) discovered.add(node);
         for (const row of rows) markChatRowDirty(row);
         chatMutationBatchShouldSchedule = true;
         return true;
@@ -820,8 +843,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         const attrName = String(mutation.attributeName || "").toLowerCase();
         if (!CHAT_DIRTY_ATTRIBUTE_FILTER.includes(attrName)) return false;
         if (attrName === "aria-expanded" && getAttr(mutation.target, "aria-haspopup") === "true") return true;
-        if (MESSAGE_ID_ATTRS.includes(attrName)) return true;
-        if (ROW_REUSE_SIGNAL_ATTRIBUTES.includes(attrName)) return true;
+        if (CHAT_ROW_REUSE_ATTRIBUTES.includes(attrName)) return true;
         // Native role metadata may settle with any observed author/body attribute. Re-read only the
         // changed row, without requiring an old CSS role name or an existing collection binding.
         if (
@@ -889,20 +911,30 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
 
     function collectDirtyChatRowsFromMutations(mutations) {
         chatMutationBatchShouldSchedule = false;
+        if (stopIfContextLost()) return;
         if (!isCurrentChatRoot(chatRoot) || routePath !== location.pathname) return;
         const rootEl = chatRoot;
 
         const mutationList = Array.from(mutations || []);
-        collectDetachedModeratorCandidates(
-            new Set(
-                mutationList.flatMap((mutation) =>
-                    mutation.type === "childList"
-                        ? Array.from(mutation.removedNodes).filter((node) => node instanceof Element)
-                        : []
-                )
-            )
-        );
+        const removedRoots = new Set();
+        for (const mutation of mutationList) {
+            if (mutation.type !== "childList") continue;
+            for (const node of mutation.removedNodes) if (node instanceof Element) removedRoots.add(node);
+        }
+        if (removedRoots.size) {
+            collectDetachedModeratorCandidates(removedRoots);
+            // 숨긴 탭은 다음 프레임이 오지 않을 수 있다. 수집 후보를 먼저 확인한 뒤 한 배치에서
+            // 목록을 떠난 행만 해제한다. 부모 교체와 같은 배치 안의 이동·재사용도 최종 위치로 구별한다.
+            for (const row of dirtyChatRows) {
+                if (rootEl.contains(row)) continue;
+                dirtyChatRows.delete(row);
+                dirtyImmediateChatRows.delete(row);
+                pendingChatParses.delete(row);
+                pendingRoleRows.delete(row);
+            }
+        }
         const addedNodes = [];
+        const changedAttributeTargets = new Set();
         // 수집 기록이 떨어져 나간 제거 배치에서만, 목록이 완전히 비었는지 배치당 한 번 확인한다.
         let listCleared = null;
         const isListCleared = () => {
@@ -911,6 +943,10 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         };
         for (const mutation of mutationList) {
             if (mutation.type === "attributes") {
+                // 탭 복귀나 옵션 변경으로 시각 표시가 나중에 연결돼도 표시용 문구·닉네임을
+                // 다시 판정하지 않는다. 라이브 모아보기만 늦게 도착한 작성 시각을 보관한다.
+                if (mutation.attributeName === CHAT_TIMESTAMP_ATTR && !(isModeratorBoxEnabled() && isLiveRoute()))
+                    continue;
                 if (mutation.target === rootEl && mutation.attributeName === "aria-hidden" && isVodRoute()) {
                     // The comments tab hides the whole log. Rows received there have no readable body until it reopens.
                     if (rootEl.getAttribute("aria-hidden") !== "true") {
@@ -919,7 +955,10 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
                     }
                     continue;
                 }
-                markDirtyChatMutationTarget(mutation, rootEl, shouldTrackChatAttributeMutation);
+                // 같은 요소에서 무시한 속성 다음에 실제 메시지 변경이 올 수 있다.
+                if (changedAttributeTargets.has(mutation.target)) continue;
+                if (markDirtyChatMutationTarget(mutation, rootEl, shouldTrackChatAttributeMutation))
+                    changedAttributeTargets.add(mutation.target);
                 continue;
             }
 
@@ -953,8 +992,9 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
             }
         }
 
-        for (const node of getTopLevelMutationElements(addedNodes)) markDirtyChatRow(node, rootEl);
-        syncImmediateChatRows(rootEl);
+        const discovered = new Set();
+        for (const node of getTopLevelMutationElements(addedNodes)) markDirtyChatRow(node, rootEl, discovered);
+        syncImmediateChatRows(rootEl, discovered);
     }
 
     function findChatRows(rootEl = chatRoot) {
@@ -967,7 +1007,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
             if (child.closest(NATIVE_FIXED_CHAT_SELECTOR)) continue;
             if (child.querySelector(CHAT_ROW_SELECTORS)) continue;
             // A list wrapper is not a message; avoid walking all hidden descendants just to discard it.
-            if (!getVisibleText(child, context)) continue;
+            if (!hasVisibleText(child, context)) continue;
             rows.add(child);
         }
 
@@ -978,13 +1018,17 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
 
         // Recognized rows are parsed below. Only weak candidates need a preliminary visible-text check.
         return filterNestedCandidateRows(rows, rootEl).filter(
-            (row) => hasChatRowSignal(row) || Boolean(getVisibleText(row, context))
+            (row) => hasChatRowSignal(row) || hasVisibleText(row, context)
         );
     }
 
-    function expandDirtyChatRows(rows, rootEl) {
+    function expandDirtyChatRows(rows, rootEl, discovered = null) {
         const expandedRows = new Set();
         for (const candidate of rows) {
+            if (discovered?.has(candidate)) {
+                expandedRows.add(candidate);
+                continue;
+            }
             const subtreeRows = findChatRowsInMutationSubtree(candidate, rootEl);
             if (subtreeRows.overflow) return null;
             if (subtreeRows.rows.length === 0) {
@@ -1003,9 +1047,12 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     function findChatRoot() {
         if (isLiveRoute()) {
             // The live URL can precede its DOM. Wait for the chat list while the previous channel's posts are mounted.
+            const nativePanel = document.getElementById("aside-chatting");
             const panel =
-                document.querySelector("aside#aside-chatting") ||
-                document.querySelector("aside[class*='live_chatting']:not([id])");
+                nativePanel?.tagName === "ASIDE"
+                    ? nativePanel
+                    : document.querySelector("aside#aside-chatting") ||
+                      document.querySelector("aside[class*='live_chatting']:not([id])");
             if (!panel) return null;
             return panel.querySelector("[role='log']") || panel.querySelector(ROLELESS_LIVE_CHAT_LIST_SELECTOR);
         }
@@ -1046,6 +1093,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     }
 
     function syncChatTools() {
+        if (stopIfContextLost()) return;
         if (!isFeatureEnabled() || pageHidden || routePath !== location.pathname) {
             store.cancelPending();
             return;
@@ -1053,7 +1101,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
 
         const rootEl = findChatRoot();
         if (!rootEl) {
-            store.cancelPending();
+            if (chatRoot) store.cancelPending();
             return;
         }
         if (chatRoot !== rootEl) {
@@ -1098,7 +1146,15 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     function startObserver() {
         if (observer) observer.disconnectAll?.();
         observer = createMutationObserverSync({
-            target: findChatRoot,
+            target: () => {
+                const node = findChatRoot();
+                if (!node && chatRoot) {
+                    scheduleSync.cancel();
+                    adoptObservedChatRoot(null);
+                    removeModeratorBox();
+                }
+                return node;
+            },
             isCurrentTarget: isCurrentChatRoot,
             targetAttributeFilter: ["role", "id"],
             options: {
@@ -1112,14 +1168,10 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
             shouldSchedule: () => chatMutationBatchShouldSchedule,
             schedule: scheduleSync,
             onObserved: (_observer, node) => {
+                if (stopIfContextLost()) return;
                 adoptObservedChatRoot(node);
                 requestFullChatScan({ reparse: false });
                 syncImmediateChatRows(node);
-                scheduleSync();
-            },
-            onBodyReady: (_observer, node) => {
-                adoptObservedChatRoot(node);
-                requestFullChatScan({ reparse: false });
                 scheduleSync();
             },
         });
@@ -1145,6 +1197,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     }
 
     function handlePageChange() {
+        if (stopIfContextLost()) return;
         const channelId = getLiveChannelIdFromPath();
         // Search parameters and fragments do not change this chat surface or its collection.
         if (routePath === location.pathname) return;
@@ -1162,7 +1215,13 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     }
 
     function installRuntime() {
-        if (pageHidden) return;
+        if (pageHidden || stopIfContextLost()) return;
+        // 표시 전용 기능은 복귀 시 현재 목록부터 다시 판정한다. 사라지는 행도 필요한
+        // 모아보기와 블라인드 원문 보관은 숨긴 탭에서도 계속 처리한다.
+        if (document.hidden && !isModeratorBoxEnabled() && !isBlindRevealEnabled()) {
+            if (observer || removePageChangeDetection) uninstallRuntime();
+            return;
+        }
         panel.installStyles();
         if (isKeywordFilterEnabled())
             injectStyleOnce(KEYWORD_FILTER_STYLE_ID, `[${KEYWORD_FILTERED_ATTR}="1"]{display:none!important;}`);
@@ -1197,7 +1256,33 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     }
 
     function applyOptions(options) {
+        if (contextLost) return;
+        const previous = optionsReady ? featureOptions : null;
         featureOptions = options;
+        optionsReady = true;
+        if (previous?.chatWelcomeMessageRemovalEnabled !== options.chatWelcomeMessageRemovalEnabled) {
+            syncWelcomeMessageRemoval();
+        }
+        if (
+            previous?.chatToolsModeratorBoxEnabled !== options.chatToolsModeratorBoxEnabled ||
+            previous?.chatToolsMaxModeratorMessages !== options.chatToolsMaxModeratorMessages
+        ) {
+            store.configure({
+                enabled: isModeratorBoxEnabled(),
+                maximum: Number(options.chatToolsMaxModeratorMessages),
+            });
+        }
+        if (
+            previous?.chatTimestampEnabled !== options.chatTimestampEnabled ||
+            previous?.chatToolsModeratorBoxHeight !== options.chatToolsModeratorBoxHeight
+        ) {
+            panel.configure({
+                showTimestamp: options.chatTimestampEnabled,
+                boxHeight: options.chatToolsModeratorBoxHeight,
+            });
+        }
+        if (previous && CHAT_ROW_OPTIONS.every((key) => previous[key] === options[key])) return;
+
         keywordPhrases = globalThis.CheeseSpannerSettings.getChatKeywordFilterRules(options).map((rule) => ({
             ...rule,
             phrase: rule.phrase.toLowerCase(),
@@ -1208,14 +1293,6 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
             clearKeywordFilters();
             document.getElementById(KEYWORD_FILTER_STYLE_ID)?.remove();
         }
-        renderModeratorMessages();
-        syncWelcomeMessageRemoval();
-        store.configure({ enabled: isModeratorBoxEnabled(), maximum: Number(options.chatToolsMaxModeratorMessages) });
-        panel.configure({
-            showTimestamp: options.chatTimestampEnabled,
-            boxHeight: options.chatToolsModeratorBoxHeight,
-        });
-
         if (!isFeatureEnabled()) {
             uninstallRuntime();
             return;
@@ -1233,7 +1310,6 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
             store.clearPageMessages();
         }
         syncImmediateChatRows();
-        scheduleSync();
     }
 
     function clearModeratorState() {
@@ -1245,13 +1321,21 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         if (chatRoot !== node) {
             clearBlindSourceRechecks();
             clearRoleRechecks();
-            if (chatRoot) clearPageOriginalCache();
-            if (chatRoot) collectDetachedModeratorCandidates(new Set([chatRoot]));
-            if (chatRoot) clearKeywordFilters(chatRoot);
-            if (chatRoot) root.chatNicknameDisplay?.clearNativeRoles(chatRoot);
+            if (chatRoot) {
+                clearPageOriginalCache();
+                collectDetachedModeratorCandidates(new Set([chatRoot]));
+                if (isBlindRevealEnabled()) removeAllBlindReveals(chatRoot);
+                clearKeywordFilters(chatRoot);
+                root.chatNicknameDisplay?.clearNativeRoles(chatRoot);
+            }
+            dirtyChatRows.clear();
             dirtyImmediateChatRows.clear();
             pendingChatParses = new WeakMap();
             pendingModeratorRows.clear();
+            if (!node) {
+                parsedChatRows = new WeakMap();
+                forceReparseChatRows = true;
+            }
             forceFullImmediateScan = true;
         }
         chatRoot = node;
@@ -1263,29 +1347,39 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         else panel.mount(rootEl);
     }
 
-    bindFeatureOptions(applyOptions);
+    const unbindOptions = bindFeatureOptions(applyOptions);
+    function handleVisibilityChange() {
+        if (pageHidden || stopIfContextLost() || !isFeatureEnabled()) return;
+        if (document.hidden && (isModeratorBoxEnabled() || isBlindRevealEnabled())) return;
+        if (document.hidden || !observer) installRuntime();
+    }
     // A late MAIN bridge upgrades collection, keyword exceptions and nickname display together.
-    window.addEventListener(PAGE_READY_EVENT, () => {
-        if (!observer || pageHidden || !isFeatureEnabled()) return;
+    function handlePageReady() {
+        if (stopIfContextLost() || !observer || pageHidden || !isFeatureEnabled()) return;
         requestFullChatScan({ reparse: true });
         syncImmediateChatRows();
         scheduleSync();
-    });
-    window.addEventListener("cheese-spanner:chat-list-layout-page-ready", () => {
-        if (observer && isKeywordFilterEnabled()) scheduleSync();
-    });
-    onReady(() => {
-        if (isFeatureEnabled()) installRuntime();
-    });
-    window.addEventListener("pagehide", (event) => {
+    }
+    function handleListLayoutReady() {
+        if (!stopIfContextLost() && observer && isKeywordFilterEnabled()) scheduleSync();
+    }
+    function handlePageHide(event) {
         pageHidden = true;
         uninstallRuntime({ preserveMessages: event.persisted === true });
-    });
-    window.addEventListener("pageshow", () => {
+    }
+    function handlePageShow() {
         pageHidden = false;
         if (!isFeatureEnabled()) return;
         if (routePath && routePath !== location.pathname) handlePageChange();
         installRuntime();
+    }
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener(PAGE_READY_EVENT, handlePageReady);
+    window.addEventListener(LIST_LAYOUT_READY_EVENT, handleListLayoutReady);
+    window.addEventListener("pagehide", handlePageHide);
+    window.addEventListener("pageshow", handlePageShow);
+    onReady(() => {
+        if (isFeatureEnabled()) installRuntime();
     });
     Object.assign(namespace, {
         WELCOME_MESSAGE_STYLE_TEXT,

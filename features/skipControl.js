@@ -15,8 +15,8 @@
  *   normalizeOptions), 전역 CheeseSpanner.utils(bindFeatureOptions, createMutationObserverSync,
  *   createThrottledDomSync, getMainVideoElement, getPlayerRoot, getVisibleArea, getVideoViewportRect,
  *   isEditableTarget, isLiveRoute, isNativeAdBreakActive, isPlaybackRoute, isVisible,
- *   mutationMatchesSelector, normalizeCompact, onReady, pickLargestVisible, startPageChangeDetection,
- *   injectStyleOnce), chrome.storage.sync.
+ *   mutationMatchesSelector, normalizeCompact, onReady, pickLargestVisible, removeClonedPlayerControls,
+ *   startPageChangeDetection, injectStyleOnce), chrome.storage.sync.
  * 옵션 키: skipControlEnabled, skipKeyboardEnabled, skipPillEnabled, skipLivePillEnabled,
  *   skipLivePauseResumeEnabled, skipSeconds, skipWheelStep, skipWheelShiftStep, skipWheelAltStep.
  * 공개 API: CheeseSpanner.skipControl.markPlaybackToggleIntent()는 다른 재생 키 소유자가 확정한 라이브
@@ -102,6 +102,7 @@
     const {
         PLAYER_SHORTCUT_PANEL_SELECTOR,
         bindFeatureOptions,
+        createContextLossGuard,
         createMutationObserverSync,
         createThrottledDomSync,
         // 공용 본영상 선택은 확장 미리보기와 네이티브 광고 영상(라이브 프리롤·미드롤 더미 포함)을 함께 뺀다.
@@ -119,9 +120,11 @@
         isVisible,
         isVodMultiviewInput,
         mutationMatchesSelector,
+        playerMutations,
         normalizeCompact: compact,
         onReady,
         pickLargestVisible,
+        removeClonedPlayerControls,
         settingsStoreSet,
         startPageChangeDetection,
     } = CheeseSpanner.utils;
@@ -132,13 +135,11 @@
     let persistTimer = null;
     // Saves sent but not yet answered; their storage echoes can arrive after a newer local choice.
     let persistInFlight = 0;
-    let skipSyncRafId = null;
+    let fastForwardVideo = null;
     let delayedSkipSyncTimer = null;
     let skipPillEl = null;
     let skipValueEl = null;
-    let skipPillAnchorEl = null;
     let liveFastForwardButtonEl = null;
-    const liveFastForwardButtonsWithClickHandler = new WeakSet();
     let lastUrl = location.href;
     let pageChangeTimer = null;
     let attachedVideo = null;
@@ -163,15 +164,15 @@
     let skipPillHandlersInstalled = false;
     let keyboardHandlerInstalled = false;
     let liveResumeHandlersInstalled = false;
-    const scheduleDomSync = createThrottledDomSync(() => {
-        ensureLiveResumeGuardAttached();
-        ensureLiveFastForwardButtonInjected();
-        ensureSkipPillInjected();
-        scheduleSkipPillSync({ delayed: true });
+    const scheduleDomSync = createThrottledDomSync(syncPlaybackControls);
+    const stopIfContextLost = createContextLossGuard(() => {
+        if (persistTimer) clearTimeout(persistTimer);
+        persistTimer = null;
+        teardownRuntime();
     });
 
     function isSkipEnabled() {
-        return featureOptions.skipControlEnabled;
+        return !stopIfContextLost() && featureOptions.skipControlEnabled;
     }
 
     function isKeyboardEnabled() {
@@ -254,6 +255,7 @@
         if (persistTimer) clearTimeout(persistTimer);
         persistTimer = setTimeout(() => {
             persistTimer = null;
+            if (stopIfContextLost()) return;
             persistInFlight += 1;
             // Saved through the worker's settings lock; a failure keeps the value in this document only.
             settingsStoreSet("sync", { skipSeconds })
@@ -304,20 +306,21 @@
         pill.style.pointerEvents = state.pointerEvents;
     }
 
+    function inheritsNativeFade(reference) {
+        return reference.closest(".pzp-pc") && reference.matches(".pzp-pc__playback-switch, .pzp-pc__volume-button");
+    }
+
     function syncLiveInlineControlVisibility(control, reference) {
         if (!(control instanceof HTMLElement) || !(reference instanceof HTMLElement)) return;
         // Copied native classes own the fade. Sampling animated opacity here can
         // pin the new control at zero when --controls has already changed.
-        if (reference.closest(".pzp-pc") && reference.matches(".pzp-pc__playback-switch, .pzp-pc__volume-button")) {
+        if (inheritsNativeFade(reference)) {
             control.style.opacity = reference.style.opacity;
             control.style.visibility = reference.style.visibility;
             control.style.pointerEvents = reference.style.pointerEvents;
             return;
         }
-        const state = getEffectiveControlState(reference);
-        control.style.opacity = state.opacity;
-        control.style.visibility = state.visibility;
-        control.style.pointerEvents = state.pointerEvents;
+        syncStandalonePillVisibility(control, reference);
     }
 
     function getSeekableRange(video, time = Infinity, direction = 0) {
@@ -437,7 +440,7 @@
     function startLiveTimeShiftSync(video = attachedVideo) {
         if (!(video instanceof HTMLVideoElement) || liveTimeShiftSyncTimer) return;
         liveTimeShiftSyncTimer = setInterval(() => {
-            if (attachedVideo) syncLiveTimeShiftGuard(attachedVideo);
+            if (!stopIfContextLost() && attachedVideo) syncLiveTimeShiftGuard(attachedVideo);
         }, LIVE_TIMESHIFT_SYNC_INTERVAL_MS);
     }
 
@@ -484,11 +487,6 @@
             clientY >= videoRect.top &&
             clientY <= videoRect.bottom
         );
-    }
-
-    function findPillAnchorElement() {
-        if (isLiveRoute()) return findLivePillAnchorElement();
-        return findVodPillAnchorElement() || findVodTimeElement() || findTimeElement();
     }
 
     function isRecentLiveEdgeIntent() {
@@ -1020,12 +1018,12 @@
         }
     }
 
-    function ensureLiveResumeGuardAttached() {
+    function ensureLiveResumeGuardAttached(video) {
         if (!isLiveResumeGuardEnabled() || !isLiveRoute()) {
             detachLiveResumeGuard();
             return;
         }
-        attachLiveResumeGuard(getMainVideoElement());
+        attachLiveResumeGuard(video === undefined ? getMainVideoElement() : video);
     }
 
     function seekVideoBy(video, deltaSeconds) {
@@ -1212,11 +1210,17 @@
         );
     }
 
-    function findLeftButtonsContainer() {
-        const video = getMainVideoElement();
+    function findLeftButtonsContainer(video) {
         const candidates = [];
         for (const el of document.querySelectorAll(LIVE_LEFT_BUTTONS_SELECTOR)) {
-            if (!(el instanceof HTMLElement) || el.closest("[data-bcvm]") || getVisibleArea(el) <= 0) continue;
+            if (!(el instanceof HTMLElement) || el.closest("[data-bcvm]")) continue;
+            // 원본과 복제된 조작부가 동시에 남을 수 있어 숨은 쪽도 함께 정리해요.
+            removeClonedPlayerControls(
+                el,
+                skipPillEl || SKIP_PILL_ID,
+                liveFastForwardButtonEl || LIVE_FAST_FORWARD_BUTTON_ID
+            );
+            if (getVisibleArea(el) <= 0) continue;
             if (video instanceof HTMLVideoElement && !isInLikelyVideoControlArea(el, video)) continue;
 
             const rect = el.getBoundingClientRect();
@@ -1226,50 +1230,6 @@
         if (!candidates.length) return null;
         candidates.sort((a, b) => a.left - b.left || a.width - b.width);
         return candidates[0].el;
-    }
-
-    function findLivePillAnchorElement() {
-        return findLeftButtonsContainer();
-    }
-
-    function findVodPillAnchorElement() {
-        return findLeftButtonsContainer();
-    }
-
-    function getLiveFastForwardButtonElement() {
-        if (liveFastForwardButtonEl && liveFastForwardButtonEl.isConnected) return liveFastForwardButtonEl;
-        liveFastForwardButtonEl = document.getElementById(LIVE_FAST_FORWARD_BUTTON_ID);
-        return liveFastForwardButtonEl;
-    }
-
-    function getSkipPillElement() {
-        if (skipPillEl && skipPillEl.isConnected) return skipPillEl;
-        skipPillEl = document.getElementById(SKIP_PILL_ID);
-        if (!skipPillEl) skipValueEl = null;
-        return skipPillEl;
-    }
-
-    function showSkipPill(pill) {
-        if (!pill) return;
-
-        pill.style.display = "";
-        if (["live-inline", "vod-inline"].includes(pill.getAttribute("data-bc-placement"))) {
-            const reference = pill.parentElement?.matches?.(LIVE_LEFT_BUTTONS_SELECTOR)
-                ? findLiveButtonBoxReference(pill.parentElement)
-                : null;
-            if (reference) syncLiveInlineControlVisibility(pill, reference);
-            return;
-        }
-
-        const anchorEl = findAnchorElementForPill(pill);
-        if (anchorEl) {
-            syncStandalonePillVisibility(pill, anchorEl);
-            return;
-        }
-
-        pill.style.pointerEvents = "";
-        pill.style.opacity = "";
-        pill.style.visibility = "";
     }
 
     function resetPillPlacementStyles(pill) {
@@ -1351,7 +1311,7 @@
         if (!(container instanceof HTMLElement)) return null;
 
         const playbackSwitches = Array.from(container.querySelectorAll(LIVE_PLAYBACK_SWITCH_SELECTOR)).filter((el) => {
-            return el instanceof HTMLElement && el.id !== LIVE_FAST_FORWARD_BUTTON_ID && getVisibleArea(el) > 0;
+            return el instanceof HTMLElement && !isOwnedLiveControl(el) && getVisibleArea(el) > 0;
         });
         if (playbackSwitches.length) {
             playbackSwitches.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
@@ -1380,10 +1340,7 @@
         return candidates[0];
     }
 
-    function syncLiveFastForwardButtonClass(button, container) {
-        if (!(button instanceof HTMLElement) || !(container instanceof HTMLElement)) return;
-
-        const reference = findLiveFastForwardReference(container);
+    function syncLiveFastForwardButtonClass(button, reference) {
         setClassNameIfChanged(button, classNameWithToken(reference?.className, "knife-ff"));
         button.style.order = "";
         button.style.marginLeft = "";
@@ -1408,16 +1365,26 @@
         if (button.hasAttribute("title")) button.removeAttribute("title");
     }
 
-    function syncLiveFastForwardButtonState(button = getLiveFastForwardButtonElement()) {
-        if (!(button instanceof HTMLButtonElement)) return;
-        const video = getMainVideoElement();
-        const target = getLiveFastForwardTarget(video);
-        const available = Number.isFinite(target);
-        const disabled = !available;
+    function syncLiveFastForwardButtonState(button, video) {
+        const available = Number.isFinite(getLiveFastForwardTarget(video));
+        if (button.disabled === available) button.disabled = !available;
+        setAttributeIfChanged(button, "data-cheese-spanner-ready", available ? "1" : "0");
+    }
 
-        if (button.disabled !== disabled) button.disabled = disabled;
-        syncLiveFastForwardButtonLabels(button);
-        button.dataset.cheeseSpannerReady = available ? "1" : "0";
+    function onLiveEdgeChange() {
+        if (fastForwardVideo?.isConnected && liveFastForwardButtonEl?.isConnected) {
+            syncLiveFastForwardButtonState(liveFastForwardButtonEl, fastForwardVideo);
+        }
+    }
+
+    // Seeking can become available without a DOM change, even with pause restoration disabled.
+    function watchLiveEdge(video) {
+        if (video === fastForwardVideo) return;
+        for (const name of ["loadedmetadata", "durationchange", "progress", "playing", "emptied"]) {
+            fastForwardVideo?.removeEventListener(name, onLiveEdgeChange);
+            video?.addEventListener(name, onLiveEdgeChange);
+        }
+        fastForwardVideo = video;
     }
 
     function seekLiveToBufferedEnd(video = getMainVideoElement()) {
@@ -1443,8 +1410,8 @@
     }
 
     function handleLiveFastForwardClick(event) {
-        const button = getLiveFastForwardButtonElement();
-        if (!button || !button.contains(event.target)) return;
+        const button = liveFastForwardButtonEl;
+        if (!button?.isConnected || event.currentTarget !== button || !isLiveFastForwardButtonEnabled()) return;
 
         event.preventDefault();
         event.stopPropagation();
@@ -1454,13 +1421,7 @@
         if (seekLiveToBufferedEnd(video) && video?.paused) {
             video.play()?.catch?.(() => {});
         }
-        syncLiveFastForwardButtonState(button);
-    }
-
-    function ensureLiveFastForwardButtonClickHandler(button) {
-        if (!(button instanceof HTMLButtonElement) || liveFastForwardButtonsWithClickHandler.has(button)) return;
-        button.addEventListener("click", handleLiveFastForwardClick, true);
-        liveFastForwardButtonsWithClickHandler.add(button);
+        syncLiveFastForwardButtonState(button, video);
     }
 
     function createLiveFastForwardButton() {
@@ -1478,7 +1439,7 @@
   </svg>
 </ui-next-media-icon>
 `;
-        ensureLiveFastForwardButtonClickHandler(button);
+        button.addEventListener("click", handleLiveFastForwardClick, true);
 
         liveFastForwardButtonEl = button;
         return button;
@@ -1487,9 +1448,8 @@
     function mountLiveFastForwardButton(button, container) {
         if (!(button instanceof HTMLElement) || !(container instanceof HTMLElement)) return false;
 
-        syncLiveFastForwardButtonClass(button, container);
-
         const reference = findLiveFastForwardReference(container);
+        syncLiveFastForwardButtonClass(button, reference);
         if (reference?.parentElement === container) {
             if (button.parentElement !== container || button.previousElementSibling !== reference) {
                 if (button.parentElement) button.remove();
@@ -1506,8 +1466,8 @@
     }
 
     function updateSkipPill() {
-        const pill = getSkipPillElement();
-        if (!pill) return;
+        const pill = skipPillEl;
+        if (!pill?.isConnected) return;
 
         if (!skipValueEl || !skipValueEl.isConnected || !pill.contains(skipValueEl)) {
             skipValueEl = pill.querySelector(".bc-value");
@@ -1533,33 +1493,36 @@
         if (persist) persistSkipSecondsDebounced();
     }
 
+    function handleSkipPillKeyDown(event) {
+        const pill = event.currentTarget;
+        if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+        if (
+            !event.isTrusted ||
+            event.defaultPrevented ||
+            event.isComposing ||
+            event.keyCode === 229 ||
+            event.altKey ||
+            event.ctrlKey ||
+            event.metaKey ||
+            event.shiftKey ||
+            document.activeElement !== pill ||
+            event.target !== pill ||
+            !isPillEnabled()
+        )
+            return;
+        event.preventDefault();
+        event.stopPropagation();
+        const direction = event.key === "ArrowUp" ? 1 : -1;
+        setSkipSeconds(Math.max(1, skipSeconds + direction * featureOptions.skipWheelStep));
+    }
+
     function createSkipPill() {
         injectSkipStyleOnce();
 
         const pill = document.createElement("button");
         pill.id = SKIP_PILL_ID;
         pill.type = "button";
-        pill.addEventListener("keydown", (event) => {
-            if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
-            if (
-                !event.isTrusted ||
-                event.defaultPrevented ||
-                event.isComposing ||
-                event.keyCode === 229 ||
-                event.altKey ||
-                event.ctrlKey ||
-                event.metaKey ||
-                event.shiftKey ||
-                document.activeElement !== pill ||
-                event.target !== pill ||
-                !isPillEnabled()
-            )
-                return;
-            event.preventDefault();
-            event.stopPropagation();
-            const direction = event.key === "ArrowUp" ? 1 : -1;
-            setSkipSeconds(Math.max(1, skipSeconds + direction * featureOptions.skipWheelStep));
-        });
+        pill.addEventListener("keydown", handleSkipPillKeyDown);
 
         pill.innerHTML = `
 <span class="bc-value">${skipSeconds}</span><span class="bc-unit">s</span>
@@ -1571,8 +1534,7 @@
     }
 
     function handleSkipPillClick(event) {
-        const pill = getSkipPillElement();
-        if (!pill || !pill.contains(event.target)) return;
+        if (stopIfContextLost() || !skipPillEl?.contains(event.target)) return;
 
         event.preventDefault();
         event.stopPropagation();
@@ -1592,8 +1554,7 @@
     }
 
     function handleSkipPillWheel(event) {
-        const pill = getSkipPillElement();
-        if (!pill || !pill.contains(event.target)) return;
+        if (stopIfContextLost() || !skipPillEl?.contains(event.target)) return;
         // Ctrl+wheel and trackpad pinch stay with the browser zoom.
         if (event.ctrlKey) return;
 
@@ -1633,7 +1594,6 @@
     function mountPillNearAnchor(pill, anchorEl) {
         if (!pill || !anchorEl?.parentElement) return false;
         syncPillTypography(pill, anchorEl);
-        skipPillAnchorEl = anchorEl;
 
         const placement = anchorEl.matches?.(LIVE_LEFT_BUTTONS_SELECTOR)
             ? isLiveRoute()
@@ -1651,151 +1611,102 @@
             return false;
         }
 
+        removeClonedPlayerControls(anchorEl.parentElement, pill);
         if (pill.parentElement === anchorEl.parentElement && pill.previousElementSibling === anchorEl) return true;
         if (pill.parentElement) pill.remove();
         anchorEl.insertAdjacentElement("afterend", pill);
         return true;
     }
 
-    function findAnchorElementForPill(pill) {
-        if (skipPillAnchorEl?.isConnected && getVisibleArea(skipPillAnchorEl) > 0) return skipPillAnchorEl;
-        if (pill?.parentElement?.matches?.(LIVE_LEFT_BUTTONS_SELECTOR)) return pill.parentElement;
-
-        const previous = pill?.previousElementSibling;
-        if (previous?.matches?.(TIME_SELECTOR)) return previous;
-        if (looksLikeLiveEdgeButton(previous)) return previous;
-        return findPillAnchorElement();
-    }
-
-    function syncExistingSkipPill() {
-        const pill = getSkipPillElement();
-        if (!pill) {
-            ensureSkipPillInjected();
-            return;
-        }
-
-        const anchorEl = findAnchorElementForPill(pill);
-        if (!anchorEl) {
-            pill.remove();
-            skipPillEl = null;
-            skipValueEl = null;
-            skipPillAnchorEl = null;
-            return;
-        }
-
-        if (!mountPillNearAnchor(pill, anchorEl)) {
-            pill.remove();
-            skipPillEl = null;
-            skipValueEl = null;
-            skipPillAnchorEl = null;
-            return;
-        }
-
-        showSkipPill(pill);
-    }
-
-    function runSkipPillSync() {
-        skipSyncRafId = null;
-        ensureLiveFastForwardButtonInjected();
-        syncExistingSkipPill();
-    }
-
-    function scheduleSkipPillSync({ delayed = false } = {}) {
-        if (skipSyncRafId === null) {
-            skipSyncRafId = requestAnimationFrame(runSkipPillSync);
-        }
-
-        if (!delayed) return;
-
+    function syncPlaybackControls() {
+        if (!runtimeInstalled || stopIfContextLost() || !isPlaybackRoute()) return;
+        const video = getMainVideoElement();
+        ensureLiveResumeGuardAttached(video);
+        const container = isLiveRoute() || isPillEnabled() ? findLeftButtonsContainer(video) : null;
+        ensureLiveFastForwardButtonInjected(container, video);
+        const anchor = container || (!isLiveRoute() && isPillEnabled() && (findVodTimeElement() || findTimeElement()));
+        ensureSkipPillInjected(anchor);
         if (delayedSkipSyncTimer) clearTimeout(delayedSkipSyncTimer);
-        delayedSkipSyncTimer = setTimeout(() => {
-            delayedSkipSyncTimer = null;
-            scheduleSkipPillSync();
-        }, SKIP_VISIBILITY_RESYNC_DELAY_MS);
+        delayedSkipSyncTimer = null;
+        // A fallback control can still be mid-transition. Recheck its opacity without scanning the document again.
+        const reference = container ? findLiveButtonBoxReference(container) : anchor;
+        if (reference && (!container || !inheritsNativeFade(reference))) {
+            delayedSkipSyncTimer = setTimeout(() => {
+                delayedSkipSyncTimer = null;
+                if (!reference.isConnected) return;
+                if (skipPillEl?.isConnected) syncStandalonePillVisibility(skipPillEl, reference);
+                if (liveFastForwardButtonEl?.isConnected)
+                    syncStandalonePillVisibility(liveFastForwardButtonEl, reference);
+            }, SKIP_VISIBILITY_RESYNC_DELAY_MS);
+        }
     }
 
-    function ensureSkipPillInjected() {
-        if (!isPillEnabled()) {
+    function ensureSkipPillInjected(anchorEl) {
+        if (!isPillEnabled() || !anchorEl) {
             removeSkipPill();
             return;
         }
-
-        const anchorEl = findPillAnchorElement();
-        const existing = getSkipPillElement();
-
-        if (!anchorEl) {
-            if (existing) {
-                existing.remove();
-                skipPillEl = null;
-                skipValueEl = null;
-                skipPillAnchorEl = null;
-            }
-            return;
-        }
-
         injectSkipStyleOnce();
         installSkipPillGlobalHandlers();
-
-        const pill = existing || createSkipPill();
-
+        const pill = skipPillEl || createSkipPill();
         if (!mountPillNearAnchor(pill, anchorEl)) return;
-
         updateSkipPill();
-        showSkipPill(pill);
+        pill.style.display = "";
+        if (!anchorEl.matches(LIVE_LEFT_BUTTONS_SELECTOR)) syncStandalonePillVisibility(pill, anchorEl);
     }
 
-    function ensureLiveFastForwardButtonInjected() {
-        if (!isLiveFastForwardButtonEnabled()) {
+    function ensureLiveFastForwardButtonInjected(container, video) {
+        if (!isLiveFastForwardButtonEnabled() || !container || findExternalLiveFastForwardButton(container)) {
             removeLiveFastForwardButton();
             return;
         }
-
-        const container = findLeftButtonsContainer();
-        const existing = getLiveFastForwardButtonElement();
-        if (!container) {
-            if (existing) removeLiveFastForwardButton();
-            return;
-        }
-
-        if (findExternalLiveFastForwardButton(container)) {
-            if (existing) removeLiveFastForwardButton();
-            return;
-        }
-
         injectSkipStyleOnce();
-
-        const button = existing || createLiveFastForwardButton();
-        ensureLiveFastForwardButtonClickHandler(button);
+        const button = liveFastForwardButtonEl || createLiveFastForwardButton();
         if (!mountLiveFastForwardButton(button, container)) return;
-        syncLiveFastForwardButtonState(button);
+        syncLiveFastForwardButtonLabels(button);
+        watchLiveEdge(video);
+        syncLiveFastForwardButtonState(button, video);
+    }
+
+    function removePlaybackControl(control, id) {
+        if (!control) return;
+        control.remove();
+        // OFF나 경로 이탈이 다음 동기화보다 빠르면 새 조작부에 복제본만 남아 있을 수 있어요.
+        for (const copy of document.querySelectorAll(`#${id}`)) {
+            if (!(copy instanceof HTMLButtonElement) || copy.closest("[data-bcvm]")) continue;
+            if (
+                copy.parentElement?.matches(LIVE_LEFT_BUTTONS_SELECTOR) ||
+                (id === SKIP_PILL_ID && copy.previousElementSibling?.matches(TIME_SELECTOR))
+            ) {
+                copy.remove();
+            }
+        }
     }
 
     function removeSkipPill() {
         uninstallSkipPillGlobalHandlers();
-        const pill = getSkipPillElement();
-        if (pill) pill.remove();
+        skipPillEl?.removeEventListener("keydown", handleSkipPillKeyDown);
+        removePlaybackControl(skipPillEl, SKIP_PILL_ID);
         skipPillEl = null;
         skipValueEl = null;
-        skipPillAnchorEl = null;
     }
 
     function removeLiveFastForwardButton() {
-        const button = getLiveFastForwardButtonElement();
-        if (button) button.remove();
+        watchLiveEdge(null);
+        liveFastForwardButtonEl?.removeEventListener("click", handleLiveFastForwardClick, true);
+        removePlaybackControl(liveFastForwardButtonEl, LIVE_FAST_FORWARD_BUTTON_ID);
         liveFastForwardButtonEl = null;
     }
 
     function handlePageChange() {
+        if (stopIfContextLost()) return;
         if (location.href === lastUrl) return;
         lastUrl = location.href;
-        skipPillAnchorEl = null;
+        clearRuntimeTimers();
+        watchLiveEdge(null);
         clearUserSeekGestureIntent();
         clearLiveTimeShiftState();
         cancelResumeRestore({ clearSnapshot: true });
-        if (pageChangeTimer) {
-            clearTimeout(pageChangeTimer);
-            pageChangeTimer = null;
-        }
 
         if (!isPlaybackRoute()) {
             removeSkipPill();
@@ -1808,10 +1719,7 @@
 
         pageChangeTimer = setTimeout(() => {
             pageChangeTimer = null;
-            ensureLiveResumeGuardAttached();
-            ensureLiveFastForwardButtonInjected();
-            ensureSkipPillInjected();
-            scheduleSkipPillSync({ delayed: true });
+            syncPlaybackControls();
         }, 500);
     }
 
@@ -1823,14 +1731,25 @@
             mutation.target.closest(`#${SKIP_PILL_ID}, #${LIVE_FAST_FORWARD_BUTTON_ID}`)
         )
             return false;
-        if (
-            mutation.type === "attributes" &&
-            mutation.target instanceof HTMLElement &&
-            mutation.target.closest(LIVE_LEFT_BUTTONS_SELECTOR)
-        ) {
-            return true;
+        const target = mutation.target;
+        if (target instanceof Element && target.closest(LIVE_LEFT_BUTTONS_SELECTOR)) {
+            if (mutation.type === "attributes" || mutation.removedNodes.length) return true;
+            // Our own insertion is already fully initialized.
+            return Array.from(mutation.addedNodes).some(
+                (node) => node instanceof Element && node !== skipPillEl && node !== liveFastForwardButtonEl
+            );
         }
-        if (mutationMatchesSelector(mutation, BUTTON_SELECTOR)) return true;
+        if (mutation.type === "attributes") {
+            if (target.matches(RELEVANT_DOM_SELECTOR)) return true;
+            if (!["class", "style", "hidden", "aria-hidden"].includes(mutation.attributeName)) return false;
+            // The native player may have mounted inside a hidden wrapper before it becomes visible.
+            return (
+                target.contains(skipPillEl) ||
+                target.contains(liveFastForwardButtonEl) ||
+                (target.firstElementChild &&
+                    target.querySelector(`video, ${LIVE_LEFT_BUTTONS_SELECTOR}, ${TIME_SELECTOR}`))
+            );
+        }
         return mutationMatchesSelector(mutation, RELEVANT_DOM_SELECTOR);
     }
 
@@ -1841,7 +1760,7 @@
             onMutations(mutations) {
                 handlePageChange();
                 if (!isSkipEnabled() || !isPlaybackRoute()) return;
-                if (mutations.some(mutationCouldAffectExtension)) scheduleDomSync();
+                if (playerMutations(mutations).some(mutationCouldAffectExtension)) scheduleDomSync();
             },
             onBodyReady() {
                 refreshDomObserverConfig();
@@ -2085,10 +2004,7 @@
             clearTimeout(delayedSkipSyncTimer);
             delayedSkipSyncTimer = null;
         }
-        if (skipSyncRafId !== null) {
-            cancelAnimationFrame(skipSyncRafId);
-            skipSyncRafId = null;
-        }
+        scheduleDomSync.cancel();
         if (startupSyncTimer) {
             clearTimeout(startupSyncTimer);
             startupSyncTimer = 0;
@@ -2104,16 +2020,11 @@
             removePageChangeDetection = startPageChangeDetection(handlePageChange);
         }
         startDomObserver();
-        ensureLiveResumeGuardAttached();
-        ensureLiveFastForwardButtonInjected();
-        if (isPillEnabled()) {
-            ensureSkipPillInjected();
-            scheduleSkipPillSync({ delayed: true });
-        }
+        syncPlaybackControls();
+        if (!isPlaybackRoute()) return;
         startupSyncTimer = setTimeout(() => {
             startupSyncTimer = 0;
-            ensureLiveFastForwardButtonInjected();
-            if (isPillEnabled()) ensureSkipPillInjected();
+            syncPlaybackControls();
         }, 800);
     }
 
@@ -2143,27 +2054,25 @@
     }
 
     function applyOptions(options) {
+        const previous = featureOptions;
         featureOptions = options;
         syncSkipSecondsFromOptions(options);
         if (!isSkipEnabled()) {
-            teardownRuntime();
+            if (runtimeInstalled) teardownRuntime();
             return;
         }
-        installRuntime();
-        ensureLiveResumeGuardAttached();
-        ensureLiveFastForwardButtonInjected();
-        refreshDomObserverConfig();
-        if (!isPlaybackRoute()) {
-            removeSkipPill();
-            removeLiveFastForwardButton();
+        if (!runtimeInstalled) {
+            installRuntime();
             return;
         }
-        if (isPillEnabled()) {
-            ensureSkipPillInjected();
+        if (
+            previous.skipPillEnabled !== options.skipPillEnabled ||
+            previous.skipLivePillEnabled !== options.skipLivePillEnabled ||
+            previous.skipLivePauseResumeEnabled !== options.skipLivePauseResumeEnabled
+        ) {
+            syncPlaybackControls();
+        } else if (previous.skipSeconds !== options.skipSeconds) {
             updateSkipPill();
-            scheduleSkipPillSync({ delayed: true });
-        } else {
-            removeSkipPill();
         }
     }
 

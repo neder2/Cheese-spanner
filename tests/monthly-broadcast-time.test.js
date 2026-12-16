@@ -256,6 +256,158 @@ test("monthly broadcast coverage excludes the ending midnight and future dates",
     assert.equal(month.broadcastDayCount, 2);
 });
 
+test("calendar Escape dismisses focus and hover previews and returns focus from the previous month button", (t) => {
+    const f = fixture();
+    t.after(() => {
+        f.hooks.removeWidget();
+        f.dom.window.close();
+    });
+    const widget = mount(f);
+    const calendar = widget.querySelector(".bcmb-calendar");
+    const previous = widget.querySelector('[data-bcmb-nav="-1"]');
+    const key = (target, name) =>
+        target.dispatchEvent(new f.window.KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true }));
+    function check(open) {
+        assert.equal(widget.getAttribute("aria-expanded"), String(open));
+        assert.equal(calendar.getAttribute("aria-hidden"), String(!open));
+        assert.equal(calendar.hidden, !open);
+    }
+    check(false);
+    widget.focus();
+    check(true);
+    key(widget, "Enter");
+    check(true);
+    widget.dispatchEvent(new f.window.Event("mouseenter"));
+    previous.focus();
+    key(previous, "Escape");
+    assert.equal(f.window.document.activeElement, widget);
+    check(false);
+    widget.dispatchEvent(new f.window.Event("mouseleave"));
+    check(false);
+    key(widget, " ");
+    check(true);
+    key(widget, "Escape");
+    check(false);
+    widget.blur();
+    widget.dispatchEvent(new f.window.Event("mouseenter"));
+    check(true);
+    widget.dispatchEvent(new f.window.Event("mouseleave"));
+    check(false);
+});
+
+test("leaving a preview resets only a selected past month and never starts an initial lookup", async (t) => {
+    const f = fixture();
+    t.after(() => {
+        f.hooks.removeWidget();
+        f.dom.window.close();
+    });
+    const widget = mount(f);
+    const calendar = widget.querySelector(".bcmb-calendar");
+    const hover = (type) => widget.dispatchEvent(new f.window.Event(type));
+    hover("mouseenter");
+    hover("mouseleave");
+    await flush();
+    assert.equal(f.calls.length, 0);
+    assert.equal(f.hooks.getSelectedCalendarMonth(widget), null);
+
+    f.hooks.setSelectedCalendarMonth(widget, 2026, 7);
+    f.hooks.cacheMonthInfo(CHANNEL, f.hooks.getKstMonthInfo());
+    f.hooks.cacheMonthInfo(CHANNEL, f.hooks.getKstMonthInfo(NOW, 2026, 6));
+    for (const focus of [false, true]) {
+        hover("mouseenter");
+        if (focus) widget.focus();
+        const previous = widget.querySelector('[data-bcmb-nav="-1"]');
+        previous.click();
+        previous.dispatchEvent(
+            new f.window.MouseEvent("mouseout", { bubbles: true, relatedTarget: f.window.document.body })
+        );
+        hover("mouseleave");
+        if (focus) {
+            assert.equal(calendar.hidden, false);
+            assert.equal(widget.dataset.calendarMonth, "6");
+            widget.blur();
+        }
+        assert.equal(calendar.hidden, true);
+        assert.equal(widget.dataset.calendarMonth, "7");
+    }
+    assert.equal(f.calls.length, 0);
+});
+
+function pendingCalendarFixture() {
+    return fixture({
+        fetchJson: (_url, { signal }) =>
+            new Promise((_resolve, reject) => {
+                signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), {
+                    once: true,
+                });
+            }),
+    });
+}
+
+test("closing a calendar preview cancels a pending past month and restores the current summary", async (t) => {
+    const f = pendingCalendarFixture();
+    t.after(() => {
+        f.hooks.removeWidget();
+        f.dom.window.close();
+    });
+    const widget = mount(f);
+    const calendar = widget.querySelector(".bcmb-calendar");
+    const previous = widget.querySelector('[data-bcmb-nav="-1"]');
+    f.hooks.setSelectedCalendarMonth(widget, 2026, 7);
+    f.hooks.cacheMonthInfo(CHANNEL, f.hooks.getKstMonthInfo());
+    widget.dispatchEvent(new f.window.Event("mouseenter"));
+    previous.click();
+    await flush();
+    assert.equal(calendar.dataset.loading, "1");
+    assert.notEqual(widget.dataset.open, "1");
+    f.window.document.body.click();
+    await flush();
+    assert.ok(calendar.hidden);
+    assert.equal(f.calls[0].signal.aborted, true);
+    assert.equal(f.hooks.calendarLoadingTokens.has(CHANNEL), false);
+    assert.equal(widget.querySelector(".bcmb-calendar-month").textContent, "2026.07");
+    assert.match(widget.querySelector(".bcmb-label").textContent, /^7월/);
+});
+
+test("calendar navigation keeps Escape available when loading or returning to the current month", async (t) => {
+    const f = fixture();
+    t.after(() => {
+        f.hooks.removeWidget();
+        f.dom.window.close();
+    });
+    const widget = mount(f);
+    const calendar = widget.querySelector(".bcmb-calendar");
+    const previous = widget.querySelector('[data-bcmb-nav="-1"]');
+    const next = widget.querySelector('[data-bcmb-nav="1"]');
+    const escape = () =>
+        f.window.document.activeElement.dispatchEvent(
+            new f.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })
+        );
+    f.hooks.setSelectedCalendarMonth(widget, 2026, 7);
+    f.hooks.cacheMonthInfo(CHANNEL, f.hooks.getKstMonthInfo());
+    widget.focus();
+    previous.focus();
+    previous.click();
+    assert.ok(previous.disabled);
+    assert.ok(f.window.document.activeElement === widget);
+    escape();
+    await flush();
+    assert.ok(calendar.hidden);
+    assert.equal(widget.dataset.calendarMonth, "7");
+
+    f.hooks.cacheMonthInfo(CHANNEL, f.hooks.getKstMonthInfo(NOW, 2026, 6));
+    widget.click();
+    previous.focus();
+    previous.click();
+    assert.ok(f.window.document.activeElement === previous, "enabled navigation keeps its focus");
+    next.focus();
+    next.click();
+    assert.ok(next.disabled);
+    assert.ok(f.window.document.activeElement === widget);
+    escape();
+    assert.ok(calendar.hidden);
+});
+
 test("calendar navigation keys keep the calendar open and allow native button activation", async (t) => {
     const f = fixture();
     t.after(() => {
@@ -495,14 +647,7 @@ for (const resource of ["page", "detail"]) {
 }
 
 test("monthly closing a pending past month restores the cached current month and cancels unused work", async () => {
-    const f = fixture({
-        fetchJson: (_url, { signal }) =>
-            new Promise((_resolve, reject) => {
-                signal.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), {
-                    once: true,
-                });
-            }),
-    });
+    const f = pendingCalendarFixture();
     try {
         const widget = mount(f);
         f.hooks.setSelectedCalendarMonth(widget, 2026, 7);

@@ -2,7 +2,7 @@
  * shared/vodLiveResumeModel.js — 로컬 라이브 시청 기록과 다시보기 시간축을 대조해
  *   생방송 시청이 끊긴 지점(재생바 핀 좌표)을 계산하는 순수 모델.
  *
- * 실행 컨텍스트: isolated world 콘텐츠 스크립트 및 Node 단위 테스트.
+ * 실행 컨텍스트: 서비스 워커, isolated world 콘텐츠 스크립트 및 Node 단위 테스트.
  *   DOM, chrome API, 네트워크 요청을 다루지 않고 CheeseSpanner.utils의 날짜·구간 정규화만 사용한다.
  * 공개 API: globalThis.CheeseSpanner.vodLiveResumeModel.
  */
@@ -19,6 +19,7 @@
         parseChzzkDate,
         pickString,
         pickVideoStartDateText,
+        watchHistoryStorage,
     } = root.utils || {};
 
     const SAME_BROADCAST_OPEN_TOLERANCE_MS = 60 * 1000;
@@ -40,6 +41,11 @@
         return Number.isFinite(parsed) && parsed >= 0 ? parsed : NaN;
     }
 
+    function normalizeHistoryChannel(value) {
+        const id = typeof normalizeChzzkChannelId === "function" ? normalizeChzzkChannelId(value) : value;
+        return watchHistoryStorage.channelKey(id);
+    }
+
     function getDetailChannelId(detail) {
         const raw = pickString(
             detail?.channelId,
@@ -47,7 +53,7 @@
             detail?.channel?.id,
             detail?.channel?.channelNo
         );
-        return typeof normalizeChzzkChannelId === "function" ? normalizeChzzkChannelId(raw) : raw;
+        return normalizeHistoryChannel(raw);
     }
 
     function getDetailLiveId(detail) {
@@ -78,7 +84,7 @@
         return true;
     }
 
-    function getEntryLastCutoff(entry) {
+    function getEntryLastCutoff(entry, { normalized = false } = {}) {
         if (!entry || typeof entry !== "object") return null;
 
         let latestRangeEndMs = 0;
@@ -89,13 +95,12 @@
                 if (!session || typeof session !== "object") continue;
                 const leftAt = Math.round(toPositiveFiniteNumber(session.leftAt || session.lastWatchedAt) || 0);
                 const watchedSeconds = toNonNegativeFiniteNumber(session.watchedSeconds) || 0;
-                const ranges =
-                    typeof normalizeSessionWatchRanges === "function"
-                        ? normalizeSessionWatchRanges(session, { now: Math.max(Date.now(), leftAt) })
-                        : [];
-                for (const range of ranges) {
-                    if (range.endAt > latestRangeEndMs) latestRangeEndMs = range.endAt;
-                }
+                // 워커가 보관한 구간은 이미 시각순으로 합쳐져 있다. 옛 local 형식은 여기서 검증한다.
+                const ranges = normalized
+                    ? session.watchedRanges
+                    : normalizeSessionWatchRanges?.(session, { now: Math.max(Date.now(), leftAt) });
+                const endAt = ranges?.at(-1)?.endAt;
+                if (endAt > latestRangeEndMs) latestRangeEndMs = endAt;
                 if (watchedSeconds > 0 && leftAt > latestSessionLeftMs) {
                     latestSessionLeftMs = leftAt;
                 }
@@ -130,7 +135,8 @@
         return null;
     }
 
-    function extractHistoryEntries(rawHistory) {
+    function extractHistoryEntries(rawHistory, { onlyChannel, matches } = {}) {
+        onlyChannel = watchHistoryStorage.channelKey(onlyChannel);
         const source = rawHistory && typeof rawHistory === "object" ? rawHistory : {};
         const rawEntries = Array.isArray(source.entries)
             ? source.entries
@@ -142,28 +148,25 @@
         for (const row of rawEntries) {
             if (!row || typeof row !== "object") continue;
             const id = pickString(row.id);
-            const rawChannelId = pickString(row.channelId);
-            const channelId =
-                typeof normalizeChzzkChannelId === "function" ? normalizeChzzkChannelId(rawChannelId) : rawChannelId;
-            if (!id || !channelId) continue;
-
-            const cutoff = getEntryLastCutoff(row);
-            if (!cutoff) continue;
+            const channelId = normalizeHistoryChannel(pickString(row.channelId));
+            if (!id || !channelId || (onlyChannel && channelId !== onlyChannel)) continue;
 
             const rawReplayNo = pickString(row.replayVideoNo, row.videoNo, row.videoId);
             const replayVideoNo =
                 typeof normalizeChzzkVideoNo === "function" ? normalizeChzzkVideoNo(rawReplayNo) : rawReplayNo;
             const liveOpenMs = parseChzzkDate(row.liveOpenDate)?.getTime();
 
-            entries.push({
+            const entry = {
                 id,
                 channelId,
                 liveId: pickString(row.liveId),
                 replayVideoNo,
                 liveOpenMs: Number.isFinite(liveOpenMs) ? liveOpenMs : NaN,
-                cutoffMs: cutoff.cutoffMs,
-                hasExactRanges: cutoff.hasExactRanges,
-            });
+            };
+            // 다른 방송의 세션과 구간은 핀 위치에 영향을 주지 않는다.
+            if (matches && !matches(entry)) continue;
+            const cutoff = source.view === "vod" ? row.vodCutoff : getEntryLastCutoff(row);
+            if (cutoff) entries.push({ ...entry, ...cutoff });
         }
         return entries;
     }
@@ -219,10 +222,11 @@
         }
 
         const linkedVideoNos = Array.isArray(startInfo.linkedVideoNos) ? startInfo.linkedVideoNos : [];
-        const entries = extractHistoryEntries(rawHistory);
-        const matches = entries.filter((entry) =>
-            isMatchingHistoryEntry(entry, normalizedVideoNo, detail, { originalStartMs, linkedVideoNos })
-        );
+        const matches = extractHistoryEntries(rawHistory, {
+            onlyChannel: getDetailChannelId(detail),
+            matches: (entry) =>
+                isMatchingHistoryEntry(entry, normalizedVideoNo, detail, { originalStartMs, linkedVideoNos }),
+        });
         if (!matches.length) return null;
 
         // If the same broadcast has multiple matching local records (e.g. provisional + live),
@@ -272,6 +276,8 @@
         LEAD_IN_SECONDS,
         ALREADY_PASSED_MARGIN_SECONDS,
         REACH_CONSUME_MARGIN_SECONDS,
+        getEntryLastCutoff,
+        getDetailChannelId,
         isDetailEligibleForLiveResume,
         extractHistoryEntries,
         computeLiveResumePin,

@@ -183,6 +183,114 @@ test("clip search changes its result set when the native period or order changes
     assert.equal(requests.length, 2, "unrecognized scope searches only the native cards");
 });
 
+test("CSS background clips render matches beyond the native page and follow the period", async (t) => {
+    const f = createFixture(t, {
+        cards: 4,
+        options: QUIET,
+        url: "https://chzzk.naver.com/category/ETC/talk/clips",
+        categoryPage(url) {
+            const day = url.searchParams.get("filterType") === "WITHIN_ONE_DAY";
+            const data = Array.from({ length: 5 }, (_, i) => ({
+                clipUID: "clip" + i,
+                clipTitle: "클립 " + i,
+                ownerChannelId: channelId(i),
+                ownerChannel: { channelName: "소유자 " + i },
+                thumbnailImageUrl: "https://video-phinf.pstatic.net/clip-" + i + ".jpg",
+                readCount: i === 4 && day ? 345 : 2300,
+            }));
+            return { content: { data, page: { next: null } } };
+        },
+    });
+    for (const [i, card] of [...f.document.querySelectorAll("#grid .card")].entries()) {
+        const link = card.querySelector("a.thumb");
+        link.href = "/clips/clip" + i;
+        link.innerHTML = `<div class="_container_example" style="background-image:url(https://video-phinf.pstatic.net/clip-${i}.jpg)">
+          <div class="_wrapper_"><strong class="_title_example">클립 ${i}</strong>
+          <span class="_information_native">소유자 ${i}</span>
+          <span class="_information_native _-play_native"><svg></svg><span class="blind">재생 수</span>2,300</span></div></div>`;
+        card.replaceChildren(link);
+    }
+    selectCategoryScope(f, ["WITHIN_ONE_DAY", "POPULAR"]);
+    await f.apply();
+    const panel = menu(f);
+    panel.querySelector('[data-filter-kind="views"][data-filter-mode="max"]').click();
+    panel.querySelector('[data-filter-kind="views"][data-filter-value="500"]').click();
+    for (const period of ["WITHIN_ONE_DAY", "WITHIN_SEVEN_DAYS", "WITHIN_ONE_DAY"]) {
+        selectCategoryScope(f, [period, "POPULAR"]);
+        await f.apply();
+        const injected = f.document.querySelector('#grid [data-bcgt-injected] a[href="/clips/clip4"]');
+        if (period === "WITHIN_SEVEN_DAYS") {
+            assert.equal(injected, null);
+            continue;
+        }
+        assert.ok(injected);
+        assert.equal(injected.querySelector("strong").textContent, "클립 4");
+        assert.equal(injected.querySelector("._information_native").textContent, "소유자 4");
+        assert.equal(injected.querySelector("._-play_native").textContent, "재생 수345");
+        assert.ok(injected.querySelector("svg"));
+        assert.match(injected.firstElementChild.style.backgroundImage, /clip-4\.jpg/);
+        assert.equal(f.document.querySelectorAll("#grid [data-bcgt-injected]").length, 1);
+        assert.equal(f.document.querySelector(".bcgt-status").textContent, "확인한 5개 중 1개");
+    }
+});
+
+test("injected videos use the current view count, date and live badge with either native information layout", async (t) => {
+    for (const withViews of [false, true]) {
+        const data = Array.from({ length: 6 }, (_, i) => ({
+            videoNo: 101 + i,
+            videoTitle: "영상 " + i,
+            videoType: i === 5 ? "UPLOAD" : "REPLAY",
+            channel: { channelId: channelId(i), channelName: "채널 " + i },
+            thumbnailImageUrl: "https://video-phinf.pstatic.net/video-" + i + ".jpg",
+            duration: i === 5 ? null : 6789,
+            readCount: i >= 4 ? 12030 : 3,
+            livePv: i === 4 ? 191781 : i === 5 ? null : 2904,
+            publishDate: i === 4 ? "2026-10-15 14:00:00" : i === 5 ? "" : "2026-10-17 20:56:00",
+        }));
+        const f = createFixture(t, {
+            cards: 4,
+            options: QUIET,
+            url: "https://chzzk.naver.com/category/ETC/talk/videos",
+            categoryPage: () => ({ content: { data, page: { next: null } } }),
+        });
+        for (const [i, card] of [...f.document.querySelectorAll("#grid .card")].entries()) {
+            const cover = card.querySelector(".thumb");
+            cover.href = card.querySelector("a.title").href = "/video/" + data[i].videoNo;
+            cover.insertAdjacentHTML(
+                "beforeend",
+                '<div class="_badge_native"><em>다시보기</em><span>2.9천회 시청된 라이브</span></div><span class="_time_native">03:20:59</span><span class="blind">채널 0동영상 엔드로 이동</span>'
+            );
+            card.querySelector(".channel").innerHTML =
+                '<span class="_ellipsis_native"><span class="_text_native">원본 이름</span></span><span class="blind">스트리머 채널로 이동</span>';
+            if (!withViews) card.querySelector("._badge_native").replaceChildren();
+            card.insertAdjacentHTML(
+                "beforeend",
+                `<div class="_information_native">${withViews ? '<span class="_item_native">조회수 3회</span>' : ""}<span class="_item_native">4분 전</span></div>`
+            );
+        }
+        await f.apply();
+        const panel = menu(f);
+        panel.querySelector('[data-filter-kind="views"][data-filter-mode="min"]').click();
+        panel.querySelector('[data-filter-kind="views"][data-filter-value="1000"]').click();
+        await f.apply();
+        const added = (id) =>
+            f.document.querySelector(`#grid [data-bcgt-injected] a[href="/video/${id}"]`).closest("[data-bcgt-card]");
+        assert.deepEqual(
+            [...added(105).querySelectorAll("._item_native")].map((n) => n.textContent),
+            ["조회수 12,030회", "26.10.15"]
+        );
+        assert.match(added(105).textContent, /19\.1만회 시청된 라이브/);
+        assert.equal(added(105).querySelector("._badge_native em")?.textContent, "다시보기");
+        assert.equal(added(105).querySelector("._ellipsis_native ._text_native")?.textContent, "채널 4");
+        assert.match(added(105).querySelector(".channel .blind")?.textContent, /채널로 이동/);
+        assert.equal(added(106).querySelector("._time_native"), null);
+        assert.equal(added(105).querySelector(".thumb .blind").textContent, "채널 4동영상 엔드로 이동");
+        assert.doesNotMatch(added(106).textContent, /다시보기|시청된 라이브|03:20:59|4분 전/);
+        assert.equal(added(106).querySelector("._information_native").textContent, "조회수 12,030회");
+        assert.match(f.document.querySelector("#card-0").textContent, /4분 전/);
+    }
+});
+
 test("drops campaign search uses the selected drops endpoint and excludes other campaigns and non-drops", async (t) => {
     const requests = [];
     const f = createFixture(t, {

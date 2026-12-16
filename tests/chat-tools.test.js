@@ -108,19 +108,27 @@ function evalRepoScript(dom, ...parts) {
     dom.window.eval(readRepoFile(...parts));
 }
 
-function loadChatTools(dom, { onParse } = {}) {
+function loadChatTools(dom, { onParse, onVisibleText } = {}) {
     evalRepoScript(dom, "shared", "settings.js");
     evalRepoScript(dom, "shared", "data.js");
     evalRepoScript(dom, "content.js");
     evalRepoScript(dom, "shared", "uiTheme.js");
     evalRepoScript(dom, "features", "chatTools", "parser.js");
-    if (onParse) {
+    if (onParse || onVisibleText) {
         const namespace = dom.window.CheeseSpanner.chatTools;
         const parser = namespace.parser;
         namespace.parser = {
             ...parser,
+            hasVisibleText(element, context) {
+                onVisibleText?.(element);
+                return parser.hasVisibleText(element, context);
+            },
+            getVisibleText(element, context) {
+                onVisibleText?.(element);
+                return parser.getVisibleText(element, context);
+            },
             parseChatRow(row) {
-                onParse(row);
+                onParse?.(row);
                 return parser.parseChatRow(row);
             },
         };
@@ -702,6 +710,104 @@ function collectedTexts(document) {
     return moderatorRows(document).map((row) => row.querySelector(".bcct-moderator-row__text")?.textContent);
 }
 
+test("immediate chat reads discover a newly added row once and reconsider the same node on later mutations", async (t) => {
+    const { dom } = createPageDom("", { chatKeywordFilterEnabled: true, chatKeywordFilterWords: "보류" });
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    const list = document.querySelector(".chat-list");
+    loadChatTools(dom);
+    await waitForCondition(() => document.querySelector(".bcct-moderator-trigger"));
+    // 초기화 때 이미 예약된 작업까지 마친 뒤 새 행의 예약만 포착한다.
+    await new Promise((resolve) => dom.window.requestAnimationFrame(() => dom.window.requestAnimationFrame(resolve)));
+    // 즉시 판정만 확인한다. 프레임 때는 직전 행의 데이터를 다시 신뢰할 수 없다.
+    const frames = [];
+    dom.window.requestAnimationFrame = (fn) => frames.push(fn);
+    const template = document.createElement("div");
+    template.innerHTML = realChzzkChatRow({ chatId: "first", nickname: "사용자", text: "보류" });
+    const row = template.firstElementChild;
+    const matches = row.matches.bind(row);
+    const closest = row.closest.bind(row);
+    let searches = 0;
+    let lookups = 0;
+    row.matches = (selector) => {
+        if (selector.includes("[data-chat-id]")) searches++;
+        return matches(selector);
+    };
+    row.closest = (selector) => {
+        if (selector.includes("[data-chat-id]")) lookups++;
+        return closest(selector);
+    };
+    list.append(row);
+    await Promise.resolve();
+    assert.equal(row.getAttribute("data-bcct-keyword-filtered"), "1");
+    assert.equal(searches, 1);
+    lookups = 0;
+    row.classList.add("animated");
+    row.style.opacity = "0.9";
+    row.title = "수정";
+    await Promise.resolve();
+    assert.equal(lookups, 1);
+    assert.equal(row.getAttribute("data-bcct-keyword-filtered"), "1");
+    row.dataset.chatId = "second";
+    row.querySelector('[class*="_text_"]').textContent = "두 번째 본문";
+    await Promise.resolve();
+    assert.equal(row.hasAttribute("data-bcct-keyword-filtered"), false);
+    row.querySelector('[class*="_text_"]').textContent = "보류";
+    await Promise.resolve();
+    assert.equal(row.getAttribute("data-bcct-keyword-filtered"), "1");
+    // 직전 실행 시각에 따라 제한 타이머 뒤의 프레임으로 합쳐질 수 있다.
+    await waitForCondition(() => frames.length > 0);
+    assert.equal(frames.length, 1);
+});
+
+test("a suspended animation frame retains only chat rows still in the log without losing detached notices", async (t) => {
+    const { dom } = createPageDom("");
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    const list = document.querySelector(".chat-list");
+    // Observe the controller's long-lived sets, not the temporary sets created by individual mutations.
+    const queues = [];
+    const NativeSet = dom.window.Set;
+    dom.window.Set = class extends NativeSet {
+        constructor(...args) {
+            super(...args);
+            queues.push(this);
+        }
+    };
+    loadChatTools(dom);
+    dom.window.Set = NativeSet;
+    await waitForCondition(() => document.querySelector(".bcct-moderator-trigger"));
+    const frames = [];
+    const raf = dom.window.requestAnimationFrame;
+    dom.window.requestAnimationFrame = (fn) => frames.push(fn);
+    const movable = document.createElement("section");
+    list.append(movable);
+    movable.innerHTML = managerChat("운영자", "이동한 공지", "moved");
+    await Promise.resolve();
+    const movingRow = movable.firstElementChild;
+    list.append(movingRow);
+    movable.remove();
+    for (let i = 0; i < 10; i++) {
+        const wrapper = document.createElement("div");
+        wrapper.innerHTML = realChzzkChatRow({ chatId: "viewer-" + i, nickname: "일반", text: "일반 채팅" });
+        if (i === 0) wrapper.insertAdjacentHTML("beforeend", managerChat("운영자", "사라진 공지", "removed"));
+        list.append(wrapper);
+        await Promise.resolve();
+        wrapper.remove();
+        await Promise.resolve();
+    }
+    const retainedRows = queues.flatMap((queue) => [...queue]).filter((node) => node instanceof dom.window.Element);
+    assert.equal(
+        retainedRows.some((node) => !list.contains(node)),
+        false
+    );
+    assert.ok(retainedRows.some((node) => movingRow.contains(node)));
+    dom.window.requestAnimationFrame = raf;
+    for (const frame of frames) raf(frame);
+    await waitForCondition(() => collectedTexts(document).length === 2);
+    assert.deepEqual(collectedTexts(document).sort(), ["사라진 공지", "이동한 공지"]);
+});
+
 test("a live entry waits for its chat list while the previous channel's community cards are still mounted", async (t) => {
     const { dom } = createPageDom(managerChat("현재 운영자", "현재 방송 안내", "live-message"));
     t.after(() => closeChatToolsDom(dom));
@@ -931,6 +1037,23 @@ test("a connected chat list moved out of the native aside cannot contribute mess
     assert.deepEqual(collectedTexts(document), ["첫 공지", "올바른 목록의 공지"]);
 });
 
+test("a log that leaves the chat aside also releases its blind reveal and restores the native notice", async (t) => {
+    const { dom } = createPageDom(
+        '<div class="chat-row" data-chat-id="removed"><span class="nickname">viewer</span>' +
+            '<span class="message">블라인드 처리된 메시지입니다.</span><span class="original-text" hidden>표본 원문</span></div>'
+    );
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    const log = document.querySelector(".chat-list");
+    loadChatTools(dom);
+    await waitForCondition(() => document.querySelector(".bcct-moderator-trigger"));
+    assert.equal(log.querySelector(".bcct-blind-reveal")?.textContent, "표본 원문");
+    document.body.append(log);
+    await waitForCondition(() => !log.querySelector(".bcct-blind-reveal"));
+    assert.equal(log.querySelector("[data-bcct-blind-masked], [data-bcct-blind-processed]"), null);
+    assert.equal(log.querySelector(".message").textContent, "블라인드 처리된 메시지입니다.");
+});
+
 test("observation switches to the preferred log while the previous list remains in a chat aside", async (t) => {
     for (const scenario of ["new-official-aside", "new-first-log"]) {
         await t.test(scenario, async (t) => {
@@ -1002,6 +1125,23 @@ test("an emptied id-less chat list refilled with the same backlog keeps one reco
     await new Promise((resolve) => setTimeout(resolve, 200));
     assert.deepEqual(collectedTexts(document), ["같은 공지", "같은 공지", "같은 공지"]);
     assert.equal(unreadCount(document), 3);
+});
+
+test("collection updates a late timestamp on an already collected row without duplicating it", async (t) => {
+    const { dom } = createPageDom(managerChat("관리자", "시작 안내", "late-time"), {
+        chatTimestampEnabled: true,
+        chatToolsShowBlindEnabled: false,
+    });
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    loadChatTools(dom);
+    await waitForCondition(() => moderatorRows(document).length === 1);
+    const time = () => moderatorRows(document)[0]?.querySelector(".bcct-moderator-row__time")?.textContent;
+    assert.equal(time(), undefined);
+    document.querySelector('.chat-list [class*="_chatting_message_"]').setAttribute("data-bcmt-time", "10:23");
+    await waitForCondition(() => time() === "10:23");
+    assert.deepEqual(collectedTexts(document), ["시작 안내"]);
+    assert.equal(unreadCount(document), 1);
 });
 
 test("an emptied id-less chat list does not merge a repeated notice whose message time differs", async (t) => {
@@ -2097,6 +2237,53 @@ test("standalone chat places collection on the left without reparenting zoom or 
     assert.equal(document.querySelector(".bcct-moderator-trigger").hasAttribute("data-bcct-popup"), false);
 });
 
+for (const popup of [false, true]) {
+    test(`idle ${popup ? "popup" : "live"} header replacements reconnect one working trigger and keep the open collection`, async (t) => {
+        const { dom, chrome } = createPageDom(activityChat("header-test"));
+        t.after(() => closeChatToolsDom(dom));
+        if (popup) dom.reconfigure({ url: `https://chzzk.naver.com/live/${"a".repeat(32)}/chat` });
+        const { document } = dom.window;
+        const header = document.querySelector(".chat-header");
+        const native = header.cloneNode(true);
+        loadChatTools(dom);
+        await waitForCondition(() => moderatorRows(document).length === 1);
+        const box = document.querySelector(".bcct-moderator-box");
+        const list = document.querySelector(".chat-list");
+        const row = moderatorRows(document)[0];
+        openModeratorPanel(document);
+        assert.equal(box.dataset.open, "1");
+
+        const replacement = native.cloneNode(true);
+        header.replaceWith(replacement);
+        await waitForCondition(() => replacement.querySelector(".bcct-moderator-trigger"));
+        replacement.replaceChildren(...native.cloneNode(true).childNodes);
+        await waitForCondition(() => replacement.querySelector(".bcct-moderator-trigger"));
+        assert.equal(document.querySelector(".chat-list"), list);
+        assert.equal(document.querySelector(".bcct-moderator-box"), box);
+        assert.equal(moderatorRows(document)[0], row);
+        assert.equal(document.querySelectorAll(".bcct-moderator-trigger").length, 1);
+        const trigger = replacement.querySelector(".bcct-moderator-trigger");
+        assert.equal(trigger.getAttribute("aria-expanded"), "true");
+        assert.equal(
+            popup ? trigger.parentElement : trigger.nextElementSibling,
+            popup ? replacement : replacement.querySelector(".chat-more")
+        );
+        trigger.click();
+        assert.equal(box.dataset.open, "0");
+
+        replacement.replaceWith(native);
+        await Promise.resolve();
+        for (const listener of chrome.testState.storageChangeListeners) {
+            listener({ chatToolsModeratorBoxEnabled: { newValue: false } }, "sync");
+        }
+        // A repair queued before OFF must not restore the trigger on the next 120 ms scan.
+        await new Promise((resolve) => setTimeout(resolve, 220));
+        assert.equal(document.querySelector(".bcct-moderator-trigger"), null);
+        assert.equal(document.querySelector(".bcct-moderator-box"), null);
+        assert.equal(native.querySelector(".chat-more").parentElement, native);
+    });
+}
+
 test("moderator trigger moves to a native chat header that mounts later", async (t) => {
     const { dom } = createPageDom("");
     t.after(() => closeChatToolsDom(dom));
@@ -2128,6 +2315,153 @@ test("moderator trigger moves to a native chat header that mounts later", async 
     const trigger = mountedHeader.querySelector(".bcct-moderator-trigger");
     const menuButton = mountedHeader.querySelector(".chat-more");
     assert.equal(trigger.nextElementSibling, menuButton);
+});
+
+test("a temporary header gap leaves native nickname buttons inside their messages", async (t) => {
+    const { dom } = createPageDom(managerChat("매니저", "채팅", "header-gap"));
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    const header = document.querySelector(".chat-header");
+    const next = header.cloneNode(true);
+    const author = document.querySelector(".chat-list button");
+    author.setAttribute("aria-label", "프로필 더보기");
+    const originalParent = author.parentElement;
+    loadChatTools(dom);
+    await waitForCondition(() => moderatorRows(document).length === 1);
+    header.remove();
+    await waitForCondition(() => document.querySelector(".bcct-moderator-trigger"));
+    assert.ok(author.parentElement === originalParent, "the original profile button must not become a header menu");
+    assert.equal(document.querySelector(".chat-list .bcct-moderator-trigger"), null);
+    document.querySelector("aside").prepend(next);
+    await waitForCondition(() => next.querySelector(".bcct-moderator-trigger"));
+    assert.equal(document.querySelectorAll(".bcct-moderator-trigger").length, 1);
+    assert.equal(moderatorRows(document).length, 1);
+});
+
+test("cloning the active chat header and then turning collection off leaves only native controls", async (t) => {
+    const { dom, chrome } = createPageDom("");
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    const header = document.querySelector(".chat-header");
+    loadChatTools(dom);
+    await waitForCondition(() => header.querySelector(".bcct-moderator-trigger"));
+    const copy = header.cloneNode(true);
+    header.replaceWith(copy);
+    for (const listener of chrome.testState.storageChangeListeners) {
+        listener({ chatToolsModeratorBoxEnabled: { newValue: false } }, "sync");
+    }
+    assert.equal(copy.querySelector(".bcct-moderator-trigger"), null);
+    assert.equal(copy.querySelector("[data-bcct-moderator-actions]"), null);
+    assert.equal(copy.querySelector(".chat-more").parentElement, copy);
+});
+
+test("a cloned live aside replaces copied collection controls without duplicating rows", async (t) => {
+    const { dom } = createPageDom(managerChat("매니저", "기존 안내", "copied"));
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    loadChatTools(dom);
+    await waitForCondition(() => moderatorRows(document).length === 1);
+    const aside = document.querySelector("aside");
+    const copy = aside.cloneNode(true);
+    const inactive = copy.querySelector(".bcct-moderator-trigger");
+    aside.replaceWith(copy);
+    await waitForCondition(() => !inactive.isConnected && copy.querySelector(".bcct-moderator-trigger"));
+    assert.equal(document.querySelectorAll(".bcct-moderator-trigger").length, 1);
+    assert.equal(document.querySelectorAll(".bcct-moderator-box").length, 1);
+    assert.deepEqual(collectedTexts(document), ["기존 안내"]);
+    openModeratorPanel(document);
+    assert.equal(copy.querySelector(".bcct-moderator-box").dataset.open, "1");
+});
+
+test("removing only the collection box recovers it without waiting for another message", async (t) => {
+    const { dom } = createPageDom("");
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    loadChatTools(dom);
+    await waitForCondition(() => document.querySelector(".bcct-moderator-box"));
+    document.querySelector(".bcct-moderator-box").remove();
+    await waitForCondition(() => document.querySelector(".bcct-moderator-box"));
+    assert.equal(document.querySelectorAll(".bcct-moderator-trigger").length, 1);
+    openModeratorPanel(document);
+    assert.equal(document.querySelector(".bcct-moderator-box").dataset.open, "1");
+});
+
+test("a detached live aside releases its collection UI before the next same-channel chat log", async (t) => {
+    const rows = managerChat("매니저", "그대로인 공지");
+    const { dom } = createPageDom(rows);
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    const aside = document.querySelector("aside");
+    const replacement = aside.cloneNode(true);
+    loadChatTools(dom);
+    await waitForCondition(() => moderatorRows(document).length === 1);
+    aside.remove();
+    await waitForCondition(() => !aside.querySelector(".bcct-moderator-box"));
+    assert.equal(aside.querySelector(".bcct-moderator-trigger"), null);
+    assert.equal(aside.querySelector("[data-bcct-moderator-collected]"), null);
+    document.body.append(replacement);
+    await waitForCondition(() => document.querySelector(".bcct-moderator-trigger"));
+    assert.deepEqual(collectedTexts(document), ["그대로인 공지"]);
+    replacement.querySelector(".chat-list").insertAdjacentHTML("beforeend", rows);
+    await waitForCondition(() => moderatorRows(document).length === 2);
+    assert.deepEqual(collectedTexts(document), ["그대로인 공지", "그대로인 공지"]);
+});
+
+test("context loss at a late chat bridge event detaches bridge and page listeners", async (t) => {
+    const { dom, chrome } = createPageDom(managerChat("운영자", "첫 공지", "first"));
+    t.after(() => closeChatToolsDom(dom));
+    const w = dom.window;
+    chrome.runtime.id = "a".repeat(32);
+    const added = t.mock.method(w, "addEventListener");
+    loadChatTools(dom);
+    await waitForCondition(() => moderatorRows(w.document).length === 1);
+    const removed = t.mock.method(w, "removeEventListener");
+    const bridge = "cheese-spanner:chat-timestamp-page-ready";
+    chrome.runtime.id = undefined;
+    w.dispatchEvent(new w.Event(bridge));
+    assert.equal(w.document.querySelector(".bcct-moderator-box"), null);
+    for (const event of [bridge, "cheese-spanner:chat-list-layout-page-ready", "pagehide", "pageshow"]) {
+        const registration = added.mock.calls.find(({ arguments: [type, , options] }) => type === event && !options);
+        assert.ok(registration, event);
+        assert.ok(
+            removed.mock.calls.some(
+                ({ arguments: [type, listener] }) => type === event && listener === registration.arguments[1]
+            ),
+            event
+        );
+    }
+});
+
+test("an invalidated extension document releases chat filters, timers and collection without reactivation", async (t) => {
+    const viewer = (id) =>
+        `<div class="chat-row" data-chat-id="${id}"><span class="nickname">시청자</span><span class="message">숨길단어</span></div>`;
+    const { dom, chrome } = createPageDom(viewer(1) + managerChat("운영자", "첫 공지", "first"), {
+        chatKeywordFilterEnabled: true,
+        chatKeywordFilterWords: "숨길단어",
+    });
+    t.after(() => closeChatToolsDom(dom));
+    const { document, Event } = dom.window;
+    const list = document.querySelector(".chat-list");
+    const runtimeId = "a".repeat(32);
+    chrome.runtime.id = runtimeId;
+    const reads = [];
+    loadChatTools(dom, { onParse: (row) => reads.push(row.dataset.chatId) });
+    await waitForCondition(() => moderatorRows(document).length === 1);
+    assert.ok(list.querySelector("[data-bcct-keyword-filtered]"));
+    reads.length = 0;
+    chrome.runtime.id = undefined;
+    list.insertAdjacentHTML("afterbegin", viewer(2));
+    await waitForCondition(() => !document.querySelector(".bcct-moderator-box"));
+    assert.deepEqual(reads, []);
+    assert.equal(list.querySelector("[data-bcct-keyword-filtered], [data-bcct-moderator-collected]"), null);
+    assert.equal(document.querySelector(".bcct-moderator-box, .bcct-moderator-trigger"), null);
+    chrome.runtime.id = runtimeId;
+    dom.window.dispatchEvent(new Event("pageshow"));
+    list.insertAdjacentHTML("beforeend", viewer(3) + managerChat("운영자", "둘째 공지", "second"));
+    // 역할 재확인(100ms)과 목록 동기화(120ms + 다음 프레임)가 다시 예약되지 않아야 한다.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.deepEqual(reads, []);
+    assert.equal(document.querySelector("[data-bcct-keyword-filtered], .bcct-moderator-box"), null);
 });
 
 test("added chat rows are processed without reparsing the whole list", async (t) => {
@@ -2170,6 +2504,59 @@ test("added chat rows are processed without reparsing the whole list", async (t)
     assert.equal(oldRowParses, 0, "existing rows are not parsed again while collecting the added row");
 });
 
+test("a new chat subtree skips extension UI, visits its next row and stops before an existing sibling", async (t) => {
+    const { dom } = createPageDom(
+        '<div class="chat-row" data-chat-id="existing"><span class="nickname">손님</span><span class="message">기존 본문</span></div>'
+    );
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    let existingReads = 0;
+    loadChatTools(dom, {
+        onParse(row) {
+            if (row.dataset.chatId === "existing") existingReads++;
+        },
+    });
+    await waitForCondition(() => document.querySelector(".bcct-moderator-box") && existingReads > 0);
+    existingReads = 0;
+    const list = document.querySelector(".chat-list");
+    list.insertAdjacentHTML(
+        "afterbegin",
+        "<section><section>" +
+            managerChat("운영자", "첫 번째", "first") +
+            '<div class="bcct-blind-reveal">' +
+            managerChat("운영자", "도구 안쪽", "internal") +
+            "</div></section><section>" +
+            managerChat("운영자", "두 번째", "second") +
+            "</section></section>"
+    );
+    await waitForCondition(() => moderatorRows(document).length >= 2);
+    const seen = moderatorRows(document).map((row) => row.textContent);
+    assert.equal(seen.length, 2);
+    assert.ok(seen.some((text) => text.includes("첫 번째")));
+    assert.ok(seen.some((text) => text.includes("두 번째")));
+    assert.equal(existingReads, 0);
+});
+
+test("a unique structural row with an explicit id needs no discovery text walk on insertion or timestamp updates", async (t) => {
+    const { dom } = createPageDom("");
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    let walks = 0;
+    loadChatTools(dom, {
+        onVisibleText: (element) => {
+            if (element.dataset?.chatId === "explicit") walks++;
+        },
+    });
+    await waitForCondition(() => document.querySelector(".bcct-moderator-trigger"));
+    const list = document.querySelector(".chat-list");
+    list.insertAdjacentHTML("beforeend", managerChat("운영자", "첫 공지", "explicit"));
+    const message = list.querySelector('[class*="_chatting_message_"]');
+    message.setAttribute("data-bcmt-time", "12:34");
+    await waitForCondition(() => moderatorRows(document).length === 1);
+    assert.deepEqual(collectedTexts(document), ["첫 공지"]);
+    assert.equal(walks, 0);
+});
+
 test("panel toggles do not create a mutation feedback loop on the broad chat root", async (t) => {
     const { dom } = createPageDom("");
     t.after(() => closeChatToolsDom(dom));
@@ -2194,6 +2581,44 @@ test("panel toggles do not create a mutation feedback loop on the broad chat roo
     await new Promise((resolve) => setTimeout(resolve, 700));
 
     assert.equal(moderatorStateReads, 2);
+});
+
+test("unrelated saves and collection display changes do not reparse chat, but changing a filter does", async (t) => {
+    const rows = Array.from(
+        { length: 24 },
+        (_, i) =>
+            `<div class="chat-row" data-chat-id="item-${i}"><span class="nickname">viewer</span><span class="message">${i % 2 ? "일반" : "숨김"}</span></div>`
+    ).join("");
+    const { dom, chrome } = createPageDom(rows, { chatToolsShowBlindEnabled: false });
+    t.after(() => {
+        dom.window.dispatchEvent(new dom.window.Event("pagehide"));
+        dom.window.close();
+    });
+    const { document } = dom.window;
+    let parses = 0;
+    loadChatTools(dom, { onParse: () => parses++ });
+    await waitForCondition(() => document.querySelector(".bcct-moderator-trigger") && parses >= 24);
+    const box = document.querySelector(".bcct-moderator-box");
+    const change = (key, newValue) => {
+        parses = 0;
+        for (const listener of chrome.testState.storageChangeListeners) listener({ [key]: { newValue } }, "sync");
+        return parses;
+    };
+    const work = [
+        change("skipSeconds", 17),
+        change("chatToolsModeratorBoxHeight", 600),
+        change("chatToolsMaxModeratorMessages", 50),
+    ];
+    assert.equal(box.style.getPropertyValue("--bcct-box-height"), "600px");
+    // A delayed full chat scan would run after the 120 ms collection throttle.
+    await new Promise((resolve) => setTimeout(resolve, 220));
+    assert.deepEqual(work, [0, 0, 0]);
+    assert.equal(parses, 0);
+    assert.equal(document.querySelector(".bcct-moderator-box"), box);
+    assert.equal(change("chatKeywordFilterWords", "숨김"), 24);
+    assert.equal(document.querySelectorAll("[data-bcct-keyword-filtered]").length, 12);
+    change("chatKeywordFilterEnabled", false);
+    assert.equal(document.querySelectorAll("[data-bcct-keyword-filtered]").length, 0);
 });
 
 test("a capped batch of moderator messages renders the final list once", async (t) => {

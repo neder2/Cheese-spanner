@@ -13,7 +13,7 @@
     // CHZZK owns the actual sidebar refetch. Keep a cached handle to its native
     // refresh button instead of synthesizing global focus events every tick.
     const { normalizeOptions } = CheeseSpannerSettings;
-    const { bindFeatureOptions, normSpace } = CheeseSpanner.utils;
+    const { bindFeatureOptions, createContextLossGuard, normSpace } = CheeseSpanner.utils;
 
     const REFRESH_BUTTON_SELECTOR = 'button[aria-label], [role="button"][aria-label]';
     const EXTENSION_OWNED_ROOT_SELECTOR = "[id^='cheese-spanner-']";
@@ -25,6 +25,7 @@
     // 대체 탐색에서 팔로잉 신호 없이 이 경계를 지나면 다른 구역의 버튼이에요.
     const SECTION_BOUNDARY_SELECTOR = "nav, section, [role='region']";
 
+    let unbindOptions = null;
     let featureOptions = normalizeOptions();
     let refreshTimer = null;
     let cachedRefreshButton = null;
@@ -32,6 +33,11 @@
     function isEnabled() {
         return featureOptions.followingRefreshEnabled;
     }
+
+    const stopIfContextLost = createContextLossGuard(() => {
+        stopRefreshTimer();
+        unbindOptions?.();
+    });
 
     function getIntervalMs() {
         const seconds = Number(featureOptions.followingRefreshSeconds);
@@ -105,7 +111,7 @@
     }
 
     function triggerSidebarRefresh() {
-        if (document.visibilityState !== "visible") return;
+        if (stopIfContextLost() || !isEnabled() || document.visibilityState !== "visible") return;
         if (navigator.onLine === false) return;
 
         clickFollowingRefreshButton();
@@ -117,7 +123,7 @@
     }
 
     function handleVisibilityChange() {
-        if (!isEnabled() || document.visibilityState !== "visible") return;
+        if (stopIfContextLost() || !isEnabled() || document.visibilityState !== "visible") return;
 
         triggerSidebarRefresh();
         restartRefreshTimer();
@@ -130,6 +136,7 @@
     }
 
     function stopRefreshTimer() {
+        cachedRefreshButton = null;
         if (refreshTimer) {
             clearInterval(refreshTimer);
             refreshTimer = null;
@@ -138,10 +145,13 @@
     }
 
     function applyOptions(options) {
+        if (stopIfContextLost()) return;
+        const previousInterval = getIntervalMs();
         featureOptions = options;
-        stopRefreshTimer();
-        if (isEnabled()) startRefreshTimer();
+        if (!isEnabled()) stopRefreshTimer();
+        else if (!refreshTimer) startRefreshTimer();
+        else if (previousInterval !== getIntervalMs()) restartRefreshTimer();
     }
 
-    bindFeatureOptions(applyOptions);
+    unbindOptions = bindFeatureOptions(applyOptions);
 })();

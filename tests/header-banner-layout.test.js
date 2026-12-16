@@ -157,6 +157,24 @@ test("header remount, SPA navigation and page lifecycle clean up old nodes and r
     assert.equal([...f.resizes].filter((observer) => observer.node).length, 1);
 });
 
+test("live layout updates skip watchparty geometry and do not measure a hidden banner", async (t) => {
+    const f = await fixture(t);
+    const header = f.document.getElementById("header");
+    const banner = f.document.querySelector("._container_banner_2");
+    await waitForCondition(() => header.hasAttribute("data-bchbl-offset-transform"));
+    let reads = 0;
+    header.getBoundingClientRect = banner.getBoundingClientRect = () => {
+        reads++;
+        return { bottom: 60 };
+    };
+    f.dom.window.history.pushState({}, "", "/live/channel-a");
+    banner.style.display = "none";
+    f.document.getElementById("layout-body").style.width = "950px";
+    f.resize(0);
+    await waitForCondition(() => !header.hasAttribute("data-bchbl-offset-transform"));
+    assert.equal(reads, 0);
+});
+
 test("watchparty sticky title follows the actual header when a hidden skin leaves native offsets behind", async (t) => {
     const f = await fixture(t),
         doc = f.document,

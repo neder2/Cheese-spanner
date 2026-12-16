@@ -21,7 +21,7 @@
  *   값에 같은 명령을 제한된 횟수만 다시 적용한다(되돌리기는 다시 적용하지 않는다).
  *   확장 연결을 잃은 탭에서는 직접 접고 펼친 선택만 그 탭에 임시 표시하고 새로고침을 안내한다.
  * 의존: CheeseSpannerFollowingFolders, CheeseSpannerSettings.normalizeOptions, CheeseSpanner.utils(bindFeatureOptions,
- *   createMutationObserverSync, ensureUiTheme(선택), injectStyleOnce, normSpace, normalizeChzzkChannelId,
+ *   createMutationObserverSync, ensureUiTheme(선택), injectStyleOnce, mutationMatchesSelector, normSpace, normalizeChzzkChannelId,
  *   normalizeChzzkImageUrl, settingsStoreSet, startPageChangeDetection, startStorageChangeListener, storageGet),
  *   CheeseSpanner.selectors(CHZZK, queryChain).
  * 옵션 키: followingFoldersEnabled, followingListMaxRows.
@@ -50,6 +50,7 @@
         bindFeatureOptions,
         createMutationObserverSync,
         injectStyleOnce,
+        mutationMatchesSelector,
         normSpace,
         normalizeChzzkChannelId,
         normalizeChzzkImageUrl,
@@ -128,6 +129,7 @@
     const DEFAULT_FOLDER_NAME = "새 폴더";
     const REFRESH_BUTTON_SELECTOR = 'button[aria-label], [role="button"][aria-label]';
     const REFRESH_LABEL_RE = /새로고침|refresh/i;
+    const FOLLOWING_STRUCTURE = "nav, section, header, strong, ul, [role='list'], a, button, [role='button']";
     const FOLLOWING_SECTION_SELECTOR = 'nav[aria-label="팔로우"]';
     // 2026-09-11 실측한 원본 목록 버튼이에요. 남은 채널이 있으면 `더보기`·aria-expanded="false"예요.
     const NATIVE_LIST_LABELS = new Set(["더보기", "접기"]);
@@ -388,7 +390,7 @@ ${ORDER_RULES}
             return startStorageChangeListener((changes, areaName) => {
                 if (areaName !== "sync" || !Object.hasOwn(changes || {}, STORAGE_KEY)) return;
                 listener(changes[STORAGE_KEY]?.newValue);
-            });
+            }, "sync");
         },
         write(state, expectedRawValue) {
             const settingsStoreSet = CheeseSpanner.utils.settingsStoreSet;
@@ -1433,6 +1435,8 @@ ${ORDER_RULES}
     // 레이아웃을 읽지 않아 그사이 스크롤 위치가 줄어든 목록 기준으로 잘리지 않아요. 끄는 중·이름 입력 중에는 두어요.
     function expandNativeListForFolders() {
         if (!presentationActive || nativeExpandHeld || activeDrag || folderDrag || renaming || !currentList) return;
+        // 연결이 끊긴 탭은 이미 있는 행만 접고 펼친다. 새 목록을 대신 요청하지 않는다.
+        if (!hasExtensionContext()) return;
         const button = findNativeListButton();
         if (!button || button.disabled || button.getAttribute("aria-disabled") === "true") return;
         const expanded = button.getAttribute("aria-expanded");
@@ -1553,12 +1557,25 @@ ${ORDER_RULES}
                 if (row && !isExtensionRow(row)) {
                     rowIdentity.delete(row);
                     rows.add(row);
-                    structural = true;
+                    // 이름·시청자 수만 바뀐 경우에는 이미 펼친 행을 전부 다시 셀 필요가 없어요.
+                    if (mutationMatchesSelector(mutation, "a")) structural = true;
+                    else scheduleSync();
                 }
                 continue;
             }
             if (target && (currentSection?.contains(target) || target.contains(list))) {
                 if (layer?.node.contains(target)) continue;
+                // 팔로우 머리의 상태만 바뀌면 한 프레임에 한 번만 확인해요.
+                if (
+                    currentSection?.matches(FOLLOWING_SECTION_SELECTOR) &&
+                    currentSection.contains(target) &&
+                    target.closest("header") &&
+                    !target.closest("strong, a, button, [role='button']") &&
+                    !mutationMatchesSelector(mutation, FOLLOWING_STRUCTURE)
+                ) {
+                    scheduleSync();
+                    continue;
+                }
                 // 목록 밖 구역 변화(머리·버튼·목록 교체)는 대상 목록을 다시 찾는다.
                 syncAll();
                 return;

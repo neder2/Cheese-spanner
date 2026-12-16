@@ -36,6 +36,28 @@
         COMMENT_PHOTO_VIEWER_SELECTOR;
     const ROUTE_CHECK_DELAYS_MS = [0, 80, 250, 800];
     const RECONNECT_CHECK_THROTTLE_MS = 160;
+    // A virtual row can acquire another message without changing its text or replacing any child.
+    const CHAT_ROW_REUSE_ATTRIBUTES = Object.freeze([
+        "data-chat-id",
+        "data-message-id",
+        "data-id",
+        "data-key",
+        "data-index",
+        "data-position",
+        "data-virtual-key",
+        "data-virtual-index",
+        "data-virtual-position",
+        "data-row-key",
+        "data-row-index",
+        "data-row-position",
+        "data-item-key",
+        "data-item-index",
+        "data-item-position",
+        "data-list-key",
+        "data-list-index",
+        "data-list-position",
+        "aria-posinset",
+    ]);
     const videoViewportTransforms = new WeakMap();
     let routeDetectionUsers = 0;
     let routeDetectionInstalled = false;
@@ -270,6 +292,30 @@
         return node.matches(selector) || Boolean(node.querySelector(selector));
     }
 
+    // 추가·제거된 노드는 콜백 시점에 다른 부모로 이동했을 수 있다. 변경이 일어난
+    // 부모를 기준으로 거르고, 한 배치에서 연속으로 같은 목록을 변경할 때만 판정을 공유한다.
+    function outsideRegions(mutations, selector) {
+        let previous;
+        let excluded = false;
+        return mutations.filter((mutation) => {
+            const target = mutation.target instanceof Element ? mutation.target : mutation.target?.parentElement;
+            if (target !== previous) {
+                previous = target;
+                excluded = Boolean(target?.closest(selector));
+            }
+            return !excluded;
+        });
+    }
+
+    function playerMutations(mutations) {
+        return outsideRegions(mutations, "#aside-chatting, #vod-aside, #sidebar");
+    }
+
+    // 안내창이 메시지 목록과 같은 패널 안에 나타나는 경우는 계속 관찰한다.
+    function outsideMessageLogs(mutations) {
+        return outsideRegions(mutations, '#aside-chatting [role="log"], #vod-aside [role="log"]');
+    }
+
     function mutationMatchesSelector(mutation, selector) {
         if (mutation.type === "attributes") {
             return elementMatchesOrContains(mutation.target, selector);
@@ -455,26 +501,34 @@
         shouldSchedule,
         schedule,
         onObserved,
+        onTargetLost,
         onBodyReady,
         isCurrentTarget,
         targetAttributeFilter,
     } = {}) {
         let bodyObserver = null;
         let reconnectObserver = null;
-        let reconnectCheckScheduled = false;
+        let reconnectTimer = 0;
         let observedNode = null;
         let disconnectedAll = false;
+        const selector = typeof target === "string" ? target : null;
+        // 선택자로 지정한 단일 영역은 역할이 바뀌거나 분리되기 전까지 현재 노드에서만 확인해요.
+        // 채팅이 추가될 때마다 문서 조회나 재연결 타이머를 예약하지 않아요.
+        const matchesTarget = () => observedNode?.isConnected && (!selector || observedNode.matches(selector));
         const observer = new MutationObserver((mutations) => {
-            if (disconnectedAll) return;
-            onMutations?.(mutations);
-            if (!schedule) return;
-            if (shouldIgnoreMutations?.(mutations)) return;
+            if (disconnectedAll || (selector && !matchesTarget())) return;
+            onMutations?.(mutations, observedNode);
+            // 기능 콜백이 확장 연결 해제를 감지해 같은 호출 안에서 감시를 종료할 수 있다.
+            if (disconnectedAll || !schedule) return;
+            if (shouldIgnoreMutations?.(mutations) || disconnectedAll) return;
             if (shouldSchedule && !shouldSchedule(mutations)) return;
-            schedule();
+            if (!disconnectedAll) schedule();
         });
         const disconnectObserver = observer.disconnect.bind(observer);
 
         const stopReconnectWatch = () => {
+            if (reconnectTimer) window.clearTimeout(reconnectTimer);
+            reconnectTimer = 0;
             if (reconnectObserver) {
                 reconnectObserver.disconnect();
                 reconnectObserver = null;
@@ -495,38 +549,45 @@
             observer.disconnect();
         };
 
-        const resolveTarget = () => (typeof target === "function" ? target() : target);
+        const resolveTarget = () => {
+            if (selector) return document.querySelector(selector);
+            return typeof target === "function" ? target() : target;
+        };
         const resolveOptions = () => (typeof options === "function" ? options() : options);
 
-        // 재연결 감시는 target이 함수로 주어져(동적으로 노드가 교체될 수 있음) 관찰
-        // 대상이 body/documentElement 같은 상시 노드가 아닐 때만 켠다. 상시 노드는
-        // 분리되지 않으므로 감시 비용을 들일 이유가 없다.
         const shouldWatchForReconnect = (node) =>
-            typeof target === "function" && node !== document.body && node !== document.documentElement;
+            (selector || typeof target === "function") && node !== document.body && node !== document.documentElement;
 
-        // Recheck after child-list changes or requested attributes. A caller may also reject a
-        // still-connected node that lost ownership. Use a timer because a hidden tab may pause rAF.
+        // A caller may also reject a still-connected node that lost ownership.
         const checkReconnect = () => {
-            reconnectCheckScheduled = false;
+            reconnectTimer = 0;
             if (disconnectedAll || !observedNode) return;
-            if (isCurrentTarget ? isCurrentTarget(observedNode) : observedNode.isConnected) return;
+            if (isCurrentTarget ? isCurrentTarget(observedNode) : matchesTarget()) return;
+            if (disconnectedAll) return;
             disconnectObserver();
             const previous = observedNode;
             observedNode = null;
             stopReconnectWatch();
+            onTargetLost?.(previous);
+            if (disconnectedAll) return;
             const readyTarget = resolveTarget();
             if (readyTarget) {
-                observeTarget(readyTarget);
-                if (readyTarget !== previous) onBodyReady?.(observer, readyTarget);
+                observeTarget(readyTarget, readyTarget !== previous);
                 return;
             }
             // 새 대상을 아직 못 찾으면 대상 대기 폴백으로 되돌아간다.
             startBodyWatch();
         };
         const scheduleReconnectCheck = () => {
-            if (reconnectCheckScheduled || disconnectedAll || (!isCurrentTarget && observedNode?.isConnected)) return;
-            reconnectCheckScheduled = true;
-            window.setTimeout(checkReconnect, RECONNECT_CHECK_THROTTLE_MS);
+            if (reconnectTimer || disconnectedAll) return;
+            // Clear a lost role before the same element can reappear with different content.
+            if (selector) {
+                checkReconnect();
+                return;
+            }
+            if (!isCurrentTarget && observedNode?.isConnected) return;
+            // A hidden tab may pause rAF. Defer the more expensive function-based discovery.
+            reconnectTimer = window.setTimeout(checkReconnect, RECONNECT_CHECK_THROTTLE_MS);
         };
 
         const startReconnectWatch = () => {
@@ -538,23 +599,27 @@
         const targetWatchOptions = { childList: true, subtree: true };
         if (targetAttributeFilter?.length) targetWatchOptions.attributeFilter = targetAttributeFilter;
 
-        const observeTarget = (node) => {
+        const observeTarget = (node, notifyReady = false) => {
+            if (disconnectedAll) return;
+            const config = resolveOptions();
+            if (disconnectedAll) return;
             observedNode = node;
-            observer.observe(node, resolveOptions());
+            observer.observe(node, config);
             onObserved?.(observer, node);
+            if (disconnectedAll) return;
             if (shouldWatchForReconnect(node)) startReconnectWatch();
+            if (notifyReady) onBodyReady?.(observer, node);
         };
 
         const startBodyWatch = () => {
-            if (bodyObserver) return;
+            if (bodyObserver || disconnectedAll) return;
             bodyObserver = new MutationObserver(() => {
                 if (disconnectedAll) return;
                 const readyTarget = resolveTarget();
-                if (!readyTarget) return;
+                if (!readyTarget || !bodyObserver) return;
                 bodyObserver.disconnect();
                 bodyObserver = null;
-                observeTarget(readyTarget);
-                onBodyReady?.(observer, readyTarget);
+                observeTarget(readyTarget, true);
             });
             bodyObserver.observe(document.documentElement, targetWatchOptions);
         };
@@ -589,6 +654,15 @@
         return tooltip;
     }
 
+    // Native bars and menus can be cloned with extension markup but without its listeners.
+    // Pass an ID when remounting, or the live node to keep when it may already be in this bar.
+    function removeClonedPlayerControls(container, ...controls) {
+        for (const child of Array.from(container.children)) {
+            if (!child.id) continue;
+            if (controls.some((control) => control !== child && (control.id ?? control) === child.id)) child.remove();
+        }
+    }
+
     function syncPlayerButtonTooltip(button, label) {
         if (!button.hasAttribute("data-bc-player-tooltip")) button.setAttribute("data-bc-player-tooltip", "");
         let tooltip = button.querySelector(":scope > .cheese-spanner-player-tooltip");
@@ -597,6 +671,25 @@
             button.appendChild(tooltip);
         } else if (tooltip.textContent !== label) tooltip.textContent = label;
         button.removeAttribute("title");
+    }
+
+    // 한 기능이 연결 해제를 먼저 확인하면, 숨김 상태라 더 이상 깨어나지 않는 기능도
+    // 함께 정리한다. 페이지 이벤트와 분리하고 워커 재시작 때 유지되는 확장 ID만 확인한다.
+    let extensionContext = null;
+    function createContextLossGuard(cleanup) {
+        const runtimeId = globalThis.chrome?.runtime?.id;
+        if (!runtimeId) return () => extensionContext?.lost === true;
+        if (!extensionContext || extensionContext.lost || extensionContext.id !== runtimeId)
+            extensionContext = { id: runtimeId, lost: false, listeners: new window.EventTarget() };
+        const context = extensionContext;
+        context.listeners.addEventListener("lost", () => cleanup(), { once: true });
+        return () => {
+            if (context.lost) return true;
+            if (globalThis.chrome?.runtime?.id === runtimeId) return false;
+            context.lost = true;
+            context.listeners.dispatchEvent(new window.Event("lost"));
+            return true;
+        };
     }
 
     function bindFeatureOptions(applyOptions) {
@@ -632,10 +725,13 @@
         createMediaRouteGuard,
         elementMatchesOrContains,
         mutationMatchesSelector,
+        playerMutations,
+        outsideMessageLogs,
         createThrottledDomSync,
         startPageChangeDetection,
         injectStyleOnce,
         createPlayerTooltip,
+        removeClonedPlayerControls,
         syncPlayerButtonTooltip,
         isLastPage,
         getLiveChannelIdFromPath,
@@ -644,7 +740,9 @@
         isVodRoute,
         getVodVideoNoFromPath,
         setLoadingReason,
+        CHAT_ROW_REUSE_ATTRIBUTES,
         createMutationObserverSync,
+        createContextLossGuard,
         bindFeatureOptions,
     };
 })();

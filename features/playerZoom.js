@@ -469,6 +469,7 @@
             if (container && state.toggle?.parentElement !== container) {
                 state.toggle?.removeEventListener("click", onToggle);
                 state.toggle?.remove();
+                CheeseSpanner.utils.removeClonedPlayerControls(container, `${controlId}-toggle`);
                 const button = document.createElement("button");
                 button.id = `${controlId}-toggle`;
                 button.type = "button";
@@ -484,6 +485,7 @@
             }
             if (!panelIsMounted()) {
                 removePanel();
+                CheeseSpanner.utils.removeClonedPlayerControls(state.player, `${controlId}-panel`);
                 const panel = document.createElement("div");
                 panel.id = `${controlId}-panel`;
                 if (auxiliary) panel.className = `${ID}-panel`;

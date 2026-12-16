@@ -296,6 +296,65 @@ test("createMutationObserverSync re-resolves a function target after it is detac
     observer.disconnect();
 });
 
+test("a selector observer follows roles without polling for each message and cancels a pending handoff", async (t) => {
+    const dom = createPageDom(
+        '<!doctype html><body><aside><div role="log"></div><div></div></aside></body>',
+        "https://chzzk.naver.com/",
+        createFakeChrome()
+    );
+    evalContentScripts(dom);
+    const { CheeseSpanner, document } = dom.window;
+    const [first, next] = document.querySelectorAll("aside > div");
+    const timers = new Set();
+    const timeout = dom.window.setTimeout.bind(dom.window);
+    const cancel = dom.window.clearTimeout.bind(dom.window);
+    dom.window.setTimeout = (callback, ms, ...args) => {
+        const timer = timeout(() => {
+            timers.delete(timer);
+            callback(...args);
+        }, ms);
+        timers.add(timer);
+        return timer;
+    };
+    dom.window.clearTimeout = (timer) => {
+        timers.delete(timer);
+        cancel(timer);
+    };
+    const observed = [];
+    const lost = [];
+    const received = [];
+    t.after(() => dom.window.close());
+    const observer = CheeseSpanner.utils.createMutationObserverSync({
+        target: "aside [role=log]",
+        targetAttributeFilter: ["role"],
+        onObserved: (_observer, node) => observed.push(node),
+        onTargetLost: (node) => lost.push(node),
+        onMutations: (_mutations, node) => received.push(node),
+    });
+    first.append(document.createElement("button"));
+    first.firstChild.setAttribute("role", "button");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(timers.size, 0);
+    first.removeAttribute("role");
+    first.append("no longer chat");
+    next.setAttribute("role", "log");
+    await waitForCondition(() => observed.length === 2);
+    assert.deepEqual(observed, [first, next]);
+    assert.deepEqual(lost, [first]);
+    next.append("new chat");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(received, [first, next]);
+    const deferred = CheeseSpanner.utils.createMutationObserverSync({ target: () => next });
+    next.remove();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(lost, [first, next]);
+    assert.equal(timers.size, 1);
+    deferred.disconnectAll();
+    assert.equal(timers.size, 0);
+    observer.disconnectAll();
+    assert.deepEqual(lost, [first, next]);
+});
+
 test("startPageChangeDetection detects pushState without a DOM mutation through the page route bridge", async () => {
     const dom = createPageDom("<!doctype html><body></body>", "https://chzzk.naver.com/", createFakeChrome());
     evalRepoScript(dom, "features", "routeBridgePage.js");
@@ -976,7 +1035,7 @@ test("manifest loads shared and playback scripts in the expected worlds", () => 
 
     assert.ok(mainScript);
     assert.ok(isolatedScript);
-    assert.equal(manifest.version, "1.5.2");
+    assert.equal(manifest.version, "1.5.3");
     assert.equal(packageJson.version, manifest.version);
     assert.equal(packageLock.version, manifest.version);
     assert.equal(packageLock.packages[""].version, manifest.version);
@@ -3224,11 +3283,29 @@ test("volume wheel keeps muted playback unchanged outside actual volume controls
 });
 
 test("audio compressor button yields to an existing external cheese-knife compressor", async () => {
-    const { dom, document } = createAudioCompressorFixture({ withExternalCompressor: true });
-
+    const { dom, document, chrome } = createAudioCompressorFixture({ withExternalCompressor: true });
+    const external = document.querySelector(".knife-comp");
+    const button = () => document.getElementById("cheese-spanner-audio-compressor");
+    let reply;
+    const send = chrome.runtime.sendMessage;
+    chrome.runtime.sendMessage = (message, callback) => {
+        if (message.type === "cheese-spanner:audio-compressor-state" && message.kind === "get") {
+            reply = callback;
+            return;
+        }
+        return send(message, callback);
+    };
     await loadAudioCompressorFeature(dom);
-
-    assert.equal(document.getElementById("cheese-spanner-audio-compressor"), null);
+    // Absence alone could pass before the tab state arrived and leave a pending restore after close.
+    await waitForCondition(() => reply);
+    assert.equal(button(), null);
+    reply({ ok: true, state: { active: false, volume: 1 } });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(button(), null);
+    external.remove();
+    await waitForCondition(button);
+    document.body.append(external);
+    await waitForCondition(() => !button());
 });
 
 test("audio compressor has its own control after the native volume control", async () => {
@@ -3384,6 +3461,67 @@ test("audio compressor scales slider max up to 300% and clamps when the max opti
     assert.equal(savedState.volume, 1.5);
     assert.equal(gainWrites.at(-1), 1.5);
 });
+
+for (const page of ["options", "history"]) {
+    test(`${page} uses scoped storage events for settings and local updates`, async () => {
+        const chrome = createFakeChrome();
+        const listeners = { local: new Set(), sync: new Set() };
+        for (const [area, callbacks] of Object.entries(listeners)) {
+            chrome.storage[area].onChanged = {
+                addListener: (fn) => callbacks.add(fn),
+                removeListener: (fn) => callbacks.delete(fn),
+            };
+        }
+        const dom = createDom(page + ".html", page + ".html", chrome);
+        const { document } = dom.window;
+        const fire = (area, changes) => {
+            for (const fn of listeners[area]) fn(changes);
+        };
+        if (page === "history") evalRepoScript(dom, "shared", "extensionPageTheme.js");
+        for (const file of ["settings.js", "data.js"]) evalRepoScript(dom, "shared", file);
+        if (page === "options") {
+            evalRepoScript(dom, "shared", "liveStart.js");
+            evalRepoScript(dom, "options.js");
+            evalRepoScript(dom, "optionsLiveStart.js");
+            await waitForCondition(() => dom.window.CheeseSpannerOptionsPage.isReady());
+            const option = queryOption(document, "adblockPopupEnabled");
+            const initial = option.checked;
+            fire("local", { adblockPopupEnabled: { newValue: !initial } });
+            assert.equal(option.checked, initial);
+            fire("sync", { adblockPopupEnabled: { newValue: !initial } });
+            assert.equal(option.checked, !initial);
+            const status = dom.window.CheeseSpannerLiveStart.STATUS_KEY;
+            fire("local", { [status]: { newValue: { error: "시험 상태" } } });
+            assert.equal(document.getElementById("liveStartMonitorStatus").textContent, "시험 상태");
+            dom.window.dispatchEvent(new dom.window.Event("pagehide"));
+            assert.equal(listeners.local.size, 0);
+        } else {
+            evalRepoScript(dom, "shared", "donationHistory.js");
+            evalRepoScript(dom, "shared", "vodTimeline.js");
+            evalRepoScript(dom, "history.js");
+            await waitForCondition(() => document.querySelector(".history-first-visit"));
+            fire("local", { optionsTheme: { newValue: "dark" } });
+            assert.notEqual(document.documentElement.dataset.theme, "dark");
+            fire("sync", { optionsTheme: { newValue: "dark" } });
+            assert.equal(document.documentElement.dataset.theme, "dark");
+            const { key } = dom.window.CheeseSpanner.utils.watchHistoryStorage;
+            const now = Date.now();
+            const record = {
+                id: "live:1234",
+                title: "시험 방송",
+                firstWatchedAt: now - 120000,
+                lastWatchedAt: now,
+                watchedSeconds: 120,
+                dailySeconds: { [dom.window.CheeseSpanner.utils.getKstDateKey(now)]: 120 },
+            };
+            const history = { entries: { [record.id]: record }, updatedAt: now };
+            chrome.testState.local[key] = history;
+            fire("local", { [key]: { newValue: history } });
+            await waitForCondition(() => document.querySelector('[data-entry-id="live:1234"]'));
+        }
+        assert.equal(chrome.testState.storageChangeListeners.length, 0);
+    });
+}
 
 test("quality and unified popup preferences save independently", async (t) => {
     const chrome = createFakeChrome();
@@ -4538,7 +4676,7 @@ test("live watch history keeps API titles that mention 치지직 mid-title as se
 });
 
 // A live page whose video plays on a fake clock; tick() is the 5 s tracker and flush() the 15 s writer.
-async function createLiveWatchFixture(t, sync = {}) {
+async function createLiveWatchFixture(t, sync = {}, beforeTracking) {
     const chrome = createFakeChrome({ sync: { liveWatchHistoryEnabled: true, ...sync } });
     const dom = createPageDom(
         '<!doctype html><head><title>방송</title></head><body><main><video id="video"></video></main></body>',
@@ -4574,6 +4712,7 @@ async function createLiveWatchFixture(t, sync = {}) {
         Object.defineProperty(video, key, { configurable: true, get });
     evalRepoScript(dom, "shared", "settings.js");
     evalContentScripts(dom);
+    beforeTracking?.(dom.window.CheeseSpanner.utils);
     evalRepoScript(dom, "features", "liveWatchHistory.js");
     dom.window.document.dispatchEvent(new dom.window.Event("DOMContentLoaded", { bubbles: true }));
     await waitForCondition(() => intervals.some((interval) => interval.ms === 5000));
@@ -4591,8 +4730,363 @@ async function createLiveWatchFixture(t, sync = {}) {
         }
     };
     const entry = () => chrome.testState.local.betterChzzkLiveWatchHistory?.entries?.["live:broadcast-a"];
-    return { chrome, clock, dom, video, state, play, watch, tick, flush, entry };
+    return { chrome, clock, dom, video, state, play, watch, tick, flush, entry, intervals };
 }
+
+test("a transient worker outage keeps the pending watch time and leaves tracking active", async (t) => {
+    const f = await createLiveWatchFixture(t);
+    const send = f.chrome.runtime.sendMessage;
+    let rejected = 0;
+    f.chrome.runtime.sendMessage = (message, reply) => {
+        if (message.operation?.kind === "upsertSessionSnapshot" && !rejected) {
+            rejected++;
+            reply({ ok: false, error: "Worker unavailable" });
+            return;
+        }
+        send(message, reply);
+    };
+    f.watch(65);
+    f.flush();
+    await waitForAsyncCallbacks();
+    assert.equal(rejected, 1);
+    assert.equal(f.entry(), undefined);
+    f.watch(15);
+    f.flush();
+    await waitForCondition(() => f.entry()?.watchedSeconds === 80);
+    assert.equal(f.entry().sessions, 1);
+    assert.ok(f.intervals.some((interval) => interval.ms === 5000 && !interval.cleared));
+});
+
+test("fragmented playback during a long write outage keeps bounded ranges and retries the whole session", async (t) => {
+    let largestMerge = 0;
+    const f = await createLiveWatchFixture(t, {}, (utils) => {
+        const merge = utils.mergeWatchRanges;
+        utils.mergeWatchRanges = (ranges, ...args) => {
+            largestMerge = Math.max(largestMerge, ranges.length);
+            return merge(ranges, ...args);
+        };
+    });
+    const send = f.chrome.runtime.sendMessage;
+    const start = f.state.nowMs;
+    const failed = [];
+    f.chrome.runtime.sendMessage = (message, reply) => {
+        if (message.operation?.kind !== "upsertSessionSnapshot") return send(message, reply);
+        failed.push(message.operation.session);
+        reply({ ok: false, error: "Storage full" });
+    };
+    for (let i = 0; i < 600; i++) {
+        f.play(5);
+        f.state.mediaTime--;
+        f.tick();
+        if (i === 149 || i === 299 || i === 599) {
+            f.flush();
+            await waitForAsyncCallbacks();
+        }
+    }
+    assert.equal(f.entry(), undefined);
+    assert.deepEqual(
+        failed.map((s) => [s.watchedSeconds, s.watchedRanges.length]),
+        [
+            [600, 150],
+            [1200, 200],
+            [2400, 200],
+        ]
+    );
+    f.chrome.runtime.sendMessage = send;
+    f.flush();
+    await waitForCondition(() => f.entry()?.watchedSeconds === 2400);
+    await waitForCondition(() => f.chrome.testState.runtimeMessages.some((m) => m.operation?.earlierRanges));
+    const recovery = f.chrome.testState.runtimeMessages
+        .map((message) => message.operation)
+        .filter((op) => op?.kind === "upsertSessionSnapshot");
+    assert.equal(recovery.length, 2);
+    assert.equal(recovery[0].earlierRanges, undefined);
+    assert.equal(recovery[1].session.id, failed[0].id);
+    assert.equal(recovery[1].earlierRanges.length, 400);
+    assert.equal(recovery[1].earlierRanges[0].startAt, start + 1000);
+    assert.equal(recovery[1].earlierRanges.at(-1).endAt, start + 400 * 5000);
+    const [stored] = f.entry().sessionDetails;
+    assert.equal(f.entry().sessions, 1);
+    assert.equal(stored.id, failed[0].id);
+    assert.equal(stored.dailySeconds["2026-07-10"], 2400);
+    assert.equal(stored.watchedRanges.length, 200);
+    assert.equal(stored.watchedRanges[0].startAt, start + 400 * 5000 + 1000);
+    assert.equal(stored.watchedRanges.at(-1).endAt, f.state.nowMs);
+    assert.ok(largestMerge <= 201, `a failed flush queued ${largestMerge} ranges for another merge`);
+});
+
+test("private live tabs skip tracking timers, the activity collector and its account and broadcast lookups", async () => {
+    const chrome = createFakeChrome({
+        sync: {
+            liveWatchHistoryEnabled: true,
+            liveWatchHistoryChatEnabled: true,
+            liveWatchHistoryDonationEnabled: true,
+        },
+    });
+    chrome.extension = { inIncognitoContext: true };
+    const dom = createPageDom(
+        '<!doctype html><body><video></video><aside id="aside-chatting"><div role="log"></div></aside></body>',
+        "https://chzzk.naver.com/live/" + "a".repeat(32),
+        chrome
+    );
+    const intervals = captureIntervals(dom);
+    const requests = [];
+    dom.window.fetch = async (url) => {
+        requests.push(url);
+        return { ok: true, json: async () => ({ content: {} }) };
+    };
+    evalRepoScript(dom, "shared", "settings.js");
+    evalContentScripts(dom);
+    evalRepoScript(dom, "features", "watchActivity.js");
+    evalRepoScript(dom, "features", "liveWatchHistory.js");
+    dom.window.document.dispatchEvent(new dom.window.Event("DOMContentLoaded", { bubbles: true }));
+    await new Promise((resolve) => dom.window.CheeseSpannerSettings.getOptions(resolve));
+    for (const enabled of [false, true]) {
+        for (const listener of chrome.testState.storageChangeListeners)
+            listener({ liveWatchHistoryEnabled: { newValue: enabled } }, "sync");
+    }
+    dom.window.document.querySelector("video").dispatchEvent(new dom.window.Event("playing"));
+    dom.window.document.dispatchEvent(new dom.window.Event("visibilitychange"));
+    await waitForAsyncCallbacks();
+    assert.deepEqual(requests, []);
+    assert.deepEqual(intervals, []);
+    assert.deepEqual(chrome.testState.runtimeMessages, []);
+});
+
+test("an incognito rejection from the worker stops the tab even without a local private flag", async (t) => {
+    const f = await createLiveWatchFixture(t);
+    let writes = 0;
+    f.chrome.runtime.sendMessage = (message, reply) => {
+        assert.equal(message.operation.kind, "upsertSessionSnapshot");
+        writes++;
+        reply({ ok: true, result: { status: "ignored", reason: "incognito" } });
+    };
+    f.watch(70);
+    await f.flush();
+    assert.equal(writes, 1);
+    assert.ok(f.intervals.every((interval) => interval.cleared));
+    f.watch(90);
+    f.dom.window.dispatchEvent(new f.dom.window.Event("pagehide"));
+    await f.flush();
+    assert.equal(writes, 1);
+    assert.equal(f.entry(), undefined);
+});
+
+test("watch tracking waits for stored permission after a failed settings read, including DOM ready", async () => {
+    const chrome = createFakeChrome({ sync: { liveWatchHistoryEnabled: false } });
+    const reads = [];
+    chrome.storage.sync.get = (_, callback) => reads.push(callback);
+    const dom = createPageDom(
+        '<!doctype html><body><main><video id="video"></video></main></body>',
+        "https://chzzk.naver.com/live/test-channel",
+        chrome
+    );
+    const intervals = captureIntervals(dom);
+    const timers = () => intervals.filter(({ ms, cleared }) => !cleared && (ms === 5000 || ms === 15000));
+    const notify = (changes) => {
+        for (const listener of chrome.testState.storageChangeListeners) listener(changes, "sync");
+    };
+    let scans = 0;
+    evalRepoScript(dom, "shared", "settings.js");
+    evalContentScripts(dom);
+    dom.window.CheeseSpanner.utils.getMainVideoElement = () => {
+        scans++;
+        return null;
+    };
+    evalRepoScript(dom, "features", "liveWatchHistory.js");
+    dom.window.document.dispatchEvent(new dom.window.Event("DOMContentLoaded", { bubbles: true }));
+    assert.equal(timers().length, 0);
+    chrome.runtime.lastError = { message: "settings unavailable" };
+    reads.shift()();
+    delete chrome.runtime.lastError;
+    await waitForAsyncCallbacks();
+    assert.equal(timers().length, 0);
+    notify({ liveWatchHistoryMinMinutes: { newValue: 20 } });
+    reads.shift()({ liveWatchHistoryEnabled: false, liveWatchHistoryMinMinutes: 20 });
+    assert.equal(scans, 0);
+    assert.equal(timers().length, 0);
+    assert.equal(chrome.testState.runtimeMessages.length, 0);
+    notify({ liveWatchHistoryEnabled: { newValue: true } });
+    assert.equal(timers().length, 2);
+    assert.ok(scans > 0);
+    notify({ liveWatchHistoryEnabled: { newValue: false } });
+    assert.equal(timers().length, 0);
+});
+
+test("a long minimum keeps unsent intervals without recording early or repeating confirmed ones", async (t) => {
+    const f = await createLiveWatchFixture(t, { liveWatchHistoryMinMinutes: 20 });
+    const start = f.state.nowMs;
+    const snapshots = () =>
+        f.chrome.testState.runtimeMessages
+            .map((message) => message.operation)
+            .filter((op) => op?.kind === "upsertSessionSnapshot");
+    const fragment = () => {
+        f.play(5);
+        f.state.mediaTime--;
+        f.tick();
+    };
+    for (let i = 0; i < 299; i++) fragment();
+    await f.flush();
+    assert.equal(snapshots().length, 0);
+    fragment();
+    await f.flush();
+    const [first] = snapshots();
+    assert.equal(first.session.watchedSeconds, 1200);
+    assert.equal(first.earlierRanges.length, 100);
+    assert.equal(first.session.watchedRanges.length, 200);
+    for (const [i, { startAt, endAt }] of [...first.earlierRanges, ...first.session.watchedRanges].entries()) {
+        assert.equal(startAt, start + i * 5000 + 1000);
+        assert.equal(endAt, start + (i + 1) * 5000);
+    }
+    for (let i = 0; i < 3; i++) fragment();
+    await f.flush();
+    const next = snapshots();
+    assert.equal(next.length, 2);
+    assert.equal(next[1].session.id, first.session.id);
+    assert.equal(next[1].session.watchedSeconds, 1212);
+    assert.equal(next[1].session.watchedRanges.length, 200);
+    assert.equal(next[1].earlierRanges, undefined);
+});
+
+test("rounding the daily snapshot cannot add a second residual to overlapping fractional KST midnight ranges", async (t) => {
+    const f = await createLiveWatchFixture(t);
+    f.state.nowMs = Date.parse("2026-07-10T23:59:54.085+09:00");
+    f.watch(65);
+    await f.flush();
+    const first = f.entry().sessionDetails[0];
+    const second = { ...first, id: "second" };
+    const row = {
+        watchedSeconds: 130,
+        dailySeconds: Object.fromEntries(Object.entries(first.dailySeconds).map(([day, total]) => [day, 2 * total])),
+    };
+    const totals = f.dom.window.CheeseSpanner.utils.getUniqueWatchTotals(row, [first, second]);
+    assert.equal(totals.watchedSeconds, 65);
+    assert.equal(totals.dailySeconds["2026-07-10"], 5.915);
+    assert.equal(totals.dailySeconds["2026-07-11"], 59.085);
+});
+
+test("a deletion during the first write discards all unconfirmed intervals before a new session", async (t) => {
+    const f = await createLiveWatchFixture(t);
+    const send = f.chrome.runtime.sendMessage;
+    let pending;
+    f.chrome.runtime.sendMessage = (message, reply) => {
+        if (message.operation?.kind !== "upsertSessionSnapshot") return send(message, reply);
+        pending = { reply, op: message.operation };
+    };
+    for (let i = 0; i < 240; i++) {
+        f.play(5);
+        f.state.mediaTime--;
+        f.tick();
+    }
+    const saving = f.flush();
+    await waitForCondition(() => pending);
+    assert.equal(pending.op.earlierRanges.length, 40);
+    f.watch(10);
+    const barrier = f.state.nowMs;
+    f.chrome.runtime.sendMessage = send;
+    pending.reply({ ok: true, result: { status: "ignored", reason: "deleted", barrier } });
+    await saving;
+    f.watch(65);
+    await f.flush();
+    const latest = f.chrome.testState.runtimeMessages.findLast(
+        (m) => m.operation?.kind === "upsertSessionSnapshot"
+    ).operation;
+    assert.notEqual(latest.session.id, pending.op.session.id);
+    assert.equal(latest.earlierRanges, undefined);
+    assert.ok(latest.session.watchedRanges.every((range) => range.startAt >= barrier));
+    assert.equal(f.entry().sessions, 1);
+    assert.equal(f.entry().watchedSeconds, 65);
+});
+
+test("an invalidated extension document stops watch timers and never resumes an old session", async (t) => {
+    const f = await createLiveWatchFixture(t);
+    f.watch(65);
+    f.flush();
+    await waitForCondition(() => f.entry()?.watchedSeconds === 65);
+    await waitForAsyncCallbacks();
+    const count = f.chrome.testState.runtimeMessages.length;
+    const runtimeId = f.chrome.runtime.id;
+    f.chrome.runtime.id = undefined;
+    f.play(5);
+    f.tick();
+    for (const delay of [5000, 15000]) {
+        assert.ok(f.intervals.some((interval) => interval.ms === delay && interval.cleared));
+    }
+    f.chrome.runtime.id = runtimeId;
+    // A queued callback or a later play event on the old video must not reactivate the document.
+    f.video.dispatchEvent(new f.dom.window.Event("playing"));
+    f.watch(65);
+    f.flush();
+    f.dom.window.dispatchEvent(new f.dom.window.Event("pagehide"));
+    await waitForAsyncCallbacks();
+    assert.equal(f.chrome.testState.runtimeMessages.length, count);
+    assert.equal(f.entry().watchedSeconds, 65);
+});
+
+test("closed sessions keep one backoff across unrelated options and recover the exact final snapshot", async (t) => {
+    const f = await createLiveWatchFixture(t);
+    const { window } = f.dom;
+    f.watch(60);
+    f.flush();
+    await waitForCondition(() => f.entry()?.watchedSeconds === 60);
+    await waitForAsyncCallbacks();
+    const retries = new Map();
+    const schedule = window.setTimeout.bind(window);
+    const cancel = window.clearTimeout.bind(window);
+    let sequence = 0;
+    window.setTimeout = (fn, ms, ...args) => {
+        if (![5000, 10000, 20000, 40000, 300000].includes(ms)) return schedule(fn, ms, ...args);
+        const id = --sequence;
+        retries.set(id, {
+            ms,
+            fire: () => {
+                retries.delete(id);
+                fn(...args);
+            },
+        });
+        return id;
+    };
+    window.clearTimeout = (id) => {
+        if (!retries.delete(id)) cancel(id);
+    };
+    const send = f.chrome.runtime.sendMessage;
+    const sent = [];
+    let fail = true;
+    f.chrome.runtime.sendMessage = (message, reply) => {
+        if (message.operation?.kind === "upsertSessionSnapshot") {
+            sent.push(JSON.parse(JSON.stringify(message.operation)));
+            if (fail) return reply({ ok: false, error: "Storage temporarily unavailable" });
+        }
+        send(message, reply);
+    };
+    f.watch(15);
+    f.state.ended = true;
+    f.video.dispatchEvent(new window.Event("ended"));
+    await waitForCondition(() => retries.size > 0);
+    for (const level of [105, 110, 115]) {
+        for (const listener of f.chrome.testState.storageChangeListeners)
+            listener({ videoBrightnessLevel: { newValue: level } }, "sync");
+        await waitForAsyncCallbacks();
+    }
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].session.closed, true);
+    assert.equal(sent[0].session.watchedSeconds, 75);
+    const expected = [5000, 10000, 20000, 40000, 300000, 300000];
+    for (const [index, delay] of expected.entries()) {
+        assert.equal(retries.size, 1);
+        const [timer] = retries.values();
+        assert.equal(timer.ms, delay);
+        fail = index !== expected.length - 1;
+        timer.fire();
+        await waitForAsyncCallbacks();
+        assert.equal(sent.length, index + 2);
+        assert.deepEqual(sent.at(-1), sent[0]);
+    }
+    await waitForCondition(() => f.entry()?.watchedSeconds === 75);
+    assert.equal(f.entry().sessions, 1);
+    assert.equal(f.entry().sessionDetails[0].closed, true);
+    assert.equal(retries.size, 0);
+});
 
 test("same-player URL fragments preserve sub-threshold live watch time", async (t) => {
     const f = await createLiveWatchFixture(t, { liveWatchHistoryMinMinutes: 1 });
@@ -4605,6 +5099,107 @@ test("same-player URL fragments preserve sub-threshold live watch time", async (
     f.video.dispatchEvent(new f.dom.window.Event("ended"));
     await waitForCondition(() => f.entry()?.watchedSeconds === 90);
     assert.equal(f.entry().sessions, 1);
+});
+
+test("continuous progress across fractional clock ticks does not retire the first ranges", async (t) => {
+    const f = await createLiveWatchFixture(t);
+    const start = f.state.nowMs;
+    // 한 시계는 0.25ms 단위이고 다른 시계는 정수 ms로 같은 경계를 기록한다.
+    for (let i = 0; i < 480; i++) {
+        f.clock.advance(i % 2 ? 4999.75 : 5000.25);
+        f.state.nowMs += i % 2 ? 4999 : 5001;
+        f.state.mediaTime += 5.001;
+        f.tick();
+    }
+    f.flush();
+    await waitForCondition(() => f.entry()?.watchedSeconds === 2400);
+    const ranges = f.entry().sessionDetails[0].watchedRanges;
+    assert.equal(ranges.length, 1);
+    assert.equal(ranges[0].startAt, start);
+    assert.equal(ranges[0].endAt, start + 2400000);
+});
+
+test("a real millisecond pause, incomplete media progress and a wall clock jump remain separate ranges", async (t) => {
+    const f = await createLiveWatchFixture(t);
+    const { Event } = f.dom.window;
+    f.watch(60);
+    f.state.paused = true;
+    f.video.dispatchEvent(new Event("pause"));
+    await waitForCondition(() => f.entry()?.watchedSeconds === 60);
+    f.clock.advance(1);
+    f.state.nowMs++;
+    f.state.paused = false;
+    f.video.dispatchEvent(new Event("play"));
+    f.play(5);
+    f.tick();
+    f.play(5);
+    f.state.mediaTime -= 0.001;
+    f.tick();
+    f.state.nowMs += 5000;
+    f.play(5);
+    f.tick();
+    f.flush();
+    await waitForCondition(() => f.entry()?.watchedSeconds === 74);
+    const ranges = f.entry().sessionDetails[0].watchedRanges;
+    assert.deepEqual(
+        Array.from(ranges.slice(1), (row, i) => row.startAt - ranges[i].endAt),
+        [1, 1, 5000]
+    );
+});
+
+test("hidden playback still counts real progress when the 5s tracking interval runs only once a minute", async (t) => {
+    const f = await createLiveWatchFixture(t);
+    const { document, Event } = f.dom.window;
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    for (let i = 0; i < 240; i++) {
+        f.play(0.25);
+        f.video.dispatchEvent(new Event("timeupdate"));
+    }
+    assert.equal(f.entry(), undefined, "time updates do not directly write snapshots");
+    f.tick();
+    f.flush();
+    await waitForAsyncCallbacks();
+    assert.equal(f.entry()?.watchedSeconds, 60);
+    // A normal tick immediately after an event must not count the interval again.
+    f.tick();
+    for (let i = 0; i < 60; i++) {
+        f.play(1);
+        f.video.dispatchEvent(new Event("timeupdate"));
+        if (i % 5 === 4) f.tick();
+    }
+    f.flush();
+    await waitForCondition(() => f.entry()?.watchedSeconds === 120);
+    assert.equal(f.entry().sessions, 1);
+});
+
+test("hidden progress samples exclude stalls, seeks and paused time and keep the cap across a silent gap", async (t) => {
+    const f = await createLiveWatchFixture(t);
+    const { document, Event } = f.dom.window;
+    f.watch(60);
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    const emit = (type) => f.video.dispatchEvent(new Event(type));
+    for (let i = 0; i < 8; i++) {
+        f.clock.advance(1000);
+        f.state.nowMs += 1000;
+        emit("timeupdate");
+    }
+    f.state.mediaTime += 200;
+    emit("seeking");
+    emit("seeked");
+    f.play(8);
+    emit("timeupdate");
+    f.state.paused = true;
+    emit("pause");
+    await waitForCondition(() => f.entry()?.watchedSeconds === 68);
+    f.play(30);
+    emit("timeupdate");
+    f.state.paused = false;
+    emit("play");
+    f.play(60);
+    emit("timeupdate");
+    f.flush();
+    await waitForCondition(() => f.entry()?.watchedSeconds === 78);
 });
 
 test("live watch history counts partial progress before a delayed waiting event at each playback rate", async (t) => {
@@ -6250,7 +6845,7 @@ test("VOD skip control follows the adjacent native time fade through control upd
     assert.equal(dom.window.getComputedStyle(pill).opacity, "0");
 });
 
-test("live fast-forward button seeks to the buffered live edge", async () => {
+test("live fast-forward button seeks to the buffered live edge", async (t) => {
     const chrome = createFakeChrome({
         sync: {
             skipLivePauseResumeEnabled: false,
@@ -6271,6 +6866,7 @@ test("live fast-forward button seeks to the buffered live edge", async () => {
     );
     const { document } = dom.window;
     const video = document.getElementById("video");
+    video.play = t.mock.fn(async () => {});
     const controls = document.getElementById("controls");
     const play = document.getElementById("play");
     document.body.classList.add("pzp-pc");
@@ -6347,6 +6943,7 @@ test("live fast-forward button seeks to the buffered live edge", async () => {
         button.click();
 
         assert.equal(video.currentTime, 42);
+        assert.equal(video.play.mock.callCount(), 1);
     } finally {
         for (const listener of chrome.testState.storageChangeListeners) {
             listener({ skipControlEnabled: { newValue: false } }, "sync");
@@ -6356,7 +6953,7 @@ test("live fast-forward button seeks to the buffered live edge", async () => {
     }
 });
 
-test("live fast-forward button jumps to the seekable live edge on a time-machine channel", async () => {
+test("live fast-forward button jumps to the seekable live edge on a time-machine channel", async (t) => {
     const chrome = createFakeChrome({
         sync: {
             skipLivePauseResumeEnabled: false,
@@ -6377,6 +6974,7 @@ test("live fast-forward button jumps to the seekable live edge on a time-machine
     );
     const { document } = dom.window;
     const video = document.getElementById("video");
+    video.play = t.mock.fn(async () => {});
     const controls = document.getElementById("controls");
     const play = document.getElementById("play");
 
@@ -6430,6 +7028,7 @@ test("live fast-forward button jumps to the seekable live edge on a time-machine
         button.click();
 
         assert.equal(video.currentTime, 200);
+        assert.equal(video.play.mock.callCount(), 1);
     } finally {
         for (const listener of chrome.testState.storageChangeListeners) {
             listener({ skipControlEnabled: { newValue: false } }, "sync");
@@ -7397,6 +7996,83 @@ test("volume tooltip covers main volume controls while staying anchored to the s
     const secondaryWheel = new dom.window.WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY: -100 });
     document.getElementById("secondary-volume").dispatchEvent(secondaryWheel);
     assert.equal(secondaryWheel.defaultPrevented, false);
+});
+
+test("one speaker hover shows the percentage when the slider opens, but stale expansion must not reopen it", async (t) => {
+    const { dom, document, hover, tooltip, video, chrome } = await createVolumeTooltipPage(t);
+    const slider = document.getElementById("slider");
+    const rect = slider.getBoundingClientRect;
+    let width = 0;
+    slider.getBoundingClientRect = () => ({ ...rect(), width, right: 200 + width });
+    const watching = new Set();
+    let deliver;
+    let subscriptions = 0;
+    dom.window.ResizeObserver = class {
+        constructor(callback) {
+            deliver = callback;
+            subscriptions++;
+        }
+        observe(target) {
+            watching.add(target);
+        }
+        disconnect() {
+            watching.clear();
+        }
+    };
+    video.volume = 0.98;
+    hover("speaker");
+    assert.equal(tooltip(), null);
+    hover("speaker-icon");
+    assert.equal(subscriptions, 1, "the same expanding slider needs only one size observation");
+    assert.deepEqual([...watching], [slider]);
+    deliver();
+    assert.equal(tooltip(), null);
+    width = 8;
+    deliver();
+    assert.equal(tooltip().textContent, "98%");
+    assert.equal(tooltip().style.left, "240px");
+    assert.equal(watching.size, 0);
+    hover("unrelated");
+    for (const leave of [
+        () => hover("unrelated"),
+        () => changePlayerDisplayOptions(chrome, { volumeTooltipEnabled: false }),
+        () => video.remove(),
+    ]) {
+        changePlayerDisplayOptions(chrome, { volumeTooltipEnabled: true });
+        width = 0;
+        hover("speaker-icon");
+        assert.equal(watching.size, 1);
+        leave();
+        await waitForAsyncCallbacks();
+        width = 72;
+        deliver();
+        assert.equal(tooltip(), null);
+        assert.equal(watching.size, 0);
+    }
+});
+
+test("stationary volume percentage leaves with its native controls and ignores unrelated player classes", async (t) => {
+    const { document, hover, tooltip } = await createVolumeTooltipPage(t, "/video/123");
+    const player = document.querySelector(".pzp-pc");
+    player.classList.add("pzp-pc--controls");
+    hover("speaker");
+    assert.ok(tooltip());
+    player.classList.add("pzp-pc--muted");
+    await waitForAsyncCallbacks();
+    assert.ok(tooltip());
+    player.classList.remove("pzp-pc--controls");
+    await waitForAsyncCallbacks();
+    assert.equal(tooltip(), null);
+    player.classList.add("pzp-pc--controls");
+    hover("speaker");
+    assert.ok(tooltip());
+    const next = player.cloneNode(false);
+    player.after(next);
+    next.append(document.getElementById("main-video"), document.getElementById("volume-area"));
+    await waitForAsyncCallbacks();
+    next.classList.remove("pzp-pc--controls");
+    await waitForAsyncCallbacks();
+    assert.equal(tooltip(), null, "a reused volume control must not keep observing the abandoned player");
 });
 
 test("volume percentage stays fixed as the volume bar expands", async (t) => {

@@ -95,7 +95,8 @@
     let userOff = false,
         expanded = false,
         stateLoaded = false,
-        stateRevision = 0;
+        stateRevision = 0,
+        removeStorageListener = null;
     let intensityOverride = null,
         persistTimer = 0,
         persistRevision = 0;
@@ -184,17 +185,17 @@
         return clampIntensity(intensityOverride ?? options.ambientIntensity);
     }
 
-    function strength() {
-        return (intensity() / 100).toFixed(2);
-    }
-
     function renderStrength() {
-        layer?.style.setProperty("--bcam-strength", strength());
+        const value = intensity();
+        const strength = (value / 100).toFixed(2);
+        if (layer && layer.style.getPropertyValue("--bcam-strength") !== strength)
+            layer.style.setProperty("--bcam-strength", strength);
         if (!strengthInput) return;
-        const value = String(intensity());
-        if (strengthInput.value !== value) strengthInput.value = value;
+        const step = String(CheeseSpannerSettings.getEffectSliderStep(value));
+        if (strengthInput.step !== step) strengthInput.step = step;
+        if (strengthInput.value !== String(value)) strengthInput.value = String(value);
         const text = `${value}%`;
-        strengthInput.setAttribute("aria-valuetext", text);
+        if (strengthInput.getAttribute("aria-valuetext") !== text) strengthInput.setAttribute("aria-valuetext", text);
         if (strengthValue.textContent !== text) strengthValue.textContent = text;
     }
 
@@ -216,7 +217,7 @@
                 context = null;
             }
         }
-        layer.style.setProperty("--bcam-strength", strength());
+        renderStrength();
         document.body.append(layer);
         return true;
     }
@@ -531,7 +532,10 @@
         event.stopPropagation();
         // Only a real drag or key may queue the synced option; page-dispatched input is ignored.
         if (!event.isTrusted || event.currentTarget !== strengthInput || !validMenuRow(strengthRow)) return;
-        intensityOverride = clampIntensity(strengthInput.value);
+        intensityOverride = CheeseSpannerSettings.snapEffectSliderEdit(
+            clampIntensity(strengthInput.value),
+            intensity()
+        );
         renderStrength();
         if (persistTimer) window.clearTimeout(persistTimer);
         persistTimer = window.setTimeout(persistIntensity, PERSIST_DELAY_MS);
@@ -599,6 +603,7 @@
     }
 
     function buildMenu(container) {
+        root.utils.removeClonedPlayerControls(container, ROW_ID, STRENGTH_ID);
         menu = container;
         menuRow = document.createElement("div");
         // The two buttons are the menu items; the row itself only lays them out.
@@ -646,7 +651,6 @@
         strengthInput.type = "range";
         strengthInput.min = "10";
         strengthInput.max = "100";
-        strengthInput.step = "5";
         strengthValue = document.createElement("span");
         strengthValue.className = "pzp-ui-setting-home-item__value";
         strengthValue.setAttribute("aria-hidden", "true");
@@ -683,7 +687,12 @@
 
     function syncMenu() {
         const container = active && stateLoaded && player ? player.querySelector(SETTINGS_MENU) : null;
-        if (menuRow && menu === container && menuRow.parentElement === container) {
+        if (
+            menuRow &&
+            menu === container &&
+            menuRow.parentElement === container &&
+            strengthRow.parentElement === container
+        ) {
             // Keep the slider directly under its row even if native rows were inserted between them.
             if (menuRow.nextElementSibling !== strengthRow) menuRow.after(strengthRow);
             return;
@@ -757,6 +766,7 @@
     }
 
     function relevantMutations(rows) {
+        if (menuRow && (!menuRow.isConnected || !strengthRow.isConnected)) return true;
         return rows.some((row) => {
             const hasPopup = (node) =>
                 node instanceof Element &&
@@ -806,7 +816,7 @@
         document.addEventListener("scroll", onScroll, { capture: true, passive: true });
         document.addEventListener("fullscreenchange", scheduleLayout);
         document.addEventListener("visibilitychange", onVisibilityChange);
-        globalThis.chrome?.storage?.onChanged?.addListener(onStorageChanged);
+        removeStorageListener = root.utils.startStorageChangeListener(onStorageChanged, "local");
         stateLoaded = false;
         sync();
         void loadPlayerState();
@@ -828,7 +838,8 @@
         document.removeEventListener("scroll", onScroll, { capture: true });
         document.removeEventListener("fullscreenchange", scheduleLayout);
         document.removeEventListener("visibilitychange", onVisibilityChange);
-        globalThis.chrome?.storage?.onChanged?.removeListener(onStorageChanged);
+        removeStorageListener?.();
+        removeStorageListener = null;
         stateRevision++;
         removeMenu();
         bindVideo(null);
@@ -861,10 +872,12 @@
     });
     bindFeatureOptions((next) => {
         if (disposed) return;
+        const changed = next.ambientIntensity !== options.ambientIntensity;
         options = next;
+        if (!persistTimer && changed) intensityOverride = null;
         if (!enabled()) stopUI();
-        else if (active) renderStrength();
-        else start();
+        else if (!active) start();
+        else if (changed) renderStrength();
     });
     onReady(() => {
         ready = true;

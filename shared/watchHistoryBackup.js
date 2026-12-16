@@ -4,6 +4,11 @@
 (() => {
     "use strict";
 
+    const {
+        normalizeWatchOpenDate,
+        consistentSessionTime,
+        watchHistoryStorage: { channelKey },
+    } = globalThis.CheeseSpanner.utils;
     const KIND = "cheese-spanner.watch-history-backup";
     const FORMAT_VERSION = 1;
     const DAY_MS = 86400000;
@@ -15,7 +20,7 @@
         recordAliases: 2000,
         sessionDetails: 300,
         retiredSessionCheckpoints: 1000,
-        watchedRanges: 200,
+        watchedRanges: globalThis.CheeseSpanner.utils.watchHistoryStorage.maxSessionRanges,
         titleHistory: 20,
         messagesPerRecord: 500,
         messagesTotal: 3000,
@@ -231,33 +236,7 @@
             dailySeconds: daily(value.dailySeconds, ctx),
         };
         if (out.id !== out.id.trim() || out.leftAt < out.enteredAt) fail();
-        let exceedsWallTime = out.watchedSeconds > Math.ceil((out.leftAt - out.enteredAt) / 1000);
-        for (const [date, seconds] of Object.entries(out.dailySeconds)) {
-            if (seconds > 0 && (date < kstDate(out.enteredAt) || date > kstDate(out.leftAt))) fail();
-            const start = dateStart(date, ctx);
-            const available = Math.max(0, Math.min(out.leftAt, start + DAY_MS) - Math.max(out.enteredAt, start));
-            if (seconds > Math.ceil(available / 1000) + 1) exceedsWallTime = true;
-        }
-        // The collector floors the session total and rounds each positive day's total independently.
-        // For n represented days, sum(round(day)) - floor(sum(day)) cannot exceed ceil(n / 2).
-        const positiveDailySeconds = Object.values(out.dailySeconds).filter((seconds) => seconds > 0);
-        const dailyTotal = positiveDailySeconds.reduce((sum, seconds) => safeAdd(sum, seconds), 0);
-        const rounding = Math.ceil(positiveDailySeconds.length / 2);
-        if (dailyTotal - out.watchedSeconds > rounding) fail();
-        // A clock rollback compresses wall times but the collector measures play on a monotonic clock.
-        // Accept that excess only when bounded KST day totals independently account for the elapsed amount.
-        if (exceedsWallTime) {
-            const dayCount =
-                Math.floor((out.leftAt + KST_OFFSET_MS) / DAY_MS) -
-                Math.floor((out.enteredAt + KST_OFFSET_MS) / DAY_MS) +
-                1;
-            if (
-                positiveDailySeconds.some((seconds) => seconds > DAY_MS / 1000) ||
-                out.watchedSeconds > dayCount * (DAY_MS / 1000) ||
-                out.watchedSeconds - dailyTotal > rounding
-            )
-                fail();
-        }
+        if (!consistentSessionTime(out)) fail();
         if (typeof value.closed !== "boolean") fail();
         spend(ctx, value.closed ? 4 : 5);
         if (retired) {
@@ -388,7 +367,8 @@
             fail();
         if (out.id.startsWith("live:")) {
             if (out.id !== `live:${out.liveId}`) fail();
-        } else if (!out.channelId || out.id.split(":")[1] !== out.channelId || out.liveId) fail();
+        } else if (!out.channelId || channelKey(out.id.split(":")[1]) !== channelKey(out.channelId) || out.liveId)
+            fail();
         if (out.firstWatchedAt && out.lastWatchedAt && out.lastWatchedAt < out.firstWatchedAt) fail();
         for (const row of [...(out.watch.sessionDetails || []), ...out.watch.retiredSessionCheckpoints]) {
             if (
@@ -397,16 +377,7 @@
             )
                 fail();
         }
-        if (out.liveOpenDate) {
-            const date = out.liveOpenDate.match(/^\d{4}-\d{2}-\d{2}/)?.[0];
-            if (!date) fail();
-            dateStart(date, ctx);
-            const text = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?$/.test(out.liveOpenDate)
-                ? `${out.liveOpenDate.replace(" ", "T")}+09:00`
-                : out.liveOpenDate;
-            const at = Date.parse(text);
-            if (!Number.isFinite(at) || at <= 0 || at > ctx.now + FUTURE_SKEW_MS) fail();
-        }
+        if (out.liveOpenDate && normalizeWatchOpenDate(out.liveOpenDate, ctx.now) !== out.liveOpenDate) fail();
         return out;
     }
 
@@ -441,7 +412,7 @@
                 !sourceRecordId.startsWith("channel:") ||
                 !targetRecordId.startsWith("live:") ||
                 !target ||
-                sourceRecordId.split(":")[1] !== target.channelId ||
+                channelKey(sourceRecordId.split(":")[1]) !== channelKey(target.channelId) ||
                 sources.has(sourceRecordId) ||
                 byId.has(sourceRecordId)
             )
@@ -513,20 +484,10 @@
     }
 
     function storedTitle(value, now) {
-        if (typeof value === "string") return { title: value, firstSeenAt: 0, lastSeenAt: 0 };
-        object(value);
-        const firstSeenAt = globalThis.CheeseSpanner.utils.normalizeWatchMetadataTime(
-            value.firstSeenAt ?? value.seenAt ?? value.createdAt,
-            now
-        );
-        return {
-            title: storedString(value.title ?? value.name ?? value.value),
-            firstSeenAt,
-            lastSeenAt: Math.max(
-                firstSeenAt,
-                globalThis.CheeseSpanner.utils.normalizeWatchMetadataTime(value.lastSeenAt ?? value.updatedAt, now)
-            ),
-        };
+        if (typeof value !== "string") object(value);
+        const row = globalThis.CheeseSpanner.utils.storedTitleRow(value, now);
+        row.title = storedString(row.title);
+        return row;
     }
 
     function storedReplayVideoNo(value) {
@@ -558,7 +519,7 @@
             parsed.password ||
             parsed.port ||
             !/^[A-Za-z0-9_-]{1,100}$/.test(linkedChannelId) ||
-            (channelId && linkedChannelId !== channelId)
+            (channelId && channelKey(linkedChannelId) !== channelKey(channelId))
         )
             fail();
         for (const key of parsed.searchParams.keys()) {
@@ -566,7 +527,7 @@
         }
         // The existing live-link normalizer accepts encoded channel IDs, a trailing slash, query and hash.
         // Check its source identity and origin before emitting the canonical address used by the history page.
-        return `https://chzzk.naver.com/live/${linkedChannelId}`;
+        return `https://chzzk.naver.com/live/${channelId || linkedChannelId}`;
     }
 
     function projectRecord(value, id, now) {
@@ -592,6 +553,7 @@
         const rawChannelId = storedString(value.channelId);
         string(rawChannelId, 100);
         const channelId = rawChannelId.trim();
+        const openDate = storedString(value.liveOpenDate);
         return {
             id,
             channelId,
@@ -605,7 +567,7 @@
             channelName: storedString(value.channelName),
             title: storedString(value.title),
             titleHistory: array(value.titleHistory ?? [], LIMITS.titleHistory).map((row) => storedTitle(row, now)),
-            liveOpenDate: storedString(value.liveOpenDate),
+            liveOpenDate: typeof openDate === "string" ? normalizeWatchOpenDate(openDate, now) || "" : openDate,
             liveUrl: storedLiveUrl(value.liveUrl, channelId),
             thumbnailUrl: globalThis.CheeseSpanner.utils.normalizeHistoryThumbnailUrl(value.thumbnailUrl),
             replayVideoNo: storedReplayVideoNo(value),

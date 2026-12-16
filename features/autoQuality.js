@@ -53,17 +53,20 @@
     let domObserver = null;
     let removePageChangeDetection = null;
     let runtimeInstalled = false;
+    let optionsLoaded = false;
     let adblockReadyListenerInstalled = false;
     let playbackStartupHref = "";
     let playbackStartupReadyAt = 0;
 
     const {
         bindFeatureOptions,
+        createContextLossGuard,
         createMutationObserverSync,
         createThrottledDomSync,
         isPlaybackRoute,
         isVodRoute,
         mutationMatchesSelector,
+        playerMutations,
         onReady,
         startPageChangeDetection,
     } = CheeseSpanner.utils;
@@ -71,13 +74,17 @@
         () => requestQualityApplyBurst(RECOVERY_BURST_WINDOW_MS),
         DOM_APPLY_THROTTLE_MS
     );
+    const stopIfContextLost = createContextLossGuard(() => {
+        teardownRuntime();
+        publishState(false);
+    });
 
     function isSupportedRoute() {
         return isPlaybackRoute();
     }
 
     function isEnabled() {
-        return featureOptions.autoQualityEnabled && isSupportedRoute();
+        return !stopIfContextLost() && featureOptions.autoQualityEnabled && isSupportedRoute();
     }
 
     function getSharedStartTimeSeconds() {
@@ -117,9 +124,9 @@
         return Math.max(delayMs, remainingMs > 0 ? remainingMs : 0);
     }
 
-    function publishState() {
+    function publishState(enabled = isEnabled()) {
         const state = {
-            enabled: isEnabled(),
+            enabled,
             quality: preferredQuality,
         };
         const serializedState = JSON.stringify(state);
@@ -305,6 +312,7 @@
     }
 
     function handlePageChange() {
+        if (stopIfContextLost()) return;
         if (location.href === lastUrl) return;
         lastUrl = location.href;
         resetAdblockGate();
@@ -325,7 +333,10 @@
 
     function mutationCouldAffectQuality(mutation) {
         if (isVodRoute()) return mutationMatchesSelector(mutation, "video");
-        return mutationMatchesSelector(mutation, "video, [class*='pzp'], [id*='player'], [class*='player']");
+        return mutationMatchesSelector(
+            mutation,
+            "video, :is([class*='pzp'], [id*='player'], [class*='player']):not(.cheese-spanner-player-tooltip)"
+        );
     }
 
     function startDomObserver() {
@@ -335,7 +346,7 @@
             onMutations(mutations) {
                 handlePageChange();
                 if (!isEnabled()) return;
-                if (!mutations.some(mutationCouldAffectQuality)) return;
+                if (!playerMutations(mutations).some(mutationCouldAffectQuality)) return;
                 scheduleDomApply();
             },
             // onBodyReady(observer, target)의 인자를 창 길이로 넘기지 않는다.
@@ -364,7 +375,7 @@
     }
 
     function installRuntime() {
-        if (runtimeInstalled) return;
+        if (runtimeInstalled || stopIfContextLost()) return;
         runtimeInstalled = true;
         installAdblockReadyListener();
         if (!removePageChangeDetection) {
@@ -377,6 +388,7 @@
 
     function teardownRuntime() {
         runtimeInstalled = false;
+        scheduleDomApply.cancel();
         clearAutoQualityTimers();
         stopDomObserver();
         uninstallAdblockReadyListener();
@@ -388,6 +400,15 @@
 
     // bindFeatureOptions가 옵션 변경 시 호출하는 진입점으로, 런타임 설치/해제 여부를 여기서 결정한다.
     function applyOptions(options) {
+        if (stopIfContextLost()) return;
+        if (
+            optionsLoaded &&
+            featureOptions.autoQualityEnabled === options.autoQualityEnabled &&
+            featureOptions.autoQualityPreferred === options.autoQualityPreferred &&
+            featureOptions.adblockPopupEnabled === options.adblockPopupEnabled
+        )
+            return;
+        optionsLoaded = true;
         featureOptions = options;
         preferredQuality = options.autoQualityPreferred;
         if (!featureOptions.adblockPopupEnabled || isAdblockReadyForCurrentUrl()) {

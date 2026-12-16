@@ -129,6 +129,51 @@ ${MENU}</div></main></div></body></html>`,
     };
 }
 
+for (const replacement of ["cloned menu", "cleared rows", "cloned sliders"]) {
+    test(`player settings keep one keyboard-accessible set of controls after replacement: ${replacement}`, async (t) => {
+        const f = await fixture(t, Object.keys(FEATURE_ROWS));
+        const ids = [
+            ...Object.values(FEATURE_ROWS),
+            "cheese-spanner-ambient-strength",
+            "cheese-spanner-brightness-control",
+        ];
+        const original = f.menu();
+        const clones = [];
+        if (replacement === "cloned menu") {
+            const copy = original.cloneNode(true);
+            clones.push(...copy.querySelectorAll('[id^="cheese-spanner-"]'));
+            original.replaceWith(copy);
+        } else if (replacement === "cleared rows") {
+            for (const id of ids) f.doc.getElementById(id).remove();
+        } else {
+            for (const id of ids.slice(-2)) {
+                const row = f.doc.getElementById(id);
+                const copy = row.cloneNode(true);
+                clones.push(copy);
+                row.replaceWith(copy);
+            }
+        }
+        await waitForCondition(
+            () =>
+                clones.every((node) => !node.isConnected) &&
+                ids.every((id) => f.menu().querySelectorAll("#" + id).length === 1)
+        );
+        assert.equal(f.menuListenerOrder().length, 4);
+        const rows = [...f.menu().children].filter((row) => row.hasAttribute("data-cheese-spanner-menu-entry"));
+        assert.equal(rows.length, 4);
+        let current = f.last();
+        for (const row of rows) {
+            const next = row.matches('[role="menuitem"]') ? row : row.querySelector('[role="menuitem"]');
+            assert.equal(f.press(current, "ArrowDown").defaultPrevented, true);
+            assert.equal(f.doc.activeElement, next);
+            current = next;
+        }
+        assert.equal(f.press(current, "ArrowDown").defaultPrevented, true);
+        assert.equal(f.doc.activeElement, f.first());
+        assert.equal(f.press(f.first(), "ArrowDown").defaultPrevented, false);
+    });
+}
+
 for (const order of [
     ["stream", "ambient"],
     ["ambient", "stream"],

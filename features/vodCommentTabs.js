@@ -275,6 +275,7 @@
         // 문서에서 빠진 패널의 scrollTop은 0이라, 저장하면 onScroll이 기록한 실제 위치를 덮어써요.
         if (!commentView.isCommentsVisible() || !commentView.getPanel()?.isConnected) return;
         commentRepository.setScrollTop(commentView.getScrollTop(), {
+            anchor: commentView.getScrollAnchor(),
             order: activeOrder,
             videoNo: currentVideoNo,
         });
@@ -351,7 +352,11 @@
     }
 
     function loadMoreComments(focusRequest = null) {
-        const promise = commentRepository.loadMore({ order: activeOrder, videoNo: currentVideoNo });
+        const promise = commentRepository.loadMore({
+            order: activeOrder,
+            videoNo: currentVideoNo,
+            retry: focusRequest?.action === "retry-more",
+        });
         return presentRequest(promise, { focusRequest });
     }
 

@@ -110,7 +110,7 @@
         "[class^='pzp']",
         "[class*=' pzp']",
     ]);
-    const PLAYER_MUTATION_SELECTOR = `video, ${PLAYER_DISCOVERY_SELECTORS.join(", ")}`;
+    const PLAYER_MUTATION_SELECTOR = `video, :is(${PLAYER_DISCOVERY_SELECTORS.join(", ")}):not(.cheese-spanner-player-tooltip)`;
     const EXTENSION_PREVIEW_VIDEO_SELECTOR =
         "[data-bcfp-player-mount], .bcfp-player, [data-bcfp-tooltip], [data-bcmv-video]";
     // MAIN world라 content.js를 쓸 수 없어 같은 이름·같은 문자열 사본을 둔다(release-safety 테스트가 일치 확인).
@@ -213,8 +213,9 @@
     function clearRouteMediaGate() {
         const gate = routeMediaGate;
         routeMediaGate = null;
-        if (!gate) return;
-        for (const type of ROUTE_MEDIA_LOAD_EVENTS) gate.video.removeEventListener(type, gate.onLoad, true);
+        const video = gate?.videoRef.deref();
+        if (!video) return;
+        for (const type of ROUTE_MEDIA_LOAD_EVENTS) video.removeEventListener(type, gate.onLoad, true);
     }
 
     // URL이 먼저 바뀌면 같은 video에 이전 방송·영상이 남아 있다. 새 매체가 실제로 로드되기 전(소스 변경이나
@@ -231,11 +232,13 @@
         if (!(video instanceof HTMLVideoElement)) return;
         const source = readLooseProp(video, "currentSrc");
         // 아직 이전 경로의 스트림으로 막혀 있던 매체는 그 경로의 것으로 남기고, 아니면 떠나는 경로의 매체로 기억한다.
-        const stillGated = previousGate?.video === video && previousGate.source === source;
+        const stillGated = previousGate?.videoRef.deref() === video && previousGate.source === source;
         if (!stillGated) rememberRouteMediaOwner(video, previousRouteKey);
         const owner = routeMediaOwners.get(video);
         if (owner?.source === source && owner.route === nextRouteKey) return;
-        const gate = { video, source, onLoad: null, withheldSelection: false };
+        // 영상이 일시적으로 분리됐다가 돌아오면 같은 매체인지 계속 확인한다.
+        // 로드 이벤트 없이 버린 영상과 그 부모의 채팅 목록까지 붙잡지는 않는다.
+        const gate = { videoRef: new WeakRef(video), source, onLoad: null, withheldSelection: false };
         gate.onLoad = () => {
             if (routeMediaGate !== gate) return;
             releaseRouteMediaGate(gate);
@@ -251,12 +254,12 @@
     function releaseRouteMediaGate(gate) {
         if (routeMediaGate !== gate) return;
         clearRouteMediaGate();
-        if (vodGuardVideo === gate.video) restartVodStartupWait(gate.video);
+        if (vodGuardVideo && vodGuardVideo === gate.videoRef.deref()) restartVodStartupWait(vodGuardVideo);
     }
 
     function isStaleRouteMedia(video) {
         const gate = routeMediaGate;
-        if (!gate || gate.video !== video) return false;
+        if (!video || gate?.videoRef.deref() !== video) return false;
         if (readLooseProp(video, "currentSrc") === gate.source) return true;
         releaseRouteMediaGate(gate);
         return false;
@@ -408,6 +411,17 @@
         urlStartSeekSeq += 1;
     }
 
+    function canCorrectVodPosition(video) {
+        // 로드 전 currentTime 쓰기는 새 소스의 기본 시작점이 되어 네이티브 첫 탐색을 막을 수 있어요.
+        return (
+            video instanceof HTMLVideoElement &&
+            video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA &&
+            !video.seeking &&
+            !isStaleRouteMedia(video) &&
+            !isNativeAdBreakActive(video)
+        );
+    }
+
     function enforceUrlStartSeek(targetSeconds, seq, startedAt) {
         const state = activeUrlStartSeek;
         if (!state || state.seq !== seq || seq !== urlStartSeekSeq || !isVodRoute()) return;
@@ -417,7 +431,7 @@
         }
 
         const video = getMainVideo();
-        if (!(video instanceof HTMLVideoElement)) return;
+        if (!canCorrectVodPosition(video)) return;
         if (Number.isFinite(video.duration) && video.duration > 0 && targetSeconds > video.duration + 1) {
             finishUrlStartSeek(seq);
             return;
@@ -427,7 +441,7 @@
         const now = performance.now();
         if (isUrlStartSeekSatisfied(video, currentTime, targetSeconds, startedAt)) {
             state.satisfiedAt = state.satisfiedAt || now;
-            if (!video.seeking && now - state.satisfiedAt >= URL_START_SEEK_STABLE_MS) {
+            if (now - state.satisfiedAt >= URL_START_SEEK_STABLE_MS) {
                 finishUrlStartSeek(seq);
             }
             return;
@@ -483,7 +497,7 @@
         }
 
         const video = getMainVideo();
-        if (!(video instanceof HTMLVideoElement)) return;
+        if (!canCorrectVodPosition(video)) return;
         if (Number.isFinite(video.duration) && video.duration > 0 && targetSeconds > video.duration + 1) return;
 
         const currentTime = Number(video.currentTime);
@@ -1091,11 +1105,11 @@
 
     // content.js isNativeAdBreakActive의 MAIN world 사본: 라이브 프리롤 wrapper 마운트, 미드롤 wrapper 표시,
     // 다시보기 본영상 pzp 루트의 pzp-pc--adbreak 중.
-    function isNativeAdBreakActive() {
+    function isNativeAdBreakActive(video = null) {
         if (document.getElementById("preAdPlayerWrapper")) return true;
         const mid = document.getElementById("midAdPlayerWrapper");
         if (mid instanceof HTMLElement && getComputedStyle(mid).display !== "none") return true;
-        const root = getMainVideo()?.closest(".pzp-pc");
+        const root = (video || getMainVideo())?.closest(".pzp-pc");
         return Boolean(root && (root.matches(".pzp-pc--adbreak") || root.querySelector(".pzp-pc--adbreak")));
     }
 
@@ -1532,7 +1546,7 @@
     }
 
     function readVodStreamQualities(video) {
-        if (routeMediaGate?.video === video) return null;
+        if (routeMediaGate?.videoRef.deref() === video) return null;
         const native = window.CheeseSpannerVodNative;
         const host = getNativeVodHost(video);
         const player = host && native?.find(host, video);
@@ -2686,6 +2700,7 @@
 
     function mutationCouldAffectPlayer(mutation) {
         if (mutation.type !== "childList") return false;
+        if (mutation.target?.closest?.("#aside-chatting, #vod-aside, #sidebar")) return false;
         for (const node of mutation.addedNodes || []) {
             if (!(node instanceof Element)) continue;
             if (node.closest(EXTENSION_PREVIEW_VIDEO_SELECTOR)) continue;
@@ -2704,12 +2719,24 @@
         if (pageObserver || !document.documentElement) return;
 
         pageObserver = new MutationObserver((mutations) => {
-            if (liveQualityBinding && !isCurrentLiveQualityBinding(liveQualityBinding)) detachLiveQualityBinding();
             if (!isPlaybackRoute()) {
+                detachLiveQualityBinding();
                 clearPageAutoApply();
                 return;
             }
-            if (mutations.some(mutationCouldAffectPlayer)) startPageAutoApply(TRACK_RECOVERY_WINDOW_MS);
+            const playerChanged = mutations.some(mutationCouldAffectPlayer);
+            const binding = liveQualityBinding;
+            // A detached player must be released even for removal-only mutations. Keep full ownership
+            // checks on player changes and immediately before native actions, not on every chat row.
+            if (
+                binding &&
+                (binding.route !== location.pathname ||
+                    !binding.host.isConnected ||
+                    !binding.host.contains(binding.video) ||
+                    (playerChanged && !isCurrentLiveQualityBinding(binding)))
+            )
+                detachLiveQualityBinding();
+            if (playerChanged) startPageAutoApply(TRACK_RECOVERY_WINDOW_MS);
         });
 
         pageObserver.observe(document.documentElement, {

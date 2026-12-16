@@ -32,8 +32,13 @@
     let blockedWrappedLiveRequests = 0;
     const wrappedLiveRequests = new WeakMap();
     const sourceInitializations = new WeakMap();
+    const guardedControllers = new Set();
+    const unconfirmedDirectSources = new WeakSet();
     const initializedSources = new WeakSet();
     const scheduleManagers = new WeakMap();
+    const MAX_PENDING_OBSERVATIONS = 32;
+    const pendingScheduleRegistrations = [];
+    const pendingSourceAssignments = [];
     const EXPLICIT_DECISION_LIMIT = 65536;
     const LEGACY_DECISION_LIMIT = 2048;
 
@@ -87,16 +92,21 @@
         );
     }
 
+    function hasDirectSourceApi(source) {
+        return (
+            isRecord(source) &&
+            typeof source.setVideoScheduleInfo === "function" &&
+            typeof source.handshakeVersion === "function" &&
+            typeof source.initAd === "function"
+        );
+    }
+
     function isKnownAdSource(controller, source) {
-        const info = ownData(source, "_videoScheduleInfo");
         return (
             active &&
             isAdController(controller) &&
-            isRecord(source) &&
-            typeof source?.setVideoScheduleInfo === "function" &&
-            typeof source.handshakeVersion === "function" &&
-            typeof source.initAd === "function" &&
-            matchesKnownAdSchedule(info, location.pathname)
+            hasDirectSourceApi(source) &&
+            matchesKnownAdSchedule(ownData(source, "_videoScheduleInfo"), location.pathname)
         );
     }
 
@@ -242,7 +252,8 @@
         wrappedLiveRequests.set(source, state);
     }
 
-    function recordBlockedSource() {
+    function recordBlockedSource(source) {
+        if (source) unconfirmedDirectSources.delete(source);
         if (/^\/video\//.test(location.pathname)) blockedVodSources++;
         else blockedLiveSources++;
         publishStatus();
@@ -457,18 +468,27 @@
                 const player = ownData(props, "player");
                 const pip = routeChannelId ? null : getPipSchedulePlayer(container, props);
                 if (!routeChannelId && !pip) return null;
+                // 라이브 중간 광고 컴포넌트는 첫 마운트(player: null) 직후 player가 채워지는 커밋에서 즉시
+                // loadWithAdSchedule을 호출할 수 있다. 같은 채널·방송의 null→인스턴스 전이는 허용하되 서로 다른
+                // non-null player 충돌은 거절한다.
+                const playerConflict =
+                    found && found.player !== player && !(routeChannelId && (found.player == null || player == null));
                 if (
                     found &&
                     (found.video !== video ||
                         found.channelId !== channelId ||
                         found.liveId !== liveId ||
-                        found.player !== player ||
+                        playerConflict ||
                         found.pip?.controller !== pip?.controller ||
                         found.pip?.video !== pip?.video ||
                         found.pip?.root !== pip?.root)
                 )
                     return null;
-                candidates.push({ fiber, props, videoRef, containerRef, refs });
+                candidates.push({ fiber, props, videoRef, containerRef, refs, player });
+                if (found && found.player == null && player != null) {
+                    found.player = player;
+                    found.props = props;
+                }
                 found ||= {
                     container,
                     video,
@@ -518,22 +538,21 @@
                             isScheduleRefCandidate(getScheduleRefs(peer, owner.container)) === candidate
                     )
             ) &&
-            owner.candidates.every(({ fiber, props, videoRef, containerRef, refs }) => {
+            owner.candidates.every(({ fiber, props, videoRef, containerRef, refs, player }) => {
                 return (
                     hasCurrentScheduleRefs(fiber, owner.container, refs) &&
                     ownData(videoRef, "current") === owner.video &&
                     ownData(containerRef, "current") === owner.container &&
                     ownData(fiber, "memoizedProps") === props &&
                     ownData(props, "liveId") === owner.liveId &&
-                    ownData(props, "player") === owner.player &&
+                    ownData(props, "player") === player &&
                     hasLiveOwnerProps(props, owner.channelId)
                 );
             })
         );
     }
 
-    function getRegisteredScheduleManager(container) {
-        const registration = scheduleManagers.get(container);
+    function getRegisteredScheduleManager(container, registration = scheduleManagers.get(container)) {
         return registration && Reflect.apply(previousWeakMapGet, registration.map, [container]) === registration.manager
             ? registration.manager
             : null;
@@ -601,18 +620,47 @@
         });
     }
 
+    function registerScheduleManager(map, container, manager, requireDisplayMatch = true) {
+        if (
+            !active ||
+            !(container instanceof Element) ||
+            !hasScheduleApi(manager) ||
+            Reflect.apply(previousWeakMapGet, map, [container]) !== manager ||
+            (requireDisplayMatch && manager.getAdDisplayContainerInfo()?.adVideoContainer !== container)
+        )
+            return;
+        const registration = scheduleManagers.get(container);
+        if (!registration || registration.map === map || !getRegisteredScheduleManager(container, registration)) {
+            Reflect.apply(previousWeakMapSet, scheduleManagers, [container, { map, manager }]);
+            wrapLiveSchedule(container, manager);
+        }
+    }
+
+    function recordPendingScheduleRegistration(map, container, manager) {
+        const existing = pendingScheduleRegistrations.find((entry) => entry.container === container);
+        if (existing) {
+            // 다른 map의 중복 등록을 보관하면 설정 확정 전에 삭제된 원래 등록이 되살아난다.
+            if (existing.map !== map && getRegisteredScheduleManager(container, existing)) return;
+            existing.map = map;
+            existing.manager = manager;
+            return;
+        }
+        if (pendingScheduleRegistrations.length < MAX_PENDING_OBSERVATIONS) {
+            pendingScheduleRegistrations.push({ map, container, manager });
+        }
+    }
+
     // 현재 GFP는 광고 컨테이너를 키로 WeakMap에 스케줄러를 등록한 후 loadWithAdSchedule을 호출한다.
     // 공유 표시 정보의 출처는 이 경계에서 관측한 등록만 약한 참조로 보관한다.
+    // 옵션 확정 직전 등록은 객체 변경 없이 대기열에 기록했다가 활성 확정 시 검증 후 반영한다.
     const wrappedWeakMapSet = function (key, value) {
         const result = Reflect.apply(previousWeakMapSet, this, arguments);
         try {
-            if (active && key instanceof Element) {
-                if (hasScheduleApi(value) && value.getAdDisplayContainerInfo()?.adVideoContainer === key) {
-                    const registration = scheduleManagers.get(key);
-                    if (!registration || registration.map === this || !getRegisteredScheduleManager(key)) {
-                        Reflect.apply(previousWeakMapSet, scheduleManagers, [key, { map: this, manager: value }]);
-                        wrapLiveSchedule(key, value);
-                    }
+            if (!stopped && key instanceof Element && hasScheduleApi(value)) {
+                if (active) {
+                    registerScheduleManager(this, key, value);
+                } else if (value.getAdDisplayContainerInfo()?.adVideoContainer === key) {
+                    recordPendingScheduleRegistration(this, key, value);
                 }
             }
         } catch (_) {
@@ -621,15 +669,30 @@
         return result;
     };
 
+    function canGuardDirectSource(controller, source) {
+        if (initializedSources.has(source)) return false;
+        if (!unconfirmedDirectSources.has(source)) return true;
+        // 설정 대기 중에는 initAd를 가로채지 않는다. SDK는 클라이언트를 할당하기 전에
+        // 모듈 로딩과 handshake를 시작하므로, 확인된 초기 데이터가 모두 남아 있을 때만 처리한다.
+        if (ownData(controller, "_client") !== null || ownData(source, "_pendingLoadModulePromise") !== null)
+            return false;
+        return ["_handshakeVersion", "_lastRequest", "_client"].every((key) => {
+            const field = Object.getOwnPropertyDescriptor(source, key);
+            return field && Object.hasOwn(field, "value") && field.value === undefined;
+        });
+    }
+
     function prepareSourceInitialization(controller) {
+        if (!active) return null;
         let state = sourceInitializations.get(controller);
         if (state) return state;
         const originalInit = controller.initAd;
         const descriptor = Object.getOwnPropertyDescriptor(controller, "initAd");
         if (descriptor && (!Object.hasOwn(descriptor, "value") || !descriptor.configurable || !descriptor.writable))
             return null;
-        state = { pending: null, wrapper: null, observed: new WeakSet() };
+        state = { pending: null, wrapper: null, observed: new WeakSet(), descriptor };
         state.wrapper = function (...args) {
+            if (!active) return Reflect.apply(originalInit, this, args);
             let pendingToBlock = null;
             if (this === controller) {
                 const pending = state.pending;
@@ -637,11 +700,11 @@
                 try {
                     const current = controller.srcObject;
                     if (isRecord(current)) {
-                        const entered = initializedSources.has(current);
+                        const canGuard = canGuardDirectSource(controller, current);
                         initializedSources.add(current);
                         const pathname = location.pathname;
                         if (
-                            !entered &&
+                            canGuard &&
                             pending?.source === current &&
                             controller.initAd === state.wrapper &&
                             isKnownAdSource(controller, current) &&
@@ -667,10 +730,11 @@
             }
             if (pendingToBlock) {
                 Reflect.apply(pendingToBlock.setter, controller, [null]);
-                recordBlockedSource();
+                recordBlockedSource(pendingToBlock.source);
             }
             return Reflect.apply(originalInit, this, args);
         };
+        if (!active) return null;
         previousDefineProperty(controller, "initAd", {
             configurable: true,
             writable: true,
@@ -678,49 +742,86 @@
             value: state.wrapper,
         });
         sourceInitializations.set(controller, state);
+        for (const ref of guardedControllers) {
+            if (!ref.deref()) guardedControllers.delete(ref);
+        }
+        guardedControllers.add(new WeakRef(controller));
         return state;
     }
 
+    function restoreSourceInitializations() {
+        for (const ref of guardedControllers) {
+            const controller = ref.deref();
+            const state = sourceInitializations.get(controller);
+            if (!state) continue;
+            sourceInitializations.delete(controller);
+            state.pending = null;
+            try {
+                if (ownData(controller, "initAd") !== state.wrapper) continue;
+                if (state.descriptor) previousDefineProperty(controller, "initAd", state.descriptor);
+                else Reflect.deleteProperty(controller, "initAd");
+            } catch (_) {
+                // 이후 잠긴 래퍼도 OFF에서는 원래 호출을 그대로 전달한다.
+            }
+        }
+        guardedControllers.clear();
+    }
+
+    function recordPendingSourceAssignment(assignment) {
+        if (!assignment.wrapped) unconfirmedDirectSources.add(assignment.source);
+        const index = pendingSourceAssignments.findIndex((entry) => entry.controller === assignment.controller);
+        if (index !== -1) pendingSourceAssignments[index] = assignment;
+        else if (pendingSourceAssignments.length < MAX_PENDING_OBSERVATIONS) pendingSourceAssignments.push(assignment);
+    }
+
+    function shouldBlockDirectSource(controller, source, setter) {
+        if (!canGuardDirectSource(controller, source)) return false;
+        const pathname = location.pathname;
+        const current = controller.srcObject;
+        const initialization = prepareSourceInitialization(controller);
+        // 설정 전에 붙은 같은 소스의 재대입은 기존 initAd 직전 검사를 유지한다.
+        if (current === source && initialization?.pending?.source === source && unconfirmedDirectSources.has(source))
+            return false;
+        if (current !== source) initialization?.observed.add(source);
+        const guarded = initialization && controller.initAd === initialization.wrapper;
+        // 이미 연결돼 있던 출처 불명의 소스에는 새로 차단을 예약하지 않는다.
+        if (current === source && !(guarded && initialization.observed.has(source))) return false;
+        if (!isKnownAdSource(controller, source)) return false;
+        if (hasChzzkPlayerSlot(controller) && active && location.pathname === pathname) {
+            if (initialization) initialization.pending = null;
+            return true;
+        }
+        if (guarded && active) initialization.pending = { source, setter };
+        return false;
+    }
+
     function applySourceAssignment(controller, key, value, originalSet) {
+        if (stopped) return Reflect.apply(originalSet, controller, [value]);
         let block = false;
         let wrapped = false;
-        let initialization = null;
+        let pending = null;
         try {
             if (key === "srcObject") {
                 wrapped = isWrappedLiveSource(value);
-                initialization = sourceInitializations.get(controller);
+                const initialization = sourceInitializations.get(controller);
                 if (initialization && initialization.pending?.source !== value) initialization.pending = null;
-                if (
+                if (wrapped && !active && isAdController(controller)) {
+                    pending = { controller, source: value, wrapped };
+                } else if (
                     !wrapped &&
                     isAdController(controller) &&
-                    typeof value?.setVideoScheduleInfo === "function" &&
-                    typeof value.handshakeVersion === "function" &&
-                    typeof value.initAd === "function" &&
+                    hasDirectSourceApi(value) &&
                     getControllerVideo(controller)
                 ) {
-                    const pathname = location.pathname;
-                    const current = controller.srcObject;
-                    initialization ||= prepareSourceInitialization(controller);
-                    if (current !== value) initialization?.observed.add(value);
-                    const observed =
-                        initialization?.observed.has(value) && controller.initAd === initialization.wrapper;
-                    if (!initializedSources.has(value) && isKnownAdSource(controller, value)) {
-                        if (
-                            hasChzzkPlayerSlot(controller) &&
-                            active &&
-                            location.pathname === pathname &&
-                            (current !== value || observed)
-                        ) {
-                            block = true;
-                            if (initialization) initialization.pending = null;
-                        } else {
-                            if (initialization && controller.initAd === initialization.wrapper) {
-                                // 이미 연결된 출처 불명의 소스를 처음 보는 경우 지연 차단을 새로 예약하지 않는다.
-                                if (current !== value || observed)
-                                    initialization.pending = { source: value, setter: originalSet };
-                            }
-                        }
-                    }
+                    if (active) block = shouldBlockDirectSource(controller, value, originalSet);
+                    else if (controller.srcObject !== value)
+                        pending = {
+                            controller,
+                            source: value,
+                            setter: originalSet,
+                            wrapped,
+                            initAd: controller.initAd,
+                        };
                 }
             } else block = isNativeAdUri(controller, value);
         } catch (_) {
@@ -735,7 +836,9 @@
         }
         const result = Reflect.apply(originalSet, controller, [block ? null : value]);
         if (block) {
-            recordBlockedSource();
+            recordBlockedSource(value);
+        } else if (pending && !active && !stopped) {
+            recordPendingSourceAssignment(pending);
         } else if (key === "srcObject" && wrapped) {
             // 바깥 연결을 보존한 뒤 내부 요청의 독립된 처리 경로를 설치한다.
             try {
@@ -820,11 +923,55 @@
         }
     };
 
+    function clearPendingObservations() {
+        pendingScheduleRegistrations.length = 0;
+        pendingSourceAssignments.length = 0;
+    }
+
+    function flushPendingObservations() {
+        const schedules = pendingScheduleRegistrations.splice(0);
+        const sources = pendingSourceAssignments.splice(0);
+        for (const { map, container, manager } of schedules) {
+            try {
+                // 등록 시점에 자기 컨테이너 매칭을 이미 확인했다. 설정 확정 전 공유 슬롯으로 전환된
+                // 중간 광고 매니저도 놓치지 않도록 여기서는 원래 WeakMap 유지 여부만 확인하고,
+                // 현재 표시 대상의 소유 검증은 loadWithAdSchedule 호출 시점의 기존 검사에 맡긴다.
+                registerScheduleManager(map, container, manager, false);
+            } catch (_) {
+                // 확인 불가한 대기 등록은 건너뛴다.
+            }
+        }
+        for (const { controller, source, setter, wrapped, initAd } of sources) {
+            try {
+                if (!active || controller.srcObject !== source || initializedSources.has(source)) continue;
+                if (wrapped) {
+                    guardWrappedLiveRequest(controller, source);
+                    continue;
+                }
+                if (controller.initAd !== initAd || !canGuardDirectSource(controller, source)) {
+                    initializedSources.add(source);
+                    continue;
+                }
+                if (!isAdController(controller) || !hasDirectSourceApi(source) || !getControllerVideo(controller))
+                    continue;
+                const initialization = prepareSourceInitialization(controller);
+                if (initialization && controller.initAd === initialization.wrapper) {
+                    initialization.observed.add(source);
+                    if (isKnownAdSource(controller, source)) initialization.pending = { source, setter };
+                }
+            } catch (_) {
+                // 확인 불가한 대기 소스는 원본 상태를 유지한다.
+            }
+        }
+    }
+
     function syncState() {
         const state = document.documentElement?.getAttribute(STATE_ATTR);
         if (state === "0") {
             active = false;
             stopped = true;
+            clearPendingObservations();
+            restoreSourceInitializations();
             // 나중에 다른 처리가 덧씌워졌으면 그 함수를 덮어쓰지 않고 원본을 통과시킨다.
             if (JSON.parse === wrappedParse) JSON.parse = previousParse;
             if (Object.defineProperty === wrappedDefineProperty) Object.defineProperty = previousDefineProperty;
@@ -837,7 +984,10 @@
                 blockedWrappedLiveRequests > 0;
         } else if (state === "1") {
             if (stopped) reloadRequired = true;
-            else active = true;
+            else if (!active) {
+                active = true;
+                flushPendingObservations();
+            }
         }
         publishStatus();
     }
@@ -856,6 +1006,7 @@
     } catch (_) {
         active = false;
         reloadRequired = true;
+        clearPendingObservations();
         if (JSON.parse === wrappedParse) JSON.parse = previousParse;
         if (Object.defineProperty === wrappedDefineProperty) Object.defineProperty = previousDefineProperty;
         if (WeakMap.prototype.set === wrappedWeakMapSet) WeakMap.prototype.set = previousWeakMapSet;

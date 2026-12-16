@@ -3,18 +3,18 @@
  *
  * 실행 컨텍스트: 확장 자체 페이지 history.html에서 로드된다. history.html은 shared/data.js를 먼저 script
  * 태그로 로드하고 그다음 이 파일을 로드한다. content script가 아니라 확장 페이지 스크립트다.
- * 하는 일: chrome.storage.local의 기록을 읽어 정규화하고, 월별 달력·목록·요약 통계를 렌더링한다.
+ * 하는 일: 워커가 제공하는 시청 기록을 정규화하고, 월별 달력·목록·요약 통계를 렌더링한다.
  * 검색/정렬, 항목 선택/삭제, 세션(입장~퇴장) 세부 보기를 제공하며, 클릭 시 치지직 API로 다시보기
- * 영상을 찾아 새 탭으로 연다. storage.onChanged를 구독해 다른 곳의 변경도 반영한다.
+ * 영상을 찾아 새 탭으로 연다. 저장 영역별 변경을 구독해 다른 곳의 변경도 반영한다.
  * 의존: globalThis.chrome.storage.local, globalThis.chrome.runtime,
  * globalThis.CheeseSpanner.utils(shared/data.js가 채움).
- * 통신: chrome.storage.local 키 "betterChzzkLiveWatchHistory"는 읽기와 변경 감지에만 사용한다.
+ * 통신: chrome.storage.local에서는 이관 전 기록 또는 변경 시각을 읽고 sync에서는 빈 화면 안내용 저장 여부·최소 시청 시간을 읽는다.
  * 삭제·초기화·다시보기 캐시는 runtime 메시지로 background 단일 writer에 요청한다.
  * api.chzzk.naver.com의 채널 영상 목록/영상 상세 API를 호출해 다시보기 videoNo를 찾는다.
  * 화면에 보이는 목록 줄의 채널마다 페이지 수명 동안 한 번 공개 채널 정보를 로그인 정보 없이 조회해
  * 검증된 프로필 사진만 장식 아이콘으로 넣는다. 조회 결과는 어떤 저장소에도 쓰지 않는다.
  * 구조(위→아래 순서):
- * - 상수/DOM 참조/전역 상태 선언 (STORAGE_KEY, API_BASE 등, 각 엘리먼트 참조, entries 등 상태 변수)
+ * - 상수/DOM 참조/전역 상태 선언 (API_BASE 등, 각 엘리먼트 참조, entries 등 상태 변수)
  * - 제목 이력/표시 텍스트 포맷터 (getEntryTitleRows, formatDateLabel, formatDuration 등)
  * - 세션 정규화/병합 (mergeContinuousSessionDetails, normalizeSessionDetails, normalizeHistory)
  * - background mutation 메시지 전송 헬퍼 (sendWatchHistoryMutation)
@@ -32,7 +32,6 @@
  *   deleteEntriesByIds)
  * - 이벤트 리스너 등록과 초기 로드 호출 (파일 최하단)
  */
-const STORAGE_KEY = "betterChzzkLiveWatchHistory";
 const WATCH_HISTORY_MESSAGE_TYPE = "cheese-spanner:watch-history-mutation";
 const WATCH_HISTORY_MESSAGE_VERSION = 1;
 const API_BASE = "https://api.chzzk.naver.com/service/v1/channels";
@@ -55,13 +54,14 @@ const TARGET_WINDOW_MS = 7 * DAY_MS;
 const MAX_REPLAY_LOOKUP_CACHE_ENTRIES = 80;
 const DISPLAY_WATCH_RANGE_MERGE_GAP_MS = 5 * 60 * 1000;
 const SESSION_MERGE_GAP_MS = 60 * 1000;
+const HISTORY_NORMALIZATION_BUDGET_MS = 8;
+const HISTORY_NORMALIZATION_BATCH_SIZE = 64;
 const CHANNEL_ICON_CONCURRENCY = 4;
 const CHANNEL_ICON_TIMEOUT_MS = 8000;
 
 const storage = globalThis.chrome?.storage?.local;
 const {
     addTitleHistory,
-    addWatchRangeToRangesByDate,
     buildChzzkLiveUrl,
     cleanEntryTitle,
     collectWatchSessionRanges,
@@ -73,9 +73,9 @@ const {
     getKstDateKey,
     getKstDateScopeBounds: getDateScopeBounds,
     getKstMonthStartMs,
-    getNextKstDayStartMs,
     getKstParts,
     getUniqueWatchTotals,
+    getWatchTimeBreakdown,
     isSameKstDate,
     mergeDailySeconds: mergeSessionDailySeconds,
     mergeWatchRanges,
@@ -85,7 +85,7 @@ const {
     normalizeChzzkLiveUrl,
     normalizeDailySeconds,
     normalizeForMatch,
-    normalizeTitleHistory,
+    displayTitleHistory,
     normalizeWatchMetadataTime,
     normalizeSessionWatchRanges,
     parseChzzkDate,
@@ -95,9 +95,10 @@ const {
     pickVideoEndDateText,
     pickVideoStartDateText,
     runtimeSendMessage,
+    startStorageChangeListener,
     storageGet,
+    watchHistoryStorage,
     sumWatchRanges,
-    sumWatchRangesByDate,
     touchMapEntry,
 } = globalThis.CheeseSpanner?.utils || {};
 
@@ -144,12 +145,17 @@ const clearSelectionButton = document.getElementById("clearSelection");
 const messageEl = document.getElementById("message");
 
 let entries = [];
+const watchTimeByEntry = new WeakMap();
+const watchDays = new Map();
 let selectedYear = 0;
 let selectedMonth = 0;
 let selectedDateKey = "";
 let hideMessageTimer = 0;
-let storageChangeReloadScheduled = false;
+let pendingHistoryChanges = null;
+let historyUpdatedAt = 0;
 let historyLoadGeneration = 0;
+let historyDeletesInFlight = 0;
+let pendingDeletion = null;
 let activeHistoryView = "history";
 const dirtyHistoryViews = new Set();
 let selectionMode = false;
@@ -212,7 +218,9 @@ function getScopeLabel() {
 
 function matchesHistoryQuery(entry) {
     const query = compactSpaces(historySearchEl.value).toLowerCase();
-    return !query || `${getEntryTitles(entry).join(" ")} ${entry.channelName}`.toLowerCase().includes(query);
+    // 이전 방제 20개를 모두 보존하면 현재 표시 중인 제목이 이력에 없을 수 있다.
+    if (!query || entry.title.toLowerCase().includes(query)) return true;
+    return `${getEntryTitles(entry).join(" ")} ${entry.channelName}`.toLowerCase().includes(query);
 }
 
 function renderResults() {
@@ -248,12 +256,12 @@ async function sendWatchHistoryMutation(operation) {
 }
 
 function getEntryTitleRows(entry) {
-    const target = {
-        channelName: entry?.channelName || "",
-        titleHistory: normalizeTitleHistory(entry?.titleHistory, entry?.channelName),
-    };
-    addTitleHistory(target, entry?.title, entry?.firstWatchedAt || entry?.lastWatchedAt);
-    return target.titleHistory || [];
+    const rows = entry?.titleHistory || [];
+    if (rows.length) return rows;
+    const title = cleanEntryTitle(entry?.title, entry?.channelName);
+    if (!title || title === "제목 없는 라이브") return rows;
+    const at = entry?.firstWatchedAt || entry?.lastWatchedAt || 0;
+    return [{ title, firstSeenAt: at, lastSeenAt: at }];
 }
 
 function getEntryTitles(entry) {
@@ -344,7 +352,6 @@ function mergeContinuousSessionDetails(sessionDetails) {
         last.sourceSessions.push(session);
         if (session.title) last.title = session.title;
         last.leftAt = Math.max(lastLeftAt, Number(session.leftAt) || session.enteredAt);
-        last.watchedRanges = mergeWatchRanges([...(last.watchedRanges || []), ...(session.watchedRanges || [])]);
         last.closed = last.closed === true && session.closed === true;
         last.legacy = last.legacy === true && session.legacy === true;
     }
@@ -362,6 +369,9 @@ function mergeContinuousSessionDetails(sessionDetails) {
             );
             const uniqueTotals = getUniqueWatchTotals(storedTotals, sourceSessions);
             const normalized = { ...session, ...uniqueTotals };
+            // 연속 입장이 많아도 같은 앞부분을 매번 다시 정렬하지 않는다.
+            if (sourceSessions.length > 1)
+                normalized.watchedRanges = mergeWatchRanges(sourceSessions.flatMap((source) => source.watchedRanges));
             delete normalized.sourceSessions;
             return normalized;
         })
@@ -422,15 +432,64 @@ function getSessionLastWatchedAt(sessionDetails) {
     return values.length ? Math.max(...values) : 0;
 }
 
-function normalizeHistory(raw) {
+function rawHistoryEntries(raw) {
     const source = raw && typeof raw === "object" ? raw : {};
-    const rawEntries = Array.isArray(source.entries)
+    return Array.isArray(source.entries)
         ? source.entries
         : source.entries && typeof source.entries === "object"
           ? Object.values(source.entries)
           : [];
+}
 
-    return rawEntries
+// 방송 수가 작아도 상세 구간이 많으면 응답, 날짜별 합산, 연속 세션 계산을 나눈다.
+// 구간 자체를 미리 훑지 않고 세션별 개수만 확인한다.
+function hasManyWatchRanges(rows) {
+    let count = 0;
+    for (const row of rows) {
+        if (!Array.isArray(row?.sessionDetails)) continue;
+        for (const session of row.sessionDetails) {
+            if (Array.isArray(session?.watchedRanges)) count += session.watchedRanges.length;
+            if (count > watchHistoryStorage.maxSessionRanges) return true;
+        }
+    }
+    return false;
+}
+
+// 전체를 읽어야 할 때도 입력을 처리할 수 있게 여러 방송마다 경과 시간을 확인한다.
+// 중간 결과는 표시하지 않으며 그사이 삭제나 새 조회가 있었다면 버린다.
+async function normalizeHistoryForDisplay(history, generation) {
+    if (!globalThis.scheduler?.yield) return normalizeHistory(history);
+    const rows = rawHistoryEntries(history);
+    const result = [];
+    let startedAt = performance.now();
+    for (let i = 0; i < rows.length; i += HISTORY_NORMALIZATION_BATCH_SIZE) {
+        const batch = rows.slice(i, i + HISTORY_NORMALIZATION_BATCH_SIZE);
+        if (hasManyWatchRanges(batch)) {
+            await globalThis.scheduler.yield();
+            if (generation !== historyLoadGeneration) return null;
+            const prepared = prepareHistoryRows(batch);
+            await globalThis.scheduler.yield();
+            if (generation !== historyLoadGeneration) return null;
+            startedAt = performance.now();
+            result.push(...finishHistoryRows(prepared));
+        } else {
+            result.push(...normalizeHistory({ entries: batch }));
+        }
+        if (performance.now() - startedAt <= HISTORY_NORMALIZATION_BUDGET_MS) continue;
+        await globalThis.scheduler.yield();
+        if (generation !== historyLoadGeneration) return null;
+        startedAt = performance.now();
+    }
+    if (rows.length > HISTORY_NORMALIZATION_BATCH_SIZE) result.sort((a, b) => b.lastWatchedAt - a.lastWatchedAt);
+    return result;
+}
+
+function normalizeHistory(raw) {
+    return finishHistoryRows(prepareHistoryRows(rawHistoryEntries(raw)));
+}
+
+function prepareHistoryRows(rows) {
+    return rows
         .filter((row) => row && typeof row === "object")
         .map((row) => {
             const id = pickString(row.id);
@@ -442,7 +501,7 @@ function normalizeHistory(raw) {
                 liveId: pickString(row.liveId),
                 replayVideoNo: getReplayVideoNo(row),
                 title: cleanEntryTitle(pickString(row.title), channelName) || "제목 없는 라이브",
-                titleHistory: normalizeTitleHistory(row.titleHistory, channelName),
+                titleHistory: [],
                 channelName,
                 liveOpenDate: pickString(row.liveOpenDate),
                 liveUrl: buildChzzkLiveUrl(channelId) || normalizeChzzkLiveUrl(row.liveUrl),
@@ -456,32 +515,56 @@ function normalizeHistory(raw) {
                 activityCutoffAt: Number(row.activityCutoffAt) || 0,
             };
             const sourceSessionDetails = normalizeSessionDetails(row, entry);
-            const uniqueTotals = getUniqueWatchTotals(entry, sourceSessionDetails);
-            entry.sessionDetails = mergeContinuousSessionDetails(sourceSessionDetails);
-            entry.watchedSeconds = uniqueTotals.watchedSeconds;
-            entry.dailySeconds = uniqueTotals.dailySeconds;
-            const sessionFirstWatchedAt = getSessionFirstWatchedAt(entry.sessionDetails);
-            const sessionLastWatchedAt = getSessionLastWatchedAt(entry.sessionDetails);
-            if (sessionFirstWatchedAt > 0) {
-                entry.firstWatchedAt = entry.firstWatchedAt
-                    ? Math.min(entry.firstWatchedAt, sessionFirstWatchedAt)
-                    : sessionFirstWatchedAt;
-            }
-            if (sessionLastWatchedAt > 0) {
-                entry.lastWatchedAt = Math.max(entry.lastWatchedAt, sessionLastWatchedAt);
-            }
-            entry.sessions = Math.max(entry.sessions, entry.sessionDetails.length);
-            for (const session of entry.sessionDetails) {
-                addTitleHistory(entry, session.title, session.enteredAt, session.leftAt || session.enteredAt);
-            }
-            addTitleHistory(entry, entry.title, entry.firstWatchedAt || entry.lastWatchedAt);
-            return entry;
-        })
-        .filter((entry) => entry.id && (entry.sessionDetails.length > 0 || hasActivityCounts(entry)))
-        .sort((a, b) => b.lastWatchedAt - a.lastWatchedAt);
+            const uniqueTotals = getWatchTimeBreakdown(entry, sourceSessionDetails);
+            return {
+                entry,
+                sourceSessionDetails,
+                uniqueTotals,
+                stored: row.titleHistory,
+            };
+        });
 }
 
-function extractReplayVideos(json) {
+function finishHistoryRows(prepared) {
+    return (
+        prepared
+            .map(({ entry, sourceSessionDetails, uniqueTotals, stored }) => {
+                watchTimeByEntry.set(entry, uniqueTotals);
+                entry.sessionDetails = mergeContinuousSessionDetails(sourceSessionDetails);
+                entry.watchedSeconds = uniqueTotals.watchedSeconds;
+                entry.dailySeconds = uniqueTotals.dailySeconds;
+                const sessionFirstWatchedAt = getSessionFirstWatchedAt(entry.sessionDetails);
+                const sessionLastWatchedAt = getSessionLastWatchedAt(entry.sessionDetails);
+                if (sessionFirstWatchedAt > 0) {
+                    entry.firstWatchedAt = entry.firstWatchedAt
+                        ? Math.min(entry.firstWatchedAt, sessionFirstWatchedAt)
+                        : sessionFirstWatchedAt;
+                }
+                if (sessionLastWatchedAt > 0) {
+                    entry.lastWatchedAt = Math.max(entry.lastWatchedAt, sessionLastWatchedAt);
+                }
+                entry.sessions = Math.max(entry.sessions, entry.sessionDetails.length);
+                for (const session of entry.sessionDetails) {
+                    addTitleHistory(entry, session.title, session.enteredAt, session.leftAt || session.enteredAt);
+                }
+                addTitleHistory(entry, entry.title, entry.firstWatchedAt || entry.lastWatchedAt);
+                entry.titleHistory = displayTitleHistory(stored, entry.titleHistory, entry.channelName);
+                return entry;
+            })
+            // 상세 세션이 모두 정리돼도 기존 누적값은 남는다. 없는 입장 시각은 만들지 않는다.
+            .filter((entry) => entry.id && (entry.watchedSeconds >= MIN_WATCH_SECONDS || hasActivityCounts(entry)))
+            .sort((a, b) => b.lastWatchedAt - a.lastWatchedAt)
+    );
+}
+
+function hasReplayChannelConflict(entry, row) {
+    const expected = watchHistoryStorage.channelKey(entry.channelId);
+    return [row?.channelId, row?.channel?.channelId].some(
+        (id) => id && watchHistoryStorage.channelKey(normalizeChzzkChannelId(id)) !== expected
+    );
+}
+
+function extractReplayVideos(json, entry) {
     const content = json?.content ?? json;
     const rows = pickArray(content);
     if (!rows) return [];
@@ -495,6 +578,7 @@ function extractReplayVideos(json) {
             const endText = pickVideoEndDateText(row);
             return {
                 videoNo,
+                channelConflict: hasReplayChannelConflict(entry, row),
                 liveId: pickString(row.liveId, row.liveNo, row.live?.liveId, row.live?.liveNo),
                 type: pickString(row.videoType, row.type),
                 title: pickString(row.videoTitle, row.title, row.liveTitle),
@@ -509,7 +593,7 @@ function extractReplayVideos(json) {
 }
 
 function replayOnly(video) {
-    return !video.type || video.type.toUpperCase() === "REPLAY";
+    return !video.channelConflict && (!video.type || video.type.toUpperCase() === "REPLAY");
 }
 
 function getVideoStartMs(video) {
@@ -592,8 +676,9 @@ function mergeVideoDetail(video, detail) {
 }
 
 function hasConflictingLiveId(entry, video) {
-    if (!entry?.liveId || !video) return false;
-    return [video.liveId, video.detailLiveId].some((liveId) => liveId && entry.liveId !== liveId);
+    if (!video) return false;
+    const expected = entry?.liveId || video.liveId;
+    return Boolean(expected && [video.liveId, video.detailLiveId].some((liveId) => liveId && expected !== liveId));
 }
 
 function videoCouldMatchEntry(entry, video) {
@@ -739,14 +824,21 @@ async function resolveReplayVideoNo(entry) {
             detailRequests += 1;
             let detailFailed = false;
             try {
-                mergeVideoDetail(
-                    candidate.video,
-                    await fetchVideoDetail(candidate.video.videoNo, {
-                        signal: lookupAbortController.signal,
-                        timeoutMs,
-                    })
-                );
+                const detail = await fetchVideoDetail(candidate.video.videoNo, {
+                    signal: lookupAbortController.signal,
+                    timeoutMs,
+                });
                 consecutiveDetailErrors = 0;
+                if (
+                    detail &&
+                    (hasReplayChannelConflict(entry, detail) ||
+                        (detail.videoNo != null && normalizeChzzkVideoNo(detail.videoNo) !== candidate.video.videoNo) ||
+                        !replayOnly({ type: pickString(detail.videoType, detail.type) }))
+                ) {
+                    candidate.rejected = true;
+                    return "";
+                }
+                mergeVideoDetail(candidate.video, detail);
             } catch (_) {
                 // The list data is still useful if a bounded detail lookup is unavailable.
                 detailFailed = true;
@@ -790,7 +882,7 @@ async function resolveReplayVideoNo(entry) {
             }
 
             // Uploads share the channel list; only the whole page decides whether more pages exist.
-            const pageVideos = extractReplayVideos(json);
+            const pageVideos = extractReplayVideos(json, entry);
             const videos = pageVideos.filter(replayOnly);
             if (!pageVideos.length && page === 0) break;
 
@@ -907,28 +999,96 @@ function getStoredWatchSecondsForScope(record, startMs = -Infinity, endMs = Infi
     }, 0);
 }
 
-function getUniqueWatchSecondsForScope(startMs = -Infinity, endMs = Infinity) {
-    const allRanges = [];
+// 구간은 한국 날짜별로 이미 잘려 있다. 겹치는 방송을 먼저 합치고 그 안에서만
+// 6시간 단위로 나눈다. 검색으로 일부 방송이 빠진 날도 같은 계산을 사용한다.
+function summarizeWatchDay(key, rows, bounds) {
+    const ranges = [];
     let residualSeconds = 0;
-    for (const entry of entries) {
-        const ranges = getRecordedEntryRangesForScope(entry, startMs, endMs);
-        allRanges.push(...ranges);
-        // Missing/retired ranges cannot prove overlap; preserve their stored duration.
-        residualSeconds += Math.max(
-            0,
-            getStoredWatchSecondsForScope(entry, startMs, endMs) - sumWatchRanges(ranges, 0)
-        );
+    for (const entry of rows) {
+        const { rangesByDate, exactDailySeconds } = watchTimeByEntry.get(entry);
+        for (const range of rangesByDate[key] || []) ranges.push(range);
+        residualSeconds += Math.max(0, entry.dailySeconds[key] - (exactDailySeconds[key] || 0));
     }
-    return sumWatchRanges(allRanges, 0) + residualSeconds;
+    const bandMs = [0, 0, 0, 0];
+    const bandLength = DAY_MS / 4;
+    let exactMs = 0;
+    for (const { startAt, endAt } of mergeWatchRanges(ranges, 0)) {
+        exactMs += endAt - startAt;
+        const end = endAt - bounds.startMs;
+        let cursor = startAt - bounds.startMs;
+        while (cursor < end) {
+            const band = Math.floor(cursor / bandLength);
+            const next = Math.min(end, (band + 1) * bandLength);
+            bandMs[band] += next - cursor;
+            cursor = next;
+        }
+    }
+    return { exactMs, residualSeconds, bandMs };
+}
+
+// 정규화한 방송 객체는 시간 값이 바뀔 때 교체된다. 삭제·교체 전후에 걸친 날짜만 다시
+// 합친다. 두 방송이 겹칠 수 있으므로 빠진 방송의 초를 합계에서 바로 빼면 안 된다.
+function replaceHistoryEntries(next) {
+    const before = new Set(entries);
+    const after = new Set(next);
+    const changed = new Set();
+    function update(entry, adding) {
+        for (const key of Object.keys(entry.dailySeconds)) {
+            if (!watchDays.has(key)) {
+                const bounds = getDateScopeBounds(key);
+                const weekday =
+                    bounds && getKstDateKey(bounds.startMs) === key ? getKstParts(bounds.startMs).weekday : -1;
+                watchDays.set(key, { entries: new Set(), bounds, weekday });
+            }
+            const day = watchDays.get(key);
+            if (adding) day.entries.add(entry);
+            else day.entries.delete(entry);
+            changed.add(key);
+        }
+    }
+    for (const entry of before) if (!after.has(entry)) update(entry, false);
+    for (const entry of after) if (!before.has(entry)) update(entry, true);
+    entries = next;
+
+    for (const key of changed) {
+        const day = watchDays.get(key);
+        if (!day.entries.size) {
+            watchDays.delete(key);
+            continue;
+        }
+        Object.assign(day, summarizeWatchDay(key, day.entries, day.bounds));
+    }
+}
+
+// 요약 범위는 전체 또는 KST 월이다. 전체 누적에는 날짜가 없는 과거 기록도 남아 있다.
+function getUniqueWatchSecondsForScope(startMs = -Infinity, endMs = Infinity) {
+    const all = startMs === -Infinity && endMs === Infinity;
+    let exactMs = 0;
+    let residualSeconds = 0;
+    for (const day of watchDays.values()) {
+        if (!all && (!day.bounds || day.bounds.startMs < startMs || day.bounds.endMs > endMs)) continue;
+        exactMs += day.exactMs;
+        if (!all) residualSeconds += day.residualSeconds;
+    }
+    if (all) for (const entry of entries) residualSeconds += watchTimeByEntry.get(entry).residualSeconds;
+    return exactMs / 1000 + residualSeconds;
+}
+
+function clipRecordedRanges(ranges, startMs, endMs) {
+    return ranges
+        .map((range) => ({ startAt: Math.max(startMs, range.startAt), endAt: Math.min(endMs, range.endAt) }))
+        .filter((range) => range.endAt > range.startAt);
 }
 
 function getRecordedEntryRangesForScope(entry, startMs, endMs) {
-    return mergeWatchRanges(
-        (entry.sessionDetails || []).flatMap((session) => session.watchedRanges || []),
+    const totals = watchTimeByEntry.get(entry);
+    // 순위를 볼 때만 방송 안의 겹침을 한 번 정리한다. 방송이 교체되면 함께 사라진다.
+    totals.mergedRanges ??= mergeWatchRanges(
+        entry.sessionDetails.flatMap((session) => session.watchedRanges),
         0
-    )
-        .map((range) => ({ startAt: Math.max(startMs, range.startAt), endAt: Math.min(endMs, range.endAt) }))
-        .filter((range) => range.endAt > range.startAt);
+    );
+    if (startMs === -Infinity && endMs === Infinity) return totals.mergedRanges;
+    return clipRecordedRanges(totals.mergedRanges, startMs, endMs);
 }
 
 function getUniqueWatchSecondsForMonth(year, month) {
@@ -941,23 +1101,26 @@ function getHistoryScopeBounds() {
     return selectedDateKey ? getDateScopeBounds(selectedDateKey) : getMonthScopeBounds(selectedYear, selectedMonth);
 }
 
+function getSessionRangesForScope(session, bounds) {
+    if (!bounds) return [];
+    // 연속 입장으로 묶인 화면의 한 줄에는 여러 원본 세션이 들어갈 수 있다.
+    // 이미 검증·병합한 구간에 개별 세션의 입력 상한을 다시 적용하지 않는다.
+    if (session.watchedRanges?.length) return clipRecordedRanges(session.watchedRanges, bounds.startMs, bounds.endMs);
+    return mergeWatchRanges(
+        collectWatchSessionRanges([session], { scopeStartMs: bounds.startMs, scopeEndMs: bounds.endMs })
+    );
+}
+
 function getEntrySessionsForScope(entry) {
     const bounds = getHistoryScopeBounds();
 
     return (entry.sessionDetails || [])
         .map((session) => {
-            const scopeRanges = bounds
-                ? mergeWatchRanges(
-                      collectWatchSessionRanges([session], {
-                          scopeStartMs: bounds.startMs,
-                          scopeEndMs: bounds.endMs,
-                      })
-                  )
-                : [];
+            const scopeRanges = getSessionRangesForScope(session, bounds);
             return {
                 ...session,
                 scopeSeconds: Math.max(
-                    sumWatchRanges(scopeRanges),
+                    scopeRanges.reduce((ms, range) => ms + (range.endAt - range.startAt), 0) / 1000,
                     getStoredWatchSecondsForScope(session, bounds?.startMs, bounds?.endMs)
                 ),
                 scopeRanges,
@@ -968,10 +1131,7 @@ function getEntrySessionsForScope(entry) {
 }
 
 function getSessionLatestScopeWatchedAt(session) {
-    return mergeWatchRanges(session?.scopeRanges).reduce(
-        (latest, range) => Math.max(latest, Number(range.endAt) || 0),
-        0
-    );
+    return Number(session?.scopeRanges?.at(-1)?.endAt) || 0;
 }
 
 function getRowActualWatchedAt(row) {
@@ -1041,32 +1201,9 @@ function buildMonthDayEntryMap(year, month) {
 
 function getDayTotals(year, month) {
     const totals = {};
-    const allRangesByDate = {};
-    const { startMs, endMs } = getMonthScopeBounds(year, month);
-    for (const entry of entries) {
-        const rangesByDate = {};
-        for (const range of getRecordedEntryRangesForScope(entry, startMs, endMs)) {
-            addWatchRangeToRangesByDate(rangesByDate, range);
-            addWatchRangeToRangesByDate(allRangesByDate, range);
-        }
-        const exactDailySeconds = sumWatchRangesByDate(rangesByDate, 0);
-        const dateKeys = new Set([
-            ...Object.keys(exactDailySeconds),
-            ...Object.keys(entry.dailySeconds || {}).filter((dateKey) =>
-                dateKey.startsWith(formatMonthKey(year, month))
-            ),
-        ]);
-        for (const dateKey of dateKeys) {
-            const seconds = Math.max(
-                0,
-                (Number(entry.dailySeconds?.[dateKey]) || 0) - (Number(exactDailySeconds[dateKey]) || 0)
-            );
-            if (seconds <= 0) continue;
-            totals[dateKey] = (Number(totals[dateKey]) || 0) + seconds;
-        }
-    }
-    for (const [dateKey, seconds] of Object.entries(sumWatchRangesByDate(allRangesByDate, 0))) {
-        totals[dateKey] = (totals[dateKey] || 0) + seconds;
+    const prefix = formatMonthKey(year, month);
+    for (const [key, day] of watchDays) {
+        if (key.startsWith(prefix)) totals[key] = day.exactMs / 1000 + day.residualSeconds;
     }
     return totals;
 }
@@ -1374,12 +1511,13 @@ function buildEntryChatPanel(entry, counts, panelId) {
 async function persistReplayVideoNo(entry, videoNo) {
     if (!entry?.id || !videoNo) return;
 
-    await sendWatchHistoryMutation({
+    const result = await sendWatchHistoryMutation({
         kind: "setReplayVideoNo",
         recordId: entry.id,
         videoNo,
+        expected: { channelId: entry.channelId, liveId: entry.liveId },
     });
-
+    if (result.status === "ignored" || result.status === "missing") return;
     entry.replayVideoNo = videoNo;
 }
 
@@ -1417,7 +1555,8 @@ async function resolveActivityReplay(entry, firstVideoNo, at) {
         if (
             normalizeChzzkVideoNo(raw?.videoNo) !== no ||
             raw.videoType !== "REPLAY" ||
-            raw.channel?.channelId !== entry.channelId
+            !raw.channel?.channelId ||
+            hasReplayChannelConflict(entry, raw)
         )
             throw new Error("Unconfirmed replay");
         const liveId = pickString(raw.liveId, raw.liveNo, raw.live?.liveId, raw.live?.liveNo);
@@ -1549,6 +1688,18 @@ async function handleTitleClick(event, entry, activityAt = null) {
 
         const baseUrl = `https://chzzk.naver.com/video/${encodeURIComponent(videoNo)}`;
         const position = activityAt === null ? null : await resolveActivityReplay(entry, videoNo, activityAt);
+        const current = entries.find((row) => row.id === entry.id);
+        if (
+            !current ||
+            current.liveId !== entry.liveId ||
+            watchHistoryStorage.channelKey(current.channelId) !== watchHistoryStorage.channelKey(entry.channelId) ||
+            (getReplayVideoNo(current) && getReplayVideoNo(current) !== videoNo)
+        ) {
+            if (pendingWindow && !pendingWindow.closed) pendingWindow.close();
+            showMessage("기록이 변경되어 다시보기 찾기 중단", "error");
+            return;
+        }
+        if (pendingWindow?.closed) return;
         openUrlInNewTab(position || baseUrl, pendingWindow);
         const openedMessage =
             activityAt === null
@@ -1808,7 +1959,10 @@ async function lookupChannelIcon(channelId) {
             signal,
             timeoutMs: CHANNEL_ICON_TIMEOUT_MS,
         });
-        if (json?.code === 200 && json.content?.channelId === channelId) {
+        if (
+            json?.code === 200 &&
+            watchHistoryStorage.channelKey(json.content?.channelId) === watchHistoryStorage.channelKey(channelId)
+        ) {
             url = normalizeChzzkImageUrl(json.content.channelImageUrl);
         }
     } catch (_) {
@@ -1858,22 +2012,50 @@ function cancelChannelIconLookups() {
     }
 }
 
+const recordingKeys = ["liveWatchHistoryEnabled", "liveWatchHistoryMinMinutes"];
+const recordingHintFallback = "설정에서 기록 저장 여부와 최소 시청 시간 확인.";
+let recordingRead = null;
+
+async function showRecordingHint(hint) {
+    hint.textContent = recordingHintFallback;
+    const sync = globalThis.chrome?.storage?.sync;
+    if (!sync || !globalThis.CheeseSpannerSettings) return;
+    // Share a read across empty-list renders. A later sync change invalidates even an in-flight read.
+    const request = (recordingRead ??= storageGet(sync, recordingKeys));
+    try {
+        const raw = await request;
+        if (recordingRead !== request || !hint.isConnected) return;
+        const { liveWatchHistoryEnabled, liveWatchHistoryMinMinutes } = CheeseSpannerSettings.normalizeOptions(raw);
+        if (!liveWatchHistoryEnabled) {
+            hint.textContent = "라이브 시청 기록 저장이 꺼져 있음.";
+            return;
+        }
+        const duration = document.createElement("strong");
+        duration.textContent = `${liveWatchHistoryMinMinutes}분 이상`;
+        hint.replaceChildren("라이브를 ", duration, " 시청하면 여기에 표시.");
+    } catch (_) {
+        if (recordingRead === request) recordingRead = null;
+    }
+}
+
 function buildHistoryEmptyState() {
     const empty = document.createElement("div");
     empty.className = "history-empty";
     const headline = document.createElement("p");
-    headline.textContent = entries.length ? "조건에 맞는 시청 기록 없음" : "저장된 시청 기록 없음";
+    headline.textContent = entries.length ? "조건에 맞는 시청 기록 없음" : "아직 시청 기록 없음";
     const hint = document.createElement("p");
     hint.className = "history-empty-hint";
+    empty.append(headline, hint);
     if (entries.length) {
         hint.textContent = "다른 검색어·기간·날짜로 다시 확인";
     } else {
+        empty.classList.add("history-first-visit");
+        void showRecordingHint(hint);
         const link = document.createElement("a");
-        link.href = "options.html";
-        link.textContent = "설정";
-        hint.append("라이브를 일정 시간 이상 시청하면 기록. 저장 여부는 ", link, "에서 변경 가능.");
+        link.href = "options.html#update-guide-history";
+        link.textContent = "시청 기록 설정 보기";
+        empty.append(link);
     }
-    empty.append(headline, hint);
     return empty;
 }
 
@@ -2067,40 +2249,26 @@ function renderList() {
 function getWatchPattern(rows, { startMs, endMs }) {
     const weekdays = Array(7).fill(0);
     const hours = Array(4).fill(0);
-    const allRanges = [];
     let unknownWeekday = 0;
     let unknownHour = 0;
     let liveCount = 0;
     let hasUndated = false;
     const allTime = startMs === -Infinity && endMs === Infinity;
     for (const entry of rows) {
-        const ranges = getRecordedEntryRangesForScope(entry, startMs, endMs);
-        const exactDaily = {};
+        const { exactDailySeconds } = watchTimeByEntry.get(entry);
         let exactSeconds = 0;
-        for (const range of ranges) {
-            allRanges.push(range);
-            // These clipped ranges are already disjoint within the broadcast.
-            // A union of individually valid sessions may span more than a year.
-            let cursor = range.startAt;
-            while (cursor < range.endAt) {
-                const date = getKstDateKey(cursor);
-                const end = Math.min(range.endAt, getNextKstDayStartMs(cursor));
-                const seconds = (end - cursor) / 1000;
-                exactDaily[date] = (exactDaily[date] || 0) + seconds;
-                exactSeconds += seconds;
-                cursor = end;
-            }
-        }
         const datedResidual = Array(7).fill(0);
         let datedTotal = 0;
         let scopedDates = 0;
         for (const [date, seconds] of Object.entries(entry.dailySeconds)) {
-            const day = getDateScopeBounds(date);
-            if (!day || getKstDateKey(day.startMs) !== date || !Number.isFinite(seconds) || seconds <= 0) continue;
+            const { bounds, weekday } = watchDays.get(date);
+            if (weekday < 0 || !Number.isFinite(seconds) || seconds <= 0) continue;
             datedTotal += seconds;
-            if (day.startMs < startMs || day.endMs > endMs) continue;
+            if (bounds.startMs < startMs || bounds.endMs > endMs) continue;
             scopedDates += seconds;
-            datedResidual[getKstParts(day.startMs).weekday] += Math.max(0, seconds - (exactDaily[date] || 0));
+            const exact = exactDailySeconds[date] || 0;
+            exactSeconds += exact;
+            datedResidual[weekday] += Math.max(0, seconds - exact);
         }
         if (entry.watchedSeconds > datedTotal + 0.001) hasUndated = true;
         const total = allTime && Number.isFinite(entry.watchedSeconds) ? entry.watchedSeconds : scopedDates;
@@ -2116,22 +2284,22 @@ function getWatchPattern(rows, { startMs, endMs }) {
             unknownWeekday += residual;
         }
     }
-    let exact = 0;
-    for (const { startAt, endAt } of mergeWatchRanges(allRanges, 0)) {
-        let cursor = startAt;
-        while (cursor < endAt) {
-            const { hours: hour, weekday } = getKstParts(cursor);
-            const band = Math.floor(hour / 6);
-            const day = getDateScopeBounds(getKstDateKey(cursor));
-            const end = Math.min(endAt, day.startMs + (band + 1) * (DAY_MS / 4));
-            const seconds = (end - cursor) / 1000;
-            weekdays[weekday] += seconds;
-            hours[band] += seconds;
-            exact += seconds;
-            cursor = end;
+    // 검색 조건과 기간을 먼저 적용한다. 겹친 구간에서 제외할 초를 역산할 수 없다.
+    const matching = rows.length === entries.length ? null : new Set(rows);
+    let exactMs = 0;
+    for (const [key, day] of watchDays) {
+        if (!day.exactMs || day.weekday < 0 || day.bounds.startMs < startMs || day.bounds.endMs > endMs) continue;
+        let selected = day;
+        if (matching) {
+            const included = [...day.entries].filter((entry) => matching.has(entry));
+            if (!included.length) continue;
+            if (included.length < day.entries.size) selected = summarizeWatchDay(key, included, day.bounds);
         }
+        exactMs += selected.exactMs;
+        weekdays[day.weekday] += selected.exactMs / 1000;
+        for (let i = 0; i < hours.length; i++) hours[i] += selected.bandMs[i] / 1000;
     }
-    return { weekdays, hours, unknownWeekday, unknownHour, total: exact + unknownHour, liveCount, hasUndated };
+    return { weekdays, hours, unknownWeekday, unknownHour, total: exactMs / 1000 + unknownHour, liveCount, hasUndated };
 }
 
 function formatPatternDuration(seconds) {
@@ -2247,14 +2415,14 @@ function hasActivityCounts(entry, bounds) {
     return counts.chatCount > 0 || counts.donationCount > 0;
 }
 
-function getDonationView() {
-    const bounds = getHistoryScopeBounds();
+function getDonationView(matching, bounds, { includeRows = false } = {}) {
     const query = compactSpaces(historySearchEl.value).toLowerCase();
     const rows = [];
     const groups = new Map();
     const cutoffs = new Map();
     const emptyTotals = { count: 0, amount: 0, unknownCount: 0, unknownAmount: 0 };
     const add = (id, count, amount, unknown = false) => {
+        id = watchHistoryStorage.channelKey(id);
         const total = groups.get(id) || { ...emptyTotals };
         total[unknown ? "unknownCount" : "count"] += Number.isSafeInteger(count) && count > 0 ? count : 0;
         total[unknown ? "unknownAmount" : "amount"] += Number.isSafeInteger(amount) && amount > 0 ? amount : 0;
@@ -2263,6 +2431,7 @@ function getDonationView() {
     for (const [month, imported] of Object.entries(importedDonations?.months || {})) {
         // Older saved snapshots may also include purchases made during the request.
         cutoffs.set(month, Math.max(importedDonations.monthStartedAt[month] || 0, ...imported.map((row) => row.at)));
+        // Imported purchases have a channel but no broadcast ID. A title cannot identify their broadcast.
         for (const row of imported) {
             if (
                 row.at < bounds.startMs ||
@@ -2270,15 +2439,16 @@ function getDonationView() {
                 (query && !row.channelName.toLowerCase().includes(query))
             )
                 continue;
-            rows.push(row);
+            if (includeRows) rows.push(row);
             add(row.channelId, 1, row.amount);
         }
     }
-    for (const entry of entries) {
-        if (query && !entry.channelName.toLowerCase().includes(query)) continue;
+    for (const entry of matching) {
         const id = entry.channelId || `entry:${entry.id}`;
         const retained = new Map();
-        for (const activity of getEntryActivitiesForScope(entry, "donation", bounds)) {
+        // Without a purchase import the daily totals already cover a summary-only view.
+        const details = includeRows || cutoffs.size ? getEntryActivitiesForScope(entry, "donation", bounds) : [];
+        for (const activity of details) {
             if (!Number.isSafeInteger(activity.amount) || activity.amount <= 0) continue;
             const date = getKstDateKey(activity.at);
             const cutoff = cutoffs.get(date.slice(0, 7));
@@ -2291,7 +2461,8 @@ function getDonationView() {
                 daily.coveredCount++;
                 daily.coveredAmount += activity.amount;
             } else {
-                rows.push({ ...activity, entry, channelId: entry.channelId, channelName: entry.channelName });
+                if (includeRows)
+                    rows.push({ ...activity, entry, channelId: entry.channelId, channelName: entry.channelName });
                 daily.count++;
                 daily.amount += activity.amount;
             }
@@ -2329,16 +2500,16 @@ function formatDonationTotals({ amount, count, unknownAmount, unknownCount }) {
     return `${summary} · 계정 미확인 실시간 집계 ${unknownAmount.toLocaleString()}치즈 (${unknownCount.toLocaleString()}회)`;
 }
 
-function renderRanking(donations) {
+function renderRanking() {
     if (!beginHistoryViewRender("ranking")) return;
-    donations ||= getDonationView();
     const bounds = getHistoryScopeBounds();
     const groups = new Map();
-    for (const entry of entries) {
-        if (!matchesHistoryQuery(entry)) continue;
+    // 최소 시청 시간 전의 후원도 합산하되, 시청 시간이 있는 방송만 순위와 방송 수에 반영해요.
+    const matching = entries.filter(matchesHistoryQuery);
+    for (const entry of matching) {
         const seconds = getStoredWatchSecondsForScope(entry, bounds.startMs, bounds.endMs);
         if (seconds <= 0) continue;
-        const id = entry.channelId || `entry:${entry.id}`;
+        const id = watchHistoryStorage.channelKey(entry.channelId) || `entry:${entry.id}`;
         if (!groups.has(id))
             groups.set(id, {
                 id,
@@ -2346,16 +2517,20 @@ function renderRanking(donations) {
                 count: 0,
                 ranges: [],
                 residual: 0,
-                ...getActivityCounts({}),
+                chatCount: 0,
             });
         const group = groups.get(id);
         const ranges = getRecordedEntryRangesForScope(entry, bounds.startMs, bounds.endMs);
-        group.ranges.push(...ranges);
-        group.residual += Math.max(0, seconds - sumWatchRanges(ranges, 0));
+        let recordedSeconds = 0;
+        for (const range of ranges) {
+            group.ranges.push(range);
+            recordedSeconds += (range.endAt - range.startAt) / 1000;
+        }
+        group.residual += Math.max(0, seconds - recordedSeconds);
         group.count += 1;
-        const counts = getActivityCounts(entry, bounds);
-        for (const key of Object.keys(counts)) group[key] += counts[key];
+        group.chatCount += getActivityCounts(entry, bounds).chatCount;
     }
+    const donations = getDonationView(matching, bounds);
     const ranked = Array.from(groups.values())
         .map((group) => ({ ...group, seconds: sumWatchRanges(group.ranges, 0) + group.residual }))
         .sort((a, b) => b.seconds - a.seconds || a.name.localeCompare(b.name, "ko") || a.id.localeCompare(b.id));
@@ -2447,16 +2622,17 @@ function syncDonationImportVisibility() {
     document.getElementById("donationImportDescription").hidden = !isDonation;
 }
 
-function renderActivity(donations) {
+function renderActivity() {
     syncDonationImportVisibility();
     if (!beginHistoryViewRender("activity")) return;
-    donations ||= getDonationView();
     const bounds = getHistoryScopeBounds();
     const isDonation = activityTypeEl.value === "donation";
+    const matching = entries.filter(matchesHistoryQuery);
+    const donations = getDonationView(matching, bounds, { includeRows: isDonation });
     if (isDonation) {
         document.getElementById("donationImportDescription").textContent = donations.unknownCount
             ? "상세가 정리된 실시간 집계는 계정과 중복 여부를 확인할 수 없어 별도 표시."
-            : "갱신한 내역과 이후 새 후원을 중복 없이 표시. 채널명으로 검색 가능.";
+            : "갱신한 내역과 이후 새 후원을 중복 없이 표시. 갱신한 내역은 채널명으로만 검색 가능.";
         activitySummaryEl.textContent = formatDonationTotals(donations);
         const fragment = document.createDocumentFragment();
         appendActivityRows(
@@ -2484,16 +2660,8 @@ function renderActivity(donations) {
         updateActivityList(fragment);
         return;
     }
-    const matching = entries.filter(matchesHistoryQuery);
-    const totals = matching.reduce(
-        (sum, entry) => {
-            const counts = getActivityCounts(entry, bounds);
-            for (const key of Object.keys(sum)) sum[key] += counts[key];
-            return sum;
-        },
-        { chatCount: 0, donationCount: 0, donationCheese: 0 }
-    );
-    activitySummaryEl.textContent = `수집된 내 채팅 ${totals.chatCount.toLocaleString()}개 · ${formatDonationTotals(donations)}`;
+    const chatCount = matching.reduce((sum, entry) => sum + getActivityCounts(entry, bounds).chatCount, 0);
+    activitySummaryEl.textContent = `수집된 내 채팅 ${chatCount.toLocaleString()}개 · ${formatDonationTotals(donations)}`;
     const rows = matching
         .flatMap((entry) =>
             getEntryActivitiesForScope(entry, activityTypeEl.value, bounds).map((activity) => ({ entry, activity }))
@@ -2558,12 +2726,12 @@ function showMessage(text, type = "success", source = "") {
     if (type !== "error") hideMessageTimer = setTimeout(hideMessage, 1800);
 }
 
-async function loadHistory({ resetToLatest = false, silent = false } = {}) {
+async function loadHistory({ resetToLatest = false, silent = false, changes, resume = false } = {}) {
     const generation = ++historyLoadGeneration;
     if (!storage) {
         noticeEl.dataset.state = "dirty";
         noticeEl.textContent = "저장소 사용 불가";
-        entries = [];
+        replaceHistoryEntries([]);
         renderAll();
         return false;
     }
@@ -2574,11 +2742,41 @@ async function loadHistory({ resetToLatest = false, silent = false } = {}) {
     }
 
     try {
-        const data = await storageGet(storage, STORAGE_KEY);
+        const recent = watchHistoryStorage.recentChange(historyUpdatedAt, changes);
+        const history =
+            recent ||
+            (await watchHistoryStorage.read(storage, {
+                since: changes || resume ? historyUpdatedAt : 0,
+                changes,
+                resume,
+            }));
         if (generation !== historyLoadGeneration) return false;
-        entries = normalizeHistory(data[STORAGE_KEY]);
-        importedDonations = donationHistory?.normalizeLedger(data[STORAGE_KEY]?.donationImport) || null;
+        if (
+            silent &&
+            !resetToLatest &&
+            !pendingDeletion &&
+            noticeEl.dataset.state === "saved" &&
+            history?.partial &&
+            history.updatedAt === historyUpdatedAt &&
+            !Object.keys(history.entries).length
+        )
+            return true;
+        const updated = await normalizeHistoryForDisplay(history, generation);
+        if (!updated || generation !== historyLoadGeneration) return false;
+        if (recent || history?.partial) {
+            replaceHistoryEntries(
+                entries
+                    .filter((entry) => !Object.hasOwn(history.entries, entry.id))
+                    .concat(updated)
+                    .sort((a, b) => b.lastWatchedAt - a.lastWatchedAt)
+            );
+        } else {
+            replaceHistoryEntries(updated);
+            importedDonations = donationHistory?.normalizeLedger(history?.donationImport) || null;
+        }
+        historyUpdatedAt = history?.updatedAt || 0;
         pruneSelectedEntryIds();
+        resetToLatest ||= pendingDeletion?.all === true;
         if (resetToLatest) {
             resetViewPages();
             selectedYear = 0;
@@ -2590,27 +2788,61 @@ async function loadHistory({ resetToLatest = false, silent = false } = {}) {
         }
         ensureSelectedMonth({ resetToLatest });
         renderAll();
+        pendingDeletion = null;
         if (messageEl.dataset.type === "error" && messageEl.dataset.source === "load") hideMessage();
         return true;
-    } catch (_) {
+    } catch (error) {
         if (generation !== historyLoadGeneration) return false;
+        if (error?.code === "MIGRATION_BLOCKED") {
+            noticeEl.dataset.state = "dirty";
+            noticeEl.textContent = "기록 이전 중단";
+            showMessage(
+                "일부 시청 기록을 확인할 수 없어 이전 중단. 원본 보존 중. 확장 프로그램 삭제나 데이터 초기화 시 원본도 사라질 수 있음.",
+                "error",
+                "load"
+            );
+            return false;
+        }
+        // 삭제는 이미 커밋됐다. 표시만 임시로 지우고 다음 조회는 전체 기준으로 복구한다.
+        // 같은 방송에 삭제 시각 이후 세션이 있을 수 있어 이 화면을 증분 조회 기준으로 쓰지 않는다.
+        const deleted = pendingDeletion;
+        if (deleted) {
+            pendingDeletion = null;
+            historyUpdatedAt = 0;
+            replaceHistoryEntries(deleted.all ? [] : entries.filter((entry) => !deleted.ids.has(entry.id)));
+            if (deleted.all) importedDonations = null;
+            pruneSelectedEntryIds();
+            ensureSelectedMonth({ resetToLatest: deleted.all });
+            renderAll();
+        }
         noticeEl.dataset.state = "dirty";
         noticeEl.textContent = "불러오기 실패";
-        showMessage("시청 기록 불러오기 실패. ‘새로고침’으로 다시 시도.", "error", "load");
+        const reason = deleted ? "삭제 완료 후 기록 불러오기 실패" : "시청 기록 불러오기 실패";
+        showMessage(`${reason}. ‘새로고침’으로 다시 시도.`, "error", "load");
         return false;
     }
 }
 
-function scheduleStorageChangeReload() {
-    if (storageChangeReloadScheduled) return;
-    storageChangeReloadScheduled = true;
+function scheduleStorageChangeReload(changes) {
+    // 삭제 응답을 받으면 그동안의 다른 변경까지 함께 조회한다.
+    if (historyDeletesInFlight) return;
+    if (document.hidden && watchHistoryStorage.signal(changes)) return;
+    // 여러 알림이 겹치면 마지막으로 표시한 시각부터 저장소를 다시 읽는다.
+    if (pendingHistoryChanges) {
+        pendingHistoryChanges = {};
+        return;
+    }
+    pendingHistoryChanges = changes;
     queueMicrotask(() => {
-        storageChangeReloadScheduled = false;
-        loadHistory({ silent: true });
+        const pending = pendingHistoryChanges;
+        pendingHistoryChanges = null;
+        if (historyDeletesInFlight) return;
+        loadHistory({ silent: true, changes: pending });
     });
 }
 
 async function refreshHistory() {
+    recordingRead = null;
     if (await loadHistory({ silent: false })) {
         showMessage("시청 기록 새로고침 완료");
     }
@@ -2618,48 +2850,51 @@ async function refreshHistory() {
 
 async function clearHistory() {
     if (!confirm("이 브라우저의 시청 기록 전체 삭제?")) return;
-
-    try {
-        await sendWatchHistoryMutation({ kind: "clearHistory", cutoffAt: Date.now() });
-        entries = [];
-        importedDonations = null;
-        resetViewPages();
-        selectedDateKey = "";
-        selectedEntryIds.clear();
-        expandedEntryIds.clear();
-        expandedChatLimits.clear();
-        ensureSelectedMonth({ resetToLatest: true });
-        renderAll();
-        showMessage("시청 기록 삭제 완료");
-    } catch (_) {
-        showMessage("시청 기록 삭제 실패", "error");
-    }
+    return deleteHistoryRecords(null, "시청 기록 삭제 완료");
 }
 
 async function deleteEntriesByIds(ids, successMessage) {
     const targets = new Set(Array.from(ids || []).filter(Boolean));
     if (!targets.size) return false;
+    return deleteHistoryRecords(targets, successMessage || "선택한 시청 기록 삭제 완료");
+}
 
+async function deleteHistoryRecords(targets, successMessage) {
+    const operation = targets ? { kind: "deleteEntries", entryIds: [...targets] } : { kind: "clearHistory" };
+    // 삭제 응답을 기다리는 중에도 이전 조회나 정규화가 낡은 행을 표시하지 않도록 한다.
+    historyLoadGeneration++;
+    historyDeletesInFlight++;
     try {
-        await sendWatchHistoryMutation({
-            kind: "deleteEntries",
-            entryIds: Array.from(targets),
-            cutoffAt: Date.now(),
-        });
-        entries = entries.filter((entry) => !targets.has(entry.id));
+        await sendWatchHistoryMutation({ ...operation, cutoffAt: Date.now() });
+    } catch (_) {
+        // 요청 대기 중 다른 탭에서 보낸 알림을 놓치지 않는다.
+        void loadHistory({ silent: true, changes: {} });
+        showMessage("시청 기록 삭제 실패", "error");
+        return false;
+    } finally {
+        historyDeletesInFlight--;
+    }
+
+    // 같은 ID에 새 세션이 남을 수 있다. 통지 순서·누락과 무관하게 쓰기 이후의
+    // 조회만 적용하고, 마지막으로 반영한 시각을 기준으로 남은 행도 다시 받는다.
+    pendingDeletion ||= { all: false, ids: new Set() };
+    if (targets) {
         for (const id of targets) {
+            pendingDeletion.ids.add(id);
             selectedEntryIds.delete(id);
             expandedEntryIds.delete(id);
             expandedChatLimits.delete(id);
         }
-        pruneSelectedEntryIds();
-        renderAll();
-        showMessage(successMessage || "선택한 시청 기록 삭제 완료");
-        return true;
-    } catch (_) {
-        showMessage("시청 기록 삭제 실패", "error");
-        return false;
+    } else {
+        pendingDeletion.all = true;
+        resetViewPages();
+        selectedDateKey = "";
+        selectedEntryIds.clear();
+        expandedEntryIds.clear();
+        expandedChatLimits.clear();
     }
+    if (await loadHistory({ silent: true, changes: {} })) showMessage(successMessage);
+    return true;
 }
 
 async function deleteSelectedEntries() {
@@ -2759,12 +2994,22 @@ clearSelectionButton.addEventListener("click", () => {
     (selectVisibleHistoryEl.disabled ? historySearchEl : selectVisibleHistoryEl).focus({ preventScroll: true });
 });
 
-if (globalThis.chrome?.storage?.onChanged) {
-    chrome.storage.onChanged.addListener((changes, areaName) => {
-        if (areaName !== "local" || !changes[STORAGE_KEY]) return;
-        scheduleStorageChangeReload();
-    });
+function refreshRecordingHint() {
+    recordingRead = null;
+    const hint = historyListEl.querySelector(".history-first-visit .history-empty-hint");
+    if (hint) void showRecordingHint(hint);
 }
+
+watchHistoryStorage.onResume(() => {
+    if (!historyDeletesInFlight) void loadHistory({ silent: true, resume: true });
+});
+
+startStorageChangeListener((changes) => {
+    if (recordingKeys.some((key) => Object.hasOwn(changes, key))) refreshRecordingHint();
+}, "sync");
+startStorageChangeListener((changes) => {
+    if (watchHistoryStorage.changed(changes)) scheduleStorageChangeReload(changes);
+}, "local");
 
 function setDonationImportBusy(busy) {
     donationImportControls.setAttribute("aria-busy", String(busy));
@@ -2852,6 +3097,7 @@ donationImportCancel.addEventListener("click", () => {
 window.addEventListener("pagehide", () => donationImportPort?.disconnect());
 window.addEventListener("pagehide", cancelChannelIconLookups);
 window.addEventListener("pageshow", (event) => {
+    if (event.persisted) refreshRecordingHint();
     if (!event.persisted || !channelIconAbortController.signal.aborted) return;
     channelIconAbortController = new AbortController();
     requestChannelIcons(document.getElementById(`${activeHistoryView}Panel`));

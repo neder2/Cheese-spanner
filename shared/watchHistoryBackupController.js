@@ -12,6 +12,8 @@
         INVALID_FILE: "백업 파일 형식·내용 오류.",
         UNSUPPORTED_VERSION: "미지원 백업 파일 버전.",
         LIMIT_EXCEEDED: "병합 결과가 크기·보관 한도 초과(기존 기록 미변경).",
+        MIGRATION_BLOCKED:
+            "기존 기록 이전 중단으로 백업 불가. 기존 원본 보존 중. 확장 프로그램 삭제·데이터 초기화 주의.",
         STORAGE_READ_FAILED: "기존 시청 기록 읽기 실패. 잠시 후 다시 시도 필요.",
         STORAGE_WRITE_FAILED: "시청 기록 저장 실패. 기존 기록 유지. 저장 공간 확인.",
     };
@@ -85,10 +87,13 @@
         enqueue,
         readHistory,
         writeHistory,
+        prepareHistory,
         now = Date.now,
         maxStorageBytes,
+        extendedRangeBudget,
         storageArea,
         storageKey,
+        recentKey,
     }) {
         const tokens = new Map();
         const fileApi = globalThis.CheeseSpannerWatchHistoryBackup;
@@ -111,7 +116,7 @@
                 if (typeof storageArea.getBytesInUse === "function") {
                     const [total, own] = await Promise.all([
                         storageCall("getBytesInUse", null),
-                        storageCall("getBytesInUse", storageKey),
+                        storageCall("getBytesInUse", recentKey ? [storageKey, recentKey] : storageKey),
                     ]);
                     other = Math.max(0, Number(total) - Number(own));
                     if (!Number.isFinite(other)) throw new Error("Invalid storage usage");
@@ -119,13 +124,14 @@
                     // Same accounting as Chrome: key plus JSON value bytes for each stored item.
                     const values = await storageCall("get", null);
                     for (const [name, value] of Object.entries(values || {}))
-                        if (name !== storageKey)
+                        if (name !== storageKey && name !== recentKey)
                             other += fileApi.byteLength(name) + fileApi.byteLength(JSON.stringify(value));
                 }
             } catch {
                 fail("STORAGE_READ_FAILED");
             }
-            return quota - other - fileApi.byteLength(storageKey) - STORAGE_HEADROOM_BYTES;
+            const recentBytes = recentKey ? fileApi.byteLength(recentKey) + "null".length : 0;
+            return quota - other - fileApi.byteLength(storageKey) - recentBytes - STORAGE_HEADROOM_BYTES;
         }
         function pruneTokens(at) {
             for (const [token, saved] of tokens) if (saved.expiresAt <= at) tokens.delete(token);
@@ -146,8 +152,8 @@
             let history;
             try {
                 history = await readHistory();
-            } catch {
-                fail("STORAGE_READ_FAILED");
+            } catch (error) {
+                fail(error?.code === "MIGRATION_BLOCKED" ? error.code : "STORAGE_READ_FAILED");
             }
             const at = now();
             if (message.action === "export")
@@ -159,7 +165,12 @@
                     }),
                 };
             const file = fileApi.validateBackup(message.backup, { now: at });
-            const outcome = merger.mergeBackup(history, file, { now: at, maxStorageBytes: await historyBudget() });
+            const outcome = merger.mergeBackup(history, file, {
+                now: at,
+                prepareHistory,
+                maxStorageBytes: await historyBudget(),
+                extendedRangeBudget,
+            });
             const hash = await fingerprint(file);
             if (message.action === "preview") return previewResult("preview", outcome, page, hash, at);
             pruneTokens(at);
@@ -198,5 +209,6 @@
         MESSAGE_TYPE,
         STORAGE_HEADROOM_BYTES,
         createController,
+        trustedPage,
     });
 })();

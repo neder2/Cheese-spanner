@@ -187,11 +187,25 @@ async function createCompressorPage(
         tabId
     );
     const observers = [];
+    const compressorObservers = new Set();
     const NativeObserver = dom.window.MutationObserver;
     dom.window.MutationObserver = class extends NativeObserver {
         constructor(callback) {
             super(callback);
             observers.push(this);
+        }
+        observe(target, options) {
+            if (
+                target === dom.window.document.body &&
+                options.subtree &&
+                options.attributeFilter?.includes("aria-hidden")
+            )
+                compressorObservers.add(this);
+            return super.observe(target, options);
+        }
+        disconnect() {
+            compressorObservers.delete(this);
+            return super.disconnect();
         }
     };
     let closed = false;
@@ -291,6 +305,7 @@ async function createCompressorPage(
         document,
         video,
         contexts,
+        compressorObservers,
         close,
         button: () => document.getElementById("cheese-spanner-audio-compressor"),
         tabId: dom.testTabId,
@@ -1094,6 +1109,52 @@ test("audio compressor restores its active graph from tab storage after reload",
     assert.equal(button.dataset.cheeseSpannerReady, "1");
     assert.deepEqual(connections, ["source->compressor", "compressor->gain", "gain->destination"]);
     dom.window.close();
+});
+
+test("the optional compressor installs one observer only while it needs the player", async (t) => {
+    const chrome = createFakeChrome();
+    const page = await createCompressorPage(t, chrome, { waitForControl: false });
+    await waitForAsyncCallbacks();
+    assert.equal(page.compressorObservers.size, 0);
+    assert.equal(chrome.testState.compressorWorker, undefined);
+    for (let index = 0; index < 2; index++) {
+        dispatchStorageChange(chrome, { audioCompressorEnabled: { newValue: true } }, "sync");
+        await waitForCondition(() => page.button());
+        assert.equal(page.compressorObservers.size, 1);
+        dispatchStorageChange(chrome, { audioCompressorEnabled: { newValue: false } }, "sync");
+        assert.equal(page.button(), null);
+        assert.equal(page.compressorObservers.size, 0);
+        assert.equal(page.contexts.length, 0);
+    }
+});
+
+test("losing the extension stops compressor UI updates and leaves one audible bypass until final unload", async (t) => {
+    const chrome = createFakeChrome({ sync: { audioCompressorEnabled: true } });
+    chrome.runtime.id = "test-extension";
+    const page = await createCompressorPage(t, chrome, { responseState: { active: true, volume: 0.6 } });
+    const { dom, document, contexts, video } = page;
+    const ctx = contexts[0];
+    assert.deepEqual([...ctx.source.outputs], ["compressor"]);
+    const close = t.mock.fn();
+    ctx.close = close;
+    delete dom.window.chrome.runtime.id;
+    document.body.append(document.createElement("section"));
+    await waitForAsyncCallbacks();
+    assert.equal(page.compressorObservers.size, 0);
+    assert.equal(page.button(), null);
+    assert.deepEqual([...ctx.source.outputs], ["gain"]);
+    assert.deepEqual([...ctx.gain.outputs], ["destination"]);
+    assert.equal(ctx.gain.gain.value, 1);
+    assert.equal(dom.window.CheeseSpanner.mainAudioOutput.available(video), false);
+    dom.window.dispatchEvent(new dom.window.PageTransitionEvent("pagehide", { persisted: true }));
+    dom.window.dispatchEvent(new dom.window.PageTransitionEvent("pageshow", { persisted: true }));
+    dispatchStorageChange(chrome, { audioCompressorEnabled: { newValue: true } }, "sync");
+    await waitForAsyncCallbacks();
+    assert.equal(page.button(), null);
+    assert.equal(close.mock.callCount(), 0);
+    assert.equal(contexts.length, 1);
+    page.close();
+    assert.equal(close.mock.callCount(), 1);
 });
 
 test("unchanged compressor controls do not rewrite their labels and state attributes", async (t) => {

@@ -230,6 +230,108 @@ test("a failed later comment page preserves visible hits and a successful retry 
     assert.deepEqual(offsets, [0, 31, 0, 31]);
 });
 
+test("an explicit comment shutdown during search invalidates earlier hits, unlike an empty or failed last page", async () => {
+    const fake = createFakeTimers();
+    let now = 1_000_000;
+    const root = loadModules({ ...fake.globals, Date: { now: () => now } });
+    const settled = Promise.withResolvers();
+    const repo = createRepo(root, {
+        fetchJson: async () => ({ content: { data: makeVideos(3), last: true } }),
+        fetchChzzkCommentPage: async ({ objectId, offset }) => {
+            if (!offset) {
+                return { comments: { data: [{ comment: { content: "needle" } }], page: { next: 30 } } };
+            }
+            if (objectId === "1000") return { commentActive: false };
+            if (objectId === "1001") return { commentActive: true };
+            throw new Error("HTTP 503");
+        },
+        onCommentProgress: (progress) => {
+            if (progress.force) settled.resolve();
+        },
+    });
+    repo.setContext(CHANNEL, "needle", {
+        ...repoOptions,
+        videoSearchCommentMaxVideos: 3,
+        videoSearchCommentMaxPagesPerVideo: 2,
+    });
+    const { videos } = await repo.buildIndex(CHANNEL);
+    now += 4 * 60_000;
+    repo.scheduleCommentSearch();
+    assert.ok(fake.fireLatest());
+    await settled.promise;
+    assert.deepEqual(
+        Array.from(videos, (video) => video.commentError),
+        [null, null, "HTTP 503"]
+    );
+    assert.deepEqual(
+        Array.from(videos, (video) => video.commentNorm),
+        ["", "needle", "needle"]
+    );
+    assert.deepEqual(Array.from(videos[0].commentTexts), []);
+    assert.equal(videos[0].commentLimitReached, false);
+    now += 60_000;
+    const refreshed = await repo.buildIndex(CHANNEL);
+    assert.deepEqual(
+        Array.from(refreshed.videos, (video) => video.commentFetched),
+        [false, true, false]
+    );
+});
+
+test("comment search follows a decreasing cursor, rejects cycles and retries malformed cursors per video", async () => {
+    const fake = createFakeTimers();
+    const root = loadModules(fake.globals);
+    const offsets = { 1000: [], 1001: [], 1002: [] };
+    let repaired = false;
+    let finished;
+    const repository = createRepo(root, {
+        fetchJson: async () => ({ content: { data: makeVideos(3), last: true } }),
+        fetchChzzkCommentPage: async ({ objectId, offset, limit }) => {
+            offsets[objectId].push(offset);
+            const start = { 0: 0, 900: 30, 780: 60 }[offset];
+            const data = Array.from({ length: start === 60 ? 1 : limit }, (_, i) => ({
+                comment: { commentId: start + i + 1, content: start === 60 ? "needle last" : "other" },
+            }));
+            let next = { 0: "900", 900: 780, 780: null }[offset];
+            if (!repaired && objectId === "1001" && offset === 780) next = 900;
+            if (!repaired && objectId === "1002" && offset === 900) next = 900.5;
+            return { comments: { data, page: { next }, totalCount: 61 } };
+        },
+        onCommentProgress: ({ force }) => {
+            if (force) finished.resolve();
+        },
+    });
+    repository.setContext(CHANNEL, "needle", {
+        ...repoOptions,
+        videoSearchCommentMaxVideos: 3,
+        videoSearchCommentMaxPagesPerVideo: 3,
+    });
+    const { videos } = await repository.buildIndex(CHANNEL);
+    async function search() {
+        finished = Promise.withResolvers();
+        repository.scheduleCommentSearch();
+        fake.fireLatest();
+        await finished.promise;
+    }
+    await search();
+    assert.deepEqual(offsets, { 1000: [0, 900, 780], 1001: [0, 900, 780], 1002: [0, 900] });
+    assert.deepEqual(
+        Array.from(videos, (video) => Boolean(video.commentError)),
+        [false, true, true]
+    );
+    assert.deepEqual(
+        Array.from(videos, (video) => video.commentNorm.includes("needle")),
+        [true, true, false]
+    );
+    repaired = true;
+    await search();
+    assert.deepEqual(offsets, {
+        1000: [0, 900, 780],
+        1001: [0, 900, 780, 0, 900, 780],
+        1002: [0, 900, 0, 900, 780],
+    });
+    assert.ok(videos.every((video) => !video.commentError && video.commentNorm.includes("needle")));
+});
+
 test("search indexes both reply locations and retracts restricted BEST comments and replies by ID across pages", async () => {
     const fake = createFakeTimers();
     const root = loadModules(fake.globals);
@@ -307,6 +409,88 @@ test("index rebuilds reuse only recent successful comments of the same channel a
     now += 4 * 60_000;
     await search("a");
     assert.deepEqual(requests, ["1000", "1001", "1000", "1000"], "reuse does not renew the original timestamp");
+});
+
+test("scoped indexes reuse successful comments only for that channel and retract them on comment shutdown", async () => {
+    const timers = createFakeTimers();
+    const root = loadModules(timers.globals);
+    let enabled = true;
+    const calls = [];
+    let finish;
+    const repo = createRepo(root, {
+        fetchJson: async () => ({
+            content: { data: [{ ...makeVideos(1)[0], videoType: "REPLAY", commentActive: enabled }], last: true },
+        }),
+        fetchChzzkCommentPage: async ({ objectId }) => {
+            calls.push(objectId);
+            return { comments: { data: [{ comment: { content: "needle" } }] } };
+        },
+        onCommentProgress: (progress) => {
+            if (progress.force) finish();
+        },
+    });
+    const search = async (channel, videoType = "", sortType = "LATEST") => {
+        repo.stopActiveFetch();
+        repo.setContext(channel, "needle", repoOptions, { videoType, sortType });
+        const entry = await repo.buildIndex(channel);
+        const done = new Promise((resolve) => {
+            finish = resolve;
+        });
+        repo.scheduleCommentSearch();
+        timers.fireLatest();
+        await done;
+        return entry;
+    };
+    const all = await search("a");
+    const replay = await search("a", "REPLAY");
+    assert.notEqual(all, replay);
+    assert.equal(replay.videos[0].commentNorm, "needle");
+    assert.equal(calls.length, 1);
+    const other = await search("b", "REPLAY", "POPULAR");
+    assert.equal(calls.length, 2);
+    enabled = false;
+    const disabled = await search("a", "REPLAY", "POPULAR");
+    assert.equal(disabled.videos[0].commentNorm, "");
+    assert.equal((await search("a")).videos[0].commentNorm, "");
+    assert.equal(replay.videos[0].commentNorm, "");
+    assert.equal(other.videos[0].commentNorm, "needle");
+    assert.equal(calls.length, 2);
+});
+
+test("a carried comment page limit expires with its results and clears on a settings reset", async () => {
+    const fake = createFakeTimers();
+    let now = 1_000_000;
+    const root = loadModules({ ...fake.globals, Date: { now: () => now } });
+    let calls = 0;
+    const repo = createRepo(root, {
+        fetchJson: async () => ({ content: { data: makeVideos(1), last: true } }),
+        fetchChzzkCommentPage: async () => ({
+            comments: { data: [{ comment: { content: "first" } }], page: { next: ++calls === 2 ? null : 900 } },
+        }),
+    });
+    repo.setContext("a", "needle", repoOptions);
+    const search = async () => {
+        repo.scheduleCommentSearch();
+        assert.ok(fake.fireLatest());
+        await flush();
+    };
+    await repo.buildIndex("a");
+    now += 4 * 60_000;
+    await search();
+    now += 60_000;
+    const [video] = (await repo.buildIndex("a")).videos;
+    assert.equal(video.commentLimitReached, true);
+    await search();
+    assert.equal(calls, 1);
+    now += 4 * 60_000;
+    await search();
+    assert.equal(calls, 2);
+    assert.equal(video.commentLimitReached, false);
+    repo.resetComments();
+    await search();
+    assert.equal(video.commentLimitReached, true);
+    repo.resetComments();
+    assert.equal(video.commentLimitReached, false);
 });
 
 test("R1-23: a bare numeric watchTimeline is treated as a seconds position, never a ratio or percentage", () => {
@@ -714,6 +898,22 @@ function changeOptions(chrome, values) {
     for (const listener of [...chrome.testState.storageChangeListeners]) listener(changes, "sync");
 }
 
+test("channel search announces the current scope without replacing the input on an option change", async () => {
+    const chrome = createFakeChrome({ sync: { videoSearchCommentEnabled: true } });
+    const dom = createVideoSearchPage(chrome);
+    await loadPage(dom);
+    const input = getInput(dom);
+    input.focus();
+    for (const enabled of [true, false, true]) {
+        const expected = enabled ? "이 채널의 영상 제목·댓글 검색" : "이 채널의 영상 제목 검색";
+        changeOptions(chrome, { videoSearchCommentEnabled: enabled });
+        await waitForCondition(() => input.placeholder === expected);
+        assert.equal(input.getAttribute("aria-label"), expected);
+        assert.equal(dom.window.document.activeElement, input);
+        assert.equal(getInput(dom), input);
+    }
+});
+
 function jsonResponse(body) {
     return { ok: true, status: 200, json: async () => body };
 }
@@ -721,6 +921,118 @@ function jsonResponse(body) {
 function pageOf(url) {
     return new URL(String(url)).searchParams.get("page");
 }
+
+function addVideoTabs(dom) {
+    const { document, history } = dom.window;
+    const panel = document.getElementById("wrap");
+    panel.id = "videos-PANEL";
+    panel.insertAdjacentHTML(
+        "afterbegin",
+        '<div role="tablist"><button id="" role="tab">전체</button><button id="REPLAY" role="tab">지난 방송</button><button id="UPLOAD" role="tab">업로드한 영상</button></div>' +
+            '<div role="tablist"><button id="LATEST" role="tab">최신순</button><button id="POPULAR" role="tab">인기순</button></div>'
+    );
+    return (type, sort = "LATEST", changeUrl = true) => {
+        if (changeUrl) history.replaceState({}, "", "?sortType=" + sort + "&videoType=" + type + "&page=1");
+        for (const tab of panel.querySelectorAll('[role="tab"]'))
+            tab.setAttribute("aria-selected", String([type, sort].includes(tab.id)));
+    };
+}
+
+test("video search follows the selected type and order and reuses only that list after an empty tab", async () => {
+    const dom = createVideoSearchPage(createFakeChrome({ sync: { videoSearchCommentEnabled: false } }), {
+        extra: "<ol id='pages'><li><button>1</button></li></ol>",
+    });
+    const { document } = dom.window;
+    const select = addVideoTabs(dom);
+    select("");
+    const grid = document.getElementById("grid");
+    const pages = document.getElementById("pages");
+    const calls = [];
+    const replay = { videoNo: 101, videoTitle: "검색 지난 방송", videoType: "REPLAY" };
+    const upload = { videoNo: 102, videoTitle: "검색 업로드", videoType: "UPLOAD" };
+    const popular = { videoNo: 103, videoTitle: "검색 인기", videoType: "UPLOAD" };
+    dom.window.fetch = async (url) => {
+        const params = new URL(url).searchParams;
+        const sort = params.get("sortType"),
+            type = params.get("videoType");
+        calls.push([type, sort]);
+        const data = type === "REPLAY" ? [replay] : sort === "POPULAR" ? [popular, upload] : [replay, upload];
+        return jsonResponse({ content: { data, last: true } });
+    };
+    await loadPage(dom);
+    const shown = () =>
+        [...document.querySelectorAll("#grid [data-bcvs-injected] a")].map((el) => el.getAttribute("href"));
+    typeQuery(dom, "검색");
+    await waitForCondition(() => shown().length === 2);
+    select("UPLOAD");
+    // React updates the selected tab before the previous grid is replaced.
+    await Promise.resolve();
+    assert.equal(getStatus(dom)?.textContent, "", "do not paint the old count on a different tab");
+    assert.deepEqual(shown(), []);
+    await waitForCondition(() => shown().length === 1);
+    assert.deepEqual(shown(), ["/video/102"]);
+    assert.equal(getStatus(dom).textContent, "1 / 1 (검색 완료)");
+    select("UPLOAD", "POPULAR", false);
+    await waitForCondition(() => shown()[0] === "/video/103");
+    assert.deepEqual(shown(), ["/video/103", "/video/102"]);
+    select("REPLAY");
+    grid.remove();
+    await waitForCondition(() => !getStatus(dom)?.textContent);
+    assert.equal(pages.hasAttribute("data-bcvs-hide"), false);
+    assert.equal(grid.querySelector("[data-bcvs-injected],[data-bcvs-hide]"), null);
+    pages.before(grid);
+    await waitForCondition(() => shown()[0] === "/video/101");
+    assert.equal(getInput(dom).value, "검색");
+    select("");
+    await waitForCondition(() => shown().length === 2);
+    assert.deepEqual(shown(), ["/video/101", "/video/102"]);
+    assert.deepEqual(calls, [
+        [null, "LATEST"],
+        ["UPLOAD", "LATEST"],
+        ["UPLOAD", "POPULAR"],
+        ["REPLAY", "LATEST"],
+    ]);
+    typeQuery(dom, "");
+    assert.equal(getStatus(dom).textContent, "2개");
+    select("UPLOAD");
+    await waitForCondition(() => getStatus(dom)?.textContent === "1개");
+    assert.equal(calls.length, 4);
+});
+
+test("an old channel list arriving after an upload switch cannot overwrite its results or meter", async () => {
+    const dom = createVideoSearchPage(createFakeChrome({ sync: { videoSearchCommentEnabled: false } }));
+    const select = addVideoTabs(dom);
+    select("");
+    let finish, signal;
+    dom.window.fetch = async (url, init) => {
+        if (new URL(url).searchParams.get("videoType") === "UPLOAD")
+            return jsonResponse({
+                content: { data: [{ videoNo: 121, videoTitle: "video upload", videoType: "UPLOAD" }], last: true },
+            });
+        signal = init.signal;
+        return new Promise((resolve) => {
+            finish = () =>
+                resolve(
+                    jsonResponse({
+                        content: {
+                            data: [{ videoNo: 122, videoTitle: "video replay", videoType: "REPLAY" }],
+                            last: true,
+                        },
+                    })
+                );
+        });
+    };
+    await loadPage(dom);
+    typeQuery(dom, "video");
+    await waitForCondition(() => finish);
+    select("UPLOAD");
+    await waitForCondition(() => dom.window.document.querySelector('[data-bcvs-injected] a[href="/video/121"]'));
+    assert.equal(signal.aborted, true);
+    finish();
+    await waitForAsyncCallbacks();
+    assert.equal(getStatus(dom).textContent, "1 / 1 (검색 완료)");
+    assert.equal(dom.window.document.querySelector('[data-bcvs-injected] a[href="/video/122"]'), null);
+});
 
 test("a native page outside the index still displays the matching video and restores the original page", async () => {
     const chrome = createFakeChrome({ sync: { videoSearchCommentEnabled: false, videoSearchMaxPages: 1 } });
@@ -1024,6 +1336,67 @@ test("R1-24: an index stopped by the page limit says so instead of reading as th
     assert.equal(getStatus(dom).textContent, "0 / 30 (조회 상한까지)");
 });
 
+test("the comment page limit differs from a complete 30-row page, title matches and a retried page error", async () => {
+    const chrome = createFakeChrome({
+        sync: { videoSearchCommentDelayMs: 0, videoSearchCommentMaxPagesPerVideo: 1 },
+    });
+    const dom = createVideoSearchPage(chrome);
+    const requests = [];
+    let failSecond = true;
+    dom.window.fetch = async (url) => {
+        if (String(url).includes("/videos?")) {
+            return jsonResponse({
+                content: {
+                    data: [
+                        { videoNo: 100, videoTitle: "원본 영상" },
+                        { videoNo: 101, videoTitle: "정확히 한 쪽" },
+                        { videoNo: 102, videoTitle: "비활성", commentActive: false },
+                    ],
+                    last: true,
+                },
+            });
+        }
+        const { pathname, searchParams } = new URL(url);
+        const id = pathname.split("/").at(-2);
+        const offset = Number(searchParams.get("offset"));
+        requests.push([id, offset]);
+        if (offset && failSecond) return { ok: false, status: 503 };
+        const data = Array.from({ length: offset ? 1 : 30 }, (_, index) => ({
+            comment: { commentId: offset + index + 1, content: offset ? "마지막표본" : "앞쪽" },
+        }));
+        const next = id === "100" && !offset ? 30 : null;
+        return jsonResponse({ content: { comments: { data, page: { next }, totalCount: id === "100" ? 31 : 30 } } });
+    };
+    await loadPage(dom);
+    const status = () => getStatus(dom).textContent;
+    typeQuery(dom, "마지막표본");
+    await waitForCondition(() => requests.length === 2 && !status().includes("검색 중") && /상한|완료/.test(status()));
+    assert.equal(status(), "0 / 3 (댓글 조회 상한까지)");
+    assert.deepEqual(requests, [
+        ["100", 0],
+        ["101", 0],
+    ]);
+    typeQuery(dom, "원본");
+    await waitForCondition(() => status() === "1 / 3 (검색 완료)");
+    typeQuery(dom, "마지막표본");
+    await waitForCondition(() => status() === "0 / 3 (댓글 조회 상한까지)");
+    assert.equal(requests.length, 2, "fresh, limited results remain usable until the page limit changes");
+
+    changeOptions(chrome, { videoSearchCommentMaxPagesPerVideo: 2 });
+    await waitForCondition(() => status() === "0 / 3 (댓글 1개 조회 실패)");
+    failSecond = false;
+    typeQuery(dom, "마지막");
+    await waitForCondition(() => status() === "1 / 3 (검색 완료)");
+    assert.deepEqual(
+        requests.filter(([id]) => id === "100").map(([, offset]) => offset),
+        [0, 0, 30, 0, 30]
+    );
+    assert.equal(
+        requests.some(([id]) => id === "102"),
+        false
+    );
+});
+
 test("R1-24: failed comment lookups are counted in the status", async () => {
     const chrome = createFakeChrome({ sync: { videoSearchCommentDelayMs: 0, videoSearchMaxPages: 1 } });
     const dom = createVideoSearchPage(chrome);
@@ -1040,6 +1413,25 @@ test("R1-24: failed comment lookups are counted in the status", async () => {
     await waitForCondition(() => commentCalls === 2);
     await waitForCondition(() => getStatus(dom).textContent === "0 / 2 (댓글 2개 조회 실패)");
     assert.equal(getStatus(dom).textContent, "0 / 2 (댓글 2개 조회 실패)");
+});
+
+test("video and comment page limits both appear when the same search reaches them together", async () => {
+    const chrome = createFakeChrome({ sync: { videoSearchCommentDelayMs: 0, videoSearchMaxPages: 1 } });
+    const dom = createVideoSearchPage(chrome);
+    dom.window.fetch = async (url) =>
+        String(url).includes("/videos?")
+            ? jsonResponse({ content: { data: makeVideos(1), page: 0, totalPages: 2 } })
+            : jsonResponse({
+                  content: { comments: { data: [{ comment: { content: "matched" } }], page: { next: 99 } } },
+              });
+    await loadPage(dom);
+    typeQuery(dom, "matched");
+    await waitForCondition(
+        () => getStatus(dom).textContent.startsWith("1 / 1") && !getStatus(dom).textContent.includes("검색 중")
+    );
+    assert.equal(getStatus(dom).textContent, "1 / 1 (영상·댓글 조회 상한까지)");
+    changeOptions(chrome, { videoSearchCommentEnabled: false });
+    await waitForCondition(() => getStatus(dom).textContent === "0 / 1 (조회 상한까지)");
 });
 
 test("search completion waits for the current query's comment delay and clears with the query", async () => {
@@ -1166,14 +1558,16 @@ test("R2-122: a whitespace-only query keeps the original list and page buttons",
     typeQuery(dom, "zzz");
     await waitForCondition(() => pages.includes("1"));
     await waitForAsyncCallbacks();
-    typeQuery(dom, "");
+    getInput(dom).dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    assert.equal(getInput(dom).value, "");
+    assert.equal(getStatus(dom).textContent, "", "a cancelled partial page is not the total");
     typeQuery(dom, " ");
     await waitForAsyncCallbacks();
 
     assert.equal(document.querySelectorAll('[data-bcvs-injected="1"]').length, 0);
     assert.equal(document.querySelectorAll('#grid > [data-bcvs-hide="1"]').length, 0);
     assert.equal(document.getElementById("pages").hasAttribute("data-bcvs-hide"), false);
-    assert.equal(getStatus(dom).textContent, "30개");
+    assert.equal(getStatus(dom).textContent, "");
 });
 
 test("R2-123: a result card without its own thumbnail, duration or date keeps none of the template's", async () => {

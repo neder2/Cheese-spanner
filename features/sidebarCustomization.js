@@ -30,9 +30,11 @@
     const { CHZZK, queryChain } = CheeseSpanner.selectors;
     const {
         bindFeatureOptions,
+        createContextLossGuard,
         createMutationObserverSync,
         fetchJson,
         injectStyleOnce,
+        mutationMatchesSelector,
         normSpace,
         normalizeChzzkChannelId,
         normalizeChzzkImageUrl,
@@ -89,6 +91,7 @@
         OFFICIAL: VERIFIED_MARK_IMAGE_URL,
     });
     const REFRESH_BUTTON_SELECTOR = 'button[aria-label], [role="button"][aria-label]';
+    const FOLLOWING_STRUCTURE = `nav, section, header, strong, ul, [role="list"], a[href], ${REFRESH_BUTTON_SELECTOR}`;
     const REFRESH_LABEL_RE = /새로고침|refresh/i;
     const FOLLOWING_HREF_RE = /^\/following\/?$/i;
     const FOLLOWING_TEXT_RE = /팔로(잉|우)|following|follow/i;
@@ -227,6 +230,8 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     let pinModeEnabled = false;
     let sourceSnapshot = [];
     let sourceFetchedAt = 0;
+    let sourceForSort = false;
+    let checkRefreshedRows = false;
     let sourceNextRetryAt = 0;
     let sourceFetchPromise = null;
     let sourceFetchController = null;
@@ -248,6 +253,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     }
 
     function syncSort() {
+        if (stopIfContextLost()) return;
         syncStyle();
         scheduleSync();
     }
@@ -624,11 +630,16 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
         return Array.from(pinnedChannelIds).some((channelId) => !renderedIds.has(channelId));
     }
 
+    function hasFreshSource(now) {
+        return sourceFetchedAt > 0 && now >= sourceFetchedAt && now - sourceFetchedAt < SOURCE_CACHE_TTL_MS;
+    }
+
     function maybeLoadSourceSnapshot(rows, needFullSort) {
         if ((!hasMissingPinnedChannel(rows) && !needFullSort) || sourceFetchPromise) return;
         const now = Date.now();
-        if (sourceFetchedAt && now - sourceFetchedAt < SOURCE_CACHE_TTL_MS) return;
+        if (hasFreshSource(now) && (!needFullSort || sourceForSort)) return;
         if (sourceNextRetryAt > now) return;
+        checkRefreshedRows = false;
 
         const generation = runtimeGeneration;
         const controller = new AbortController();
@@ -662,6 +673,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
                     throw new Error("팔로잉 목록 응답을 확인할 수 없습니다.");
                 }
                 sourceSnapshot = mergeSourceFollowingEntries(liveJson, followingJson, needFullSort);
+                sourceForSort = needFullSort;
                 if (badgeAssetsJson) sourceBadgeAssets = normalizeSourceBadgeAssets(badgeAssetsJson);
                 sourceFetchedAt = now;
                 sourceNextRetryAt = 0;
@@ -681,8 +693,16 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     }
 
     function rankedSourceForSort(rows) {
+        if (!sourceForSort) return [];
         const byId = new Map(sourceSnapshot.map((entry) => [entry.channelId, entry.isLive]));
-        if (!rows.every((row) => byId.get(row.channelId) === row.isLive)) return [];
+        if (!rows.every((row) => byId.get(row.channelId) === row.isLive)) {
+            // 원본 응답으로 행이 뒤늦게 바뀔 수 있다. 불일치 때만 한 번 보충하고 재조회가 반복되지 않게 한다.
+            if (checkRefreshedRows) {
+                invalidateSourceSnapshot();
+                scheduleSync();
+            }
+            return [];
+        }
         sampleSort(sourceSnapshot, sourceFetchedAt);
         return orderedEntries(sourceSnapshot);
     }
@@ -745,6 +765,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     }
 
     function invalidateSourceSnapshot() {
+        checkRefreshedRows = false;
         sourceFetchedAt = 0;
         sourceNextRetryAt = 0;
     }
@@ -755,8 +776,8 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
         sourceFetchPromise = null;
         sourceSnapshot = [];
         sourceBadgeAssets = new Map();
-        sourceFetchedAt = 0;
-        sourceNextRetryAt = 0;
+        sourceForSort = false;
+        invalidateSourceSnapshot();
     }
 
     function ensureStyle() {
@@ -806,7 +827,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     }
 
     function scheduleSections() {
-        if (!sectionFrame) sectionFrame = window.requestAnimationFrame(syncSections);
+        if (!sectionFrame && !stopIfContextLost()) sectionFrame = window.requestAnimationFrame(syncSections);
     }
 
     function applySectionOptions() {
@@ -1062,6 +1083,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     }
 
     function syncPinUi() {
+        if (stopIfContextLost()) return;
         const sidebar = getSidebar();
         const title = followingSort?.syncTitle(sidebar);
         const sorted = customSort() && Boolean(title);
@@ -1177,6 +1199,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     }
 
     function syncMutatedFollowingRows(mutations) {
+        if (stopIfContextLost()) return;
         if (
             followingSort &&
             !featureOptions.followingPinEnabled &&
@@ -1190,7 +1213,14 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
         const section = list?.closest("nav, section");
         const sectionChanged = mutations.some((mutation) => {
             const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
-            return mutation.type !== "attributes" && section?.contains(target) && !list.contains(target);
+            if (mutation.type === "attributes" || !section?.contains(target) || list.contains(target)) return false;
+            // 목록을 식별하는 제목이 그대로라면 그 옆의 상태 표시는 예약된 프레임에서 한 번만 확인한다.
+            if (
+                target.closest("strong") ||
+                section.querySelector("header strong")?.textContent.trim() !== "팔로잉 채널"
+            )
+                return true;
+            return mutationMatchesSelector(mutation, FOLLOWING_STRUCTURE);
         });
         if (!list?.isConnected || !getSidebar()?.contains(list) || sectionChanged) {
             // Discover a replacement list once; ordinary row changes stay scoped below.
@@ -1236,6 +1266,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     }
 
     function shouldRescanFollowing(mutations) {
+        if (!runtimeInstalled) return false;
         if (
             followingSort &&
             !featureOptions.followingPinEnabled &&
@@ -1451,8 +1482,9 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     }
 
     function prepareFollowingDrag(event) {
-        if (event.button !== 0 || event.isPrimary === false || event.altKey) return;
-        restoreFollowingDrag();
+        if (event.button !== 0 || event.isPrimary === false || event.altKey || stopIfContextLost()) return;
+        // 일반 클릭에서는 문서 전체의 드래그 표시를 찾지 않는다.
+        if (followingDrag || dragSource) restoreFollowingDrag();
         const link = followingDragLink(event.target);
         if (!link) return;
         // Native channel anchors currently set draggable=false (2026-09-06).
@@ -1512,6 +1544,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     }
 
     function handleClick(event) {
+        if (stopIfContextLost()) return;
         const button = event.target instanceof Element ? event.target.closest(`[${MODE_BUTTON_ATTR}]`) : null;
         if (button instanceof HTMLButtonElement) {
             event.preventDefault();
@@ -1527,12 +1560,15 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
             REFRESH_LABEL_RE.test(normSpace(refreshButton.getAttribute("aria-label")))
         ) {
             const following = findFollowingList(getSidebar());
-            if (
-                following?.section.contains(refreshButton) &&
-                (!customSort() || event.isTrusted || Date.now() - sourceFetchedAt >= SOURCE_CACHE_TTL_MS)
-            ) {
-                invalidateSourceSnapshot();
-                if (customSort()) {
+            if (following?.section.contains(refreshButton)) {
+                const fresh = hasFreshSource(Date.now());
+                if (!customSort()) {
+                    invalidateSourceSnapshot();
+                } else if (sourceForSort && fresh) {
+                    // 수동 갱신도 치지직이 직접 조회한다. 보충용 자료의 원래 만료 시각은 연장하지 않는다.
+                    checkRefreshedRows = true;
+                } else if (event.isTrusted || !fresh) {
+                    invalidateSourceSnapshot();
                     if (event.isTrusted) lastSortSignature = "";
                     scheduleSync();
                 }
@@ -1554,6 +1590,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     function handleKeyDown(event) {
         if (
             !pinModeEnabled ||
+            stopIfContextLost() ||
             !event.isTrusted ||
             event.repeat ||
             hasNavigationModifier(event) ||
@@ -1584,7 +1621,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
         syncStyle();
         document.addEventListener("click", handleClick, true);
         document.addEventListener("keydown", handleKeyDown, true);
-        removeStorageChangeListener = startStorageChangeListener(handlePinnedStorageChange);
+        removeStorageChangeListener = startStorageChangeListener(handlePinnedStorageChange, "sync");
         domObserver = createMutationObserverSync({
             target: getSidebar,
             options: {
@@ -1638,6 +1675,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     }
 
     function applyOptions(options) {
+        if (stopIfContextLost()) return;
         featureOptions = options;
         applyBannerOption();
         applySectionOptions();
@@ -1651,39 +1689,73 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
         syncStyle();
     }
 
+    // 접힌 목록 보충과 정렬 재조회는 확장 연결이 끊긴 문서에서 다시 시작하지 않는다.
+    const lifetime = new AbortController();
+    const { signal } = lifetime;
+    let unbindOptions = null;
+    const stopIfContextLost = createContextLossGuard(() => {
+        lifetime.abort();
+        removeRouteListener();
+        unbindOptions?.();
+        restoreFollowingDrag();
+        stopSortObservation();
+        sortScope = null;
+        featureOptions = { sidebarCheeseFarmHidden: false };
+        uninstallRuntime();
+        applySectionOptions();
+        applyBannerOption();
+        syncStyle();
+        followingSort?.dispose();
+    });
+
     // Link dragging is independent of pinning. Capture before document-level drag blockers.
-    window.addEventListener("pointerdown", prepareFollowingDrag, true);
-    window.addEventListener("pointerup", endFollowingPointer, true);
-    window.addEventListener("pointercancel", endFollowingPointer, true);
-    window.addEventListener("dragstart", startFollowingDrag, true);
-    window.addEventListener("dragend", restoreFollowingDrag, true);
-    window.addEventListener("pagehide", restoreFollowingDrag);
+    const capture = { capture: true, signal };
+    window.addEventListener("pointerdown", prepareFollowingDrag, capture);
+    window.addEventListener("pointerup", endFollowingPointer, capture);
+    window.addEventListener("pointercancel", endFollowingPointer, capture);
+    window.addEventListener("dragstart", startFollowingDrag, capture);
+    window.addEventListener("dragend", restoreFollowingDrag, capture);
+    window.addEventListener("pagehide", restoreFollowingDrag, { signal });
     if (followingSort) {
-        document.addEventListener("visibilitychange", () => {
-            if (document.hidden) {
+        document.addEventListener(
+            "visibilitychange",
+            () => {
+                if (stopIfContextLost()) return;
+                if (document.hidden) {
+                    followingSort.close();
+                    followingSort.setWatchVisible(false);
+                    stopSortObservation();
+                } else if (customSort()) {
+                    invalidateSourceSnapshot();
+                    scheduleSync();
+                }
+            },
+            { signal }
+        );
+        window.addEventListener(
+            "pagehide",
+            () => {
                 followingSort.close();
                 followingSort.setWatchVisible(false);
                 stopSortObservation();
-            } else if (customSort()) {
-                invalidateSourceSnapshot();
-                scheduleSync();
-            }
-        });
-        startPageChangeDetection(() => {
-            followingSort.close();
-            if (customSort()) resetSort();
-        });
-        window.addEventListener("pagehide", () => {
-            followingSort.close();
-            followingSort.setWatchVisible(false);
-            stopSortObservation();
-            resetSourceSnapshot();
-        });
-        window.addEventListener("pageshow", () => {
-            if (customSort()) scheduleSync();
-        });
+                resetSourceSnapshot();
+            },
+            { signal }
+        );
+        window.addEventListener(
+            "pageshow",
+            () => {
+                if (customSort()) scheduleSync();
+            },
+            { signal }
+        );
     }
-    window.addEventListener("blur", restoreFollowingDrag);
-    startPageChangeDetection(restoreFollowingDrag);
-    bindFeatureOptions(applyOptions);
+    window.addEventListener("blur", restoreFollowingDrag, { signal });
+    const removeRouteListener = startPageChangeDetection(() => {
+        if (stopIfContextLost()) return;
+        followingSort?.close();
+        if (customSort()) resetSort();
+        restoreFollowingDrag();
+    });
+    unbindOptions = bindFeatureOptions(applyOptions);
 })();

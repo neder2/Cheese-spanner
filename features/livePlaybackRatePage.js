@@ -196,9 +196,14 @@
         }
         for (const record of records) {
             if (record.type === "attributes") {
-                if (record.target.matches?.("#midAdPlayerWrapper, .pzp-pc")) scheduleSync();
+                if (
+                    record.target.matches?.("#midAdPlayerWrapper, .pzp-pc") &&
+                    !record.target.closest("#aside-chatting, #vod-aside, #sidebar")
+                )
+                    scheduleSync();
                 continue;
             }
+            if (record.target?.closest?.("#aside-chatting, #vod-aside, #sidebar")) continue;
             if (
                 [...record.addedNodes, ...record.removedNodes].some(
                     (node) =>

@@ -156,6 +156,50 @@ for (const placement of ["right-controls", "left-controls", "time-inline"]) {
     });
 }
 
+test("the raised VOD clock reserves the chapter rail and gap only in the player that owns them", async () => {
+    const { dom, document } = await createFixture({ detail: B_DETAIL });
+    evalRepoScript(dom, "features", "vodComments", "model.js");
+    evalRepoScript(dom, "features", "vodComments", "chapters.js");
+    const { utils, vodComments } = dom.window.CheeseSpanner;
+    const chapters = vodComments.chapters.createCommentChapters({
+        getMainVideoElement: utils.getMainVideoElement,
+        getVideoNo: () => VIDEO_NO,
+        injectStyleOnce: utils.injectStyleOnce,
+    });
+    chapters.refresh(VIDEO_NO);
+    try {
+        const player = document.querySelector("main");
+        player.className = "pzp-pc pzp-pc--controls pzp-pc--seekable";
+        const bottom = document.createElement("div");
+        bottom.className = "pzp-pc__bottom";
+        player.append(bottom);
+        const other = bottom.cloneNode();
+        player.append(other);
+        const rail = document.createElement("div");
+        rail.setAttribute("data-bcvc-chapter-controls", "");
+        const reserved = (node) => {
+            const style = dom.window.getComputedStyle(node);
+            return ["--bcvc-chapter-height", "--bcvc-chapter-rail-gap"].reduce(
+                (sum, name) => sum + (parseFloat(style.getPropertyValue(name)) || 0),
+                0
+            );
+        };
+        assert.equal(reserved(bottom), 0);
+        bottom.append(rail);
+        assert.ok(reserved(bottom) > 13, "the measured 13px intersection must be fully cleared");
+        assert.equal(reserved(other), 0);
+        const clock = document.getElementById(CLOCK_ID);
+        clock.setAttribute("data-bcbc-above-controls", "");
+        const raised = dom.window.getComputedStyle(clock).bottom;
+        assert.match(raised, /--bcvc-chapter-height/);
+        assert.match(raised, /--bcvc-chapter-rail-gap/);
+        rail.remove();
+        assert.equal(reserved(bottom), 0);
+    } finally {
+        chapters.refresh(null);
+    }
+});
+
 test("VOD clock clears overflowing time controls and returns inline when the paused player widens", async () => {
     const { chrome, dom, document } = await createFixture({ detail: B_DETAIL });
     const clock = document.getElementById(CLOCK_ID);
@@ -328,6 +372,37 @@ test("VOD previous-title panel stays open and focused while an unrelated watch-h
     assert.equal(button.getAttribute("aria-expanded"), "true");
     assert.equal(document.getElementById(PANEL_ID).hidden, false);
     assert.equal(document.activeElement, button, "keyboard focus stays on the toggle");
+});
+
+test("VOD previous titles match mixed-case hex channel IDs and survive a failed refresh", async () => {
+    const channelId = "ab".repeat(16);
+    const record = previousBroadcastRecord({ channelId, replayVideoNo: VIDEO_NO });
+    const { chrome, document } = await createFixture({
+        detail: {
+            ...B_DETAIL,
+            channelId: channelId.toUpperCase(),
+            videoTitle: record.title,
+            liveOpenDate: record.liveOpenDate,
+        },
+        watchHistory: [record],
+    });
+    await waitForCondition(() => document.getElementById(TOGGLE_ID));
+    const button = document.getElementById(TOGGLE_ID);
+    button.click();
+    await waitForCondition(() => button.getAttribute("aria-expanded") === "true");
+    const key = "betterChzzkLiveWatchHistory";
+    const marker = { database: "cheese-spanner:watch-history:v1", updatedAt: 21 };
+    chrome.storage.local.data[key] = marker;
+    let reads = 0;
+    chrome.runtime.sendMessage = (_message, reply) => {
+        reads++;
+        queueMicrotask(() => reply({ ok: false }));
+    };
+    for (const listener of chrome.testState.storageChangeListeners) listener({ [key]: { newValue: marker } }, "local");
+    await waitForCondition(() => reads === 1);
+    await wait(300);
+    assert.equal(document.getElementById(TOGGLE_ID), button);
+    assert.equal(document.getElementById(PANEL_ID).hidden, false);
 });
 
 test("VOD previous-title panel still clears when the re-read no longer finds the record", async () => {
@@ -694,4 +769,64 @@ test("VOD previous-title panel follows its toggle below the header and closes on
     const css = document.getElementById("cheese-spanner-vod-broadcast-clock-style").textContent;
     const zIndex = Number(css.match(/#cheese-spanner-vod-title-history-panel\{[^}]*z-index:(\d+);/)?.[1]);
     assert.ok(zIndex < 1000, `panel z-index ${zIndex} paints over CHZZK's floating player`);
+});
+
+test("VOD previous titles keep legacy prefixes and show an unknown time without inferring a duplicate", async () => {
+    const record = {
+        id: "live:own",
+        ...SAME_CHANNEL,
+        replayVideoNo: VIDEO_NO,
+        title: "방송",
+        titleHistory: ["같은 채널 - 방송", "방송"],
+    };
+    const { document } = await createFixture({
+        detail: { ...SAME_CHANNEL, videoTitle: "다시보기", liveOpenDate: "2026-10-25 12:00:00", duration: 3600 },
+        watchHistory: [record],
+    });
+    await waitForCondition(() => document.getElementById(TOGGLE_ID));
+    document.getElementById(TOGGLE_ID).click();
+    await waitForCondition(() => document.getElementById(PANEL_ID)?.hidden === false);
+    const panel = document.getElementById(PANEL_ID);
+    assert.deepEqual(
+        Array.from(panel.querySelectorAll(".bcbc-title-history-title"), (el) => el.textContent),
+        record.titleHistory
+    );
+    assert.deepEqual(
+        Array.from(panel.querySelectorAll(".bcbc-title-history-time"), (el) => el.textContent),
+        ["기록 시각 없음", "기록 시각 없음"]
+    );
+});
+
+test("VOD excludes the current prefixed title while preserving a different prefixed title", async () => {
+    const current = "ABC - same title";
+    const previous = "ABC - earlier title";
+    const record = {
+        id: "live:own",
+        channelId: "channel-a",
+        channelName: "ABC",
+        replayVideoNo: VIDEO_NO,
+        title: current,
+        titleHistory: [previous, current],
+    };
+    const { chrome, document } = await createFixture({
+        detail: { ...B_DETAIL, channelId: record.channelId, channelName: "ABC", videoTitle: current },
+        watchHistory: [record],
+    });
+    await waitForCondition(() => document.getElementById(TOGGLE_ID));
+    document.getElementById(TOGGLE_ID).click();
+    await waitForCondition(() => document.getElementById(PANEL_ID)?.hidden === false);
+    const panel = document.getElementById(PANEL_ID);
+    assert.deepEqual(
+        Array.from(panel.querySelectorAll(".bcbc-title-history-title"), (el) => el.textContent),
+        [previous]
+    );
+    assert.equal(panel.querySelector(".bcbc-title-history-time").textContent, "기록 시각 없음");
+
+    const key = "betterChzzkLiveWatchHistory";
+    const currentOnly = { entries: [{ ...record, titleHistory: [current] }] };
+    chrome.storage.local.data[key] = currentOnly;
+    for (const listener of chrome.testState.storageChangeListeners)
+        listener({ [key]: { newValue: currentOnly } }, "local");
+    await waitForCondition(() => !document.getElementById(TOGGLE_ID));
+    assert.equal(document.getElementById(PANEL_ID), null);
 });

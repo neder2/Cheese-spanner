@@ -11,13 +11,13 @@
  * 의존: CheeseSpannerSettings.normalizeOptions, CheeseSpanner.vodTimeline, CheeseSpanner.utils (addTitleHistory, bindFeatureOptions,
  *   createMutationObserverSync, createThrottledDomSync, fetchJson, getVodVideoNoFromPath,
  *   injectStyleOnce, parseChzzkDate, startPageChangeDetection, startStorageChangeListener,
- *   storageGet, touchMapEntry 등), chrome.storage.local.
+ *   watchHistoryStorage, touchMapEntry 등), chrome.storage.local.
  * 옵션 키: vodBroadcastClockEnabled, liveWatchHistoryEnabled(방제 이력 펼침 기능 노출 여부로 재사용).
  * DOM 마커: #cheese-spanner-vod-broadcast-clock(시계), #cheese-spanner-vod-broadcast-range(시작·종료),
  *   #cheese-spanner-vod-title-history(방제 이력 래퍼),
  *   #cheese-spanner-vod-title-history-toggle(펼침 버튼), #cheese-spanner-vod-title-history-panel(패널),
  *   data-bcbc-placement 속성으로 시계 삽입 위치 구분.
- * 통신: chrome.storage.local 키 "betterChzzkLiveWatchHistory"를 읽기 전용으로 조회한다. 이 키는
+ * 통신: 공용 시청 기록 스냅샷을 읽기 전용으로 조회한다.
  *   features/liveWatchHistory.js가 채널/라이브 단위로 적재하며, chrome.storage.onChanged를 통해
  *   변경 시 자체 스냅샷·매칭 캐시를 무효화한다.
  * 구조: CLOCK_ID 등 상수/선택자 → 옵션 판정(isClockEnabled 등) → 컨트롤 영역 탐지(findLeftButtonsContainer 등) →
@@ -40,7 +40,6 @@
     // mini layers at 1001, the sidebar at 9999, #header at 10000 and the in-page PiP and modals at 20000. The
     // previous-title panel stays below all of them so it never covers the floating player or the header.
     const TITLE_HISTORY_PANEL_Z_INDEX = 999;
-    const WATCH_HISTORY_STORAGE_KEY = "betterChzzkLiveWatchHistory";
     const VIDEO_DETAIL_API_BASE = "https://api.chzzk.naver.com/service/v2/videos";
     const VOD_TIME_SELECTOR = "div.pzp-vod-time, div.pzp-pc__vod-time, div.pzp-pc-vod-time";
     const BUTTON_ROW_SELECTOR = ".pzp-pc__bottom-buttons";
@@ -113,7 +112,7 @@
         mutationMatchesSelector,
         normalizeCompact,
         normalizeForMatch,
-        normalizeTitleHistory,
+        displayTitleHistory,
         onReady,
         pad2,
         parseChzzkDate,
@@ -122,7 +121,7 @@
         pickString,
         startPageChangeDetection,
         startStorageChangeListener,
-        storageGet,
+        watchHistoryStorage,
         touchMapEntry,
     } = CheeseSpanner.utils;
 
@@ -157,10 +156,11 @@
     let removePageChangeDetection = null;
     let runtimeInstalled = false;
     let pageListenersInstalled = false;
+    let removeWatchHistoryResume = null;
     let removeStorageChangeListener = null;
     let startupSyncTimer = 0;
     const detailCache = new Map();
-    const historyInfoCache = new Map();
+    let historyInfoByEntries = new WeakMap();
     const titleHistoryPanelRenderKeys = new WeakMap();
     const storage = globalThis.chrome?.storage?.local;
     let watchHistorySnapshot = null;
@@ -246,7 +246,7 @@
         return terms.some((term) => text.includes(normalizeCompact(term)));
     }
 
-    function getHistoryEntries(raw) {
+    function getHistoryEntries(raw, detail) {
         const source = raw && typeof raw === "object" ? raw : {};
         const rawEntries = Array.isArray(source.entries)
             ? source.entries
@@ -254,8 +254,14 @@
               ? Object.values(source.entries)
               : [];
 
+        const liveId = getVideoDetailLiveId(detail);
         return rawEntries
-            .filter((row) => row && typeof row === "object")
+            .filter((row) => {
+                if (!row || typeof row !== "object") return false;
+                const rowLiveId = pickString(row.liveId);
+                if (liveId && rowLiveId && liveId !== rowLiveId) return false;
+                return getHistoryChannelMatch(row, detail) !== "different";
+            })
             .map((row) => {
                 const channelName = pickString(row.channelName);
                 const entry = {
@@ -268,27 +274,29 @@
                     liveOpenDate: pickString(row.liveOpenDate),
                     firstWatchedAt: Number(row.firstWatchedAt) || 0,
                     lastWatchedAt: Number(row.lastWatchedAt) || 0,
-                    titleHistory: normalizeTitleHistory(row.titleHistory, channelName),
+                    titleHistory: [],
                 };
                 addTitleHistory(entry, entry.title, entry.firstWatchedAt || entry.lastWatchedAt);
+                entry.titleHistory = displayTitleHistory(row.titleHistory, entry.titleHistory, channelName);
                 return entry;
             })
             .filter((entry) => entry.id && entry.titleHistory.length);
     }
 
-    function getWatchHistorySnapshot() {
+    function getWatchHistorySnapshot(detail) {
         if (CheeseSpanner.vodDetailStore?.getWatchHistorySnapshot) {
-            return CheeseSpanner.vodDetailStore.getWatchHistorySnapshot();
+            return CheeseSpanner.vodDetailStore.getWatchHistorySnapshot(getVideoDetailChannelId(detail));
         }
         if (!storage) return Promise.resolve(null);
         if (watchHistorySnapshot) return Promise.resolve(watchHistorySnapshot);
         if (watchHistorySnapshotPromise) return watchHistorySnapshotPromise;
 
         const generation = watchHistorySnapshotGeneration;
-        const request = storageGet(storage, WATCH_HISTORY_STORAGE_KEY)
-            .then((data) => {
+        const request = watchHistoryStorage
+            .read(storage)
+            .then((history) => {
                 if (generation !== watchHistorySnapshotGeneration) return null;
-                watchHistorySnapshot = data?.[WATCH_HISTORY_STORAGE_KEY] || null;
+                watchHistorySnapshot = history || null;
                 return watchHistorySnapshot;
             })
             .finally(() => {
@@ -299,12 +307,11 @@
         return request;
     }
 
-    function invalidateWatchHistorySnapshot() {
-        CheeseSpanner.vodDetailStore?.invalidateWatchHistorySnapshot?.();
+    function invalidateWatchHistorySnapshot(changes) {
+        if (changes) CheeseSpanner.vodDetailStore?.invalidateWatchHistorySnapshot?.(changes);
         watchHistorySnapshotGeneration += 1;
-        watchHistorySnapshot = null;
+        watchHistorySnapshot = watchHistoryStorage.update(watchHistorySnapshot, changes);
         watchHistorySnapshotPromise = null;
-        historyInfoCache.clear();
         historyInfoToken += 1;
         if (isVodRoute() && currentVideoNo && metadataState !== "loading") {
             // Another tab writes this key every few seconds; keep the shown rows until the re-read settles
@@ -321,7 +328,7 @@
         watchHistorySnapshotGeneration += 1;
         watchHistorySnapshot = null;
         watchHistorySnapshotPromise = null;
-        historyInfoCache.clear();
+        historyInfoByEntries = new WeakMap();
         historyInfoToken += 1;
         currentHistoryInfo = null;
     }
@@ -354,7 +361,9 @@
         const entryChannelId = pickString(entry?.channelId);
         const detailChannelId = getVideoDetailChannelId(detail);
         if (entryChannelId && detailChannelId) {
-            return entryChannelId === detailChannelId ? "same" : "different";
+            return watchHistoryStorage.channelKey(entryChannelId) === watchHistoryStorage.channelKey(detailChannelId)
+                ? "same"
+                : "different";
         }
 
         const entryChannelName = normalizeForMatch(entry?.channelName);
@@ -486,11 +495,12 @@
         }
 
         if (!best || best.score < 180) return null;
+        const replayTitle = getVideoDetailTitle(detail);
+        const channelName = best.entry.channelName || getVideoDetailChannelName(detail);
         return {
             entryId: best.entry.id,
-            channelName: best.entry.channelName,
-            replayTitle: getVideoDetailTitle(detail),
-            titleRows: normalizeTitleHistory(best.entry.titleHistory, best.entry.channelName),
+            replayTitle,
+            titleRows: getPreviousTitleRows(best.entry.titleHistory, replayTitle, channelName),
         };
     }
 
@@ -505,41 +515,42 @@
 
         // Split links and the segment start come from the same metadata load as detail.
         const context = { linkedVideoNos: currentLinkedVideoNos, segmentStartMs: currentStartMs };
-        const cacheKey = [
+        const cacheKey = JSON.stringify([
             videoNo,
+            getVideoDetailChannelId(detail),
+            getVideoDetailChannelName(detail),
+            getVideoDetailTitle(detail),
             getVideoDetailLiveId(detail),
             pickStartDateText(detail),
-            context.linkedVideoNos.join(","),
+            context.linkedVideoNos,
             context.segmentStartMs,
-        ].join(":");
-        if (historyInfoCache.has(cacheKey)) {
-            currentHistoryInfo = touchMapEntry(
-                historyInfoCache,
-                cacheKey,
-                historyInfoCache.get(cacheKey),
-                MAX_HISTORY_INFO_CACHE_ENTRIES
-            );
-            scheduleSync();
-            return;
-        }
-
-        getWatchHistorySnapshot()
+        ]);
+        getWatchHistorySnapshot(detail)
             .then((historySnapshot) => {
                 if (metadataToken !== token || historyInfoToken !== historyToken || currentVideoNo !== videoNo) {
                     return;
                 }
-                const entries = getHistoryEntries(historySnapshot);
-                const info = findHistoryInfo(videoNo, detail, entries, context);
-                touchMapEntry(historyInfoCache, cacheKey, info, MAX_HISTORY_INFO_CACHE_ENTRIES);
-                currentHistoryInfo = info;
+                // 다른 채널의 통지에서는 같은 행 묶음을 재사용한다. 삭제나 수정이
+                // 있으면 새 묶음을 받으므로 예전 방송의 제목을 다시 표시하지 않는다.
+                const rows = historySnapshot?.entries;
+                if (!rows || typeof rows !== "object") {
+                    currentHistoryInfo = null;
+                    scheduleSync();
+                    return;
+                }
+                let byVideo = historyInfoByEntries.get(rows);
+                if (!byVideo) {
+                    byVideo = new Map();
+                    historyInfoByEntries.set(rows, byVideo);
+                }
+                const info = byVideo.has(cacheKey)
+                    ? byVideo.get(cacheKey)
+                    : findHistoryInfo(videoNo, detail, getHistoryEntries(historySnapshot, detail), context);
+                currentHistoryInfo = touchMapEntry(byVideo, cacheKey, info, MAX_HISTORY_INFO_CACHE_ENTRIES);
                 scheduleSync();
             })
             .catch(() => {
-                if (metadataToken !== token || historyInfoToken !== historyToken || currentVideoNo !== videoNo) {
-                    return;
-                }
-                currentHistoryInfo = null;
-                scheduleSync();
+                // 새 영상은 진입 때 초기화한다. 같은 영상에서 조회가 실패하면 표시 중인 방제를 유지한다.
             });
     }
 
@@ -652,7 +663,7 @@
 #${CLOCK_ID}[data-bcbc-above-controls]{
   position:absolute;
   right:0;
-  bottom:calc(100% + 24px);
+  bottom:calc(100% + 24px + var(--bcvc-chapter-height, 0px) + var(--bcvc-chapter-rail-gap, 0px));
   margin:0;
 }
 #${CLOCK_ID} .bcbc-label{
@@ -1173,11 +1184,15 @@
         return firstText || lastText || "기록 시각 없음";
     }
 
-    function getDistinctTitleRows(rows, channelName = "") {
+    function getPreviousTitleRows(rows, replayTitle, channelName) {
+        const currentTitleNorm = normalizeForMatch(replayTitle);
         const byTitle = new Map();
-        for (const row of normalizeTitleHistory(rows, channelName)) {
+        for (const row of rows) {
             const key = normalizeForMatch(row.title);
-            if (!key) continue;
+            if (!key || key === currentTitleNorm) continue;
+            // 접두사는 현재 제목과 비교할 때만 제거한다. 서로 다른 과거 원문과 시각은 유지한다.
+            if (currentTitleNorm && normalizeForMatch(cleanEntryTitle(row.title, channelName)) === currentTitleNorm)
+                continue;
             const existing = byTitle.get(key);
             if (existing) {
                 existing.firstSeenAt = Math.min(existing.firstSeenAt, row.firstSeenAt);
@@ -1186,19 +1201,10 @@
                 byTitle.set(key, { ...row });
             }
         }
+        if (!currentTitleNorm && byTitle.size < 2) return [];
         return Array.from(byTitle.values()).sort(
             (a, b) => a.firstSeenAt - b.firstSeenAt || a.lastSeenAt - b.lastSeenAt
         );
-    }
-
-    function getPreviousTitleRows() {
-        const rows = getDistinctTitleRows(currentHistoryInfo?.titleRows || [], currentHistoryInfo?.channelName);
-        if (!rows.length) return [];
-
-        const currentTitleNorm = normalizeForMatch(currentHistoryInfo?.replayTitle);
-        if (!currentTitleNorm) return rows.length > 1 ? rows : [];
-
-        return rows.filter((row) => normalizeForMatch(row.title) !== currentTitleNorm);
     }
 
     function getElementTitleText(el) {
@@ -1524,7 +1530,7 @@
     }
 
     function syncTitleHistoryExpander(video) {
-        const rows = getPreviousTitleRows();
+        const rows = currentHistoryInfo?.titleRows || [];
         if (!rows.length) {
             titleHistoryExpanded = false;
             removeTitleHistoryExpander();
@@ -1852,13 +1858,16 @@
     }
 
     function handleWatchHistoryStorageChange(changes, areaName) {
-        if (areaName !== "local" || !changes[WATCH_HISTORY_STORAGE_KEY]) return;
-        invalidateWatchHistorySnapshot();
+        if (areaName !== "local" || !watchHistoryStorage.changed(changes)) return;
+        invalidateWatchHistorySnapshot(changes);
     }
 
     function installPageListeners() {
         if (pageListenersInstalled) return;
         pageListenersInstalled = true;
+        removeWatchHistoryResume = CheeseSpanner.vodDetailStore?.onWatchHistoryResume?.(() => {
+            if (isVodRoute() && currentVideoNo && metadataState !== "loading") invalidateWatchHistorySnapshot();
+        });
         document.addEventListener("visibilitychange", handleVisibilityChange, true);
         window.addEventListener("resize", handleViewportResize, true);
         window.addEventListener("scroll", handleTitleHistoryViewportChange, true);
@@ -1867,6 +1876,8 @@
     function uninstallPageListeners() {
         if (!pageListenersInstalled) return;
         pageListenersInstalled = false;
+        removeWatchHistoryResume?.();
+        removeWatchHistoryResume = null;
         document.removeEventListener("visibilitychange", handleVisibilityChange, true);
         window.removeEventListener("resize", handleViewportResize, true);
         window.removeEventListener("scroll", handleTitleHistoryViewportChange, true);
@@ -1874,7 +1885,7 @@
 
     function installStorageChangeListener() {
         if (removeStorageChangeListener) return;
-        removeStorageChangeListener = startStorageChangeListener(handleWatchHistoryStorageChange);
+        removeStorageChangeListener = startStorageChangeListener(handleWatchHistoryStorageChange, "local");
     }
 
     function uninstallStorageChangeListener() {

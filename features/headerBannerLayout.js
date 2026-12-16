@@ -34,7 +34,6 @@
 
     function updateSticky(header, bannerStyle, offset) {
         const body = document.getElementById("layout-body");
-        const bottom = header?.getBoundingClientRect().bottom;
         // Measured watchparty layout: hidden top skin, reset header, but native sticky top still includes the skin.
         if (
             !/^\/watchparty\//.test(location.pathname) ||
@@ -42,12 +41,13 @@
             !(Number(offset?.[1]) > 0) ||
             !body ||
             body.parentElement !== header.parentElement ||
-            getComputedStyle(header).transform !== "none" ||
-            !(bottom > 0)
+            getComputedStyle(header).transform !== "none"
         ) {
             clearSticky();
             return;
         }
+        const bottom = header.getBoundingClientRect().bottom;
+        if (!(bottom > 0)) return clearSticky();
         if (stickyBody !== body) clearSticky();
         stickyBody = body;
         const value = `${bottom}px`;
@@ -111,20 +111,17 @@
         if (!active) return;
         const header = document.getElementById("header");
         const offset = header?.style.transform.match(/^translateY\((-?\d+(?:\.\d+)?)px\)$/);
-        const rect = banner?.getBoundingClientRect();
-        const style = banner?.isConnected ? getComputedStyle(banner) : null;
+        const style = banner?.isConnected && Number(offset?.[1]) > 0 ? getComputedStyle(banner) : null;
         updateSticky(header, style, offset);
-        const visible =
+        const canShowBanner =
             header?.isConnected &&
             banner === header.previousElementSibling &&
-            offset &&
-            Number(offset[1]) > 0 &&
-            rect?.width > 0 &&
-            rect.height > 0 &&
-            rect.bottom > 0 &&
             style?.position === "fixed" &&
+            style.display !== "none" &&
             style.visibility !== "hidden" &&
             Number(style.opacity) > 0;
+        const rect = canShowBanner ? banner.getBoundingClientRect() : null;
+        const visible = rect?.width > 0 && rect.height > 0 && rect.bottom > 0;
         const sidebarOnly = !visible && !banner && hasSidebarConflict(header);
         if (visible || sidebarOnly)
             injectStyleOnce(

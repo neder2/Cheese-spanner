@@ -17,11 +17,14 @@ function setup(
     t,
     { markup = END, route = `/live/${A}`, enabled = true, fastWait = null, supportsFastWait = true } = {}
 ) {
-    const dom = new JSDOM(`<main id="layout-body">${markup}</main>`);
+    const dom = new JSDOM(`<main id="layout-body">${markup}</main>`, { runScripts: "outside-only" });
+    dom.window.eval(fs.readFileSync(path.join(__dirname, "../content.js"), "utf8"));
     t.after(() => dom.window.close());
     const timers = new Map();
     const requests = [];
     const storageListeners = new Set();
+    const runtime = { id: "offline-test" };
+    dom.window.chrome = { runtime };
     let timerId = 0;
     let apply;
     let routeListener;
@@ -49,10 +52,13 @@ function setup(
         Element: dom.window.Element,
         location,
         AbortController,
-        chrome: { storage: { local: {} } },
+        chrome: { runtime, storage: { local: {} } },
         CheeseSpannerLiveStart: { FAST_WAIT_KEY, supportsFastWait },
         CheeseSpanner: {
             utils: {
+                createContextLossGuard: dom.window.CheeseSpanner.utils.createContextLossGuard,
+                mutationMatchesSelector: dom.window.CheeseSpanner.utils.mutationMatchesSelector,
+                playerMutations: dom.window.CheeseSpanner.utils.playerMutations,
                 bindFeatureOptions(fn) {
                     apply = fn;
                     fn({ offlineLiveReloadEnabled: enabled });
@@ -96,6 +102,7 @@ function setup(
         timers,
         requests,
         storageListeners,
+        runtime,
         get reloads() {
             return reloads;
         },
@@ -150,6 +157,34 @@ test("offline page reloads once only after a verified CLOSE to OPEN transition",
     assert.equal(h.timers.size, 0);
     h.markup(END);
     assert.equal(h.requests.length, 2);
+});
+
+test("offline reload stops after invalidation even during a request or while waiting for the next poll", async (t) => {
+    const waiting = setup(t);
+    await waiting.reply("CLOSE");
+    delete waiting.runtime.id;
+    waiting.tick();
+    assert.equal(waiting.requests.length, 1);
+    assert.equal(waiting.timers.size, 0);
+    assert.equal(waiting.storageListeners.size, 0);
+    const pending = setup(t);
+    await pending.reply("CLOSE");
+    pending.tick();
+    delete pending.runtime.id;
+    await pending.reply("OPEN");
+    assert.equal(pending.reloads, 0);
+    assert.equal(pending.timers.size, 0);
+    assert.equal(pending.storageListeners.size, 0);
+    const stale = setup(t, { markup: "" });
+    delete stale.runtime.id;
+    stale.markup(END);
+    await flush();
+    assert.equal(stale.requests.length, 0);
+    stale.runtime.id = "offline-test";
+    stale.markup(END);
+    stale.navigate(`/live/${B}`);
+    await flush();
+    assert.equal(stale.requests.length, 0);
 });
 
 test("initial OPEN, errors, unknown status and another channel cannot cause reload loops", async (t) => {
@@ -238,6 +273,37 @@ test("pagehide cancels polling and pageshow resumes with fresh offline evidence"
     assert.equal(h.requests.length, 2);
     await h.reply("OPEN");
     assert.equal(h.reloads, 0);
+});
+
+test("chat turnover never scans its parent list, while nested players and text still start and stop polling", async (t) => {
+    const h = setup(t, { markup: '<aside id="log"></aside>' });
+    const { document } = h.dom.window;
+    const log = document.getElementById("log");
+    const scan = t.mock.method(log, "querySelector");
+    for (let i = 0; i < 100; i++) {
+        const row = document.createElement("div");
+        row.innerHTML = "<span>메시지</span>";
+        log.append(row);
+        if (i >= 10) log.firstChild.remove();
+    }
+    await flush();
+    assert.equal(scan.mock.callCount(), 0);
+    assert.equal(h.requests.length, 0);
+    const section = document.createElement("section");
+    section.innerHTML = END;
+    document.getElementById("layout-body").append(section);
+    await flush();
+    assert.equal(h.requests.length, 1);
+    const text = section.querySelector("p").firstChild;
+    text.data = "방송 중";
+    await flush();
+    assert.equal(h.requests[0].options.signal.aborted, true);
+    text.data = "다음 라이브를 기대해 주세요!";
+    await flush();
+    assert.equal(h.requests.length, 2);
+    section.remove();
+    await flush();
+    assert.equal(h.requests[1].options.signal.aborted, true);
 });
 
 test("removing the entire player aborts its request through the DOM observer", async (t) => {

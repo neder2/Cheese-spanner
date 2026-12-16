@@ -228,6 +228,74 @@ for (const url of [`/live/${CHANNEL_A}`, `/live/${CHANNEL_A}/chat`, "/video/123"
     });
 }
 
+test("keyword-only display checks native roles for matching bodies and rechecks metadata-only reuse on return", async (t) => {
+    const viewer = { id: "same-text", text: "금지", nickname: "시청자" };
+    const other = { id: "skip", text: "일반 글", role: "streaming_chat_manager" };
+    const f = fixture(t, [viewer, other], { options: { chatNicknameHidden: false } });
+    const [matching, allowed] = f.rows;
+    const reads = [0, 0];
+    f.rows.forEach((row, i) => row.addEventListener("cheese-spanner:chat-blind-source-request", () => reads[i]++));
+    const hide = (value) => {
+        Object.defineProperty(f.document, "hidden", { value, configurable: true });
+        f.document.dispatchEvent(new f.window.Event("visibilitychange"));
+    };
+    await waitForCondition(() => hidden(matching));
+    assert.equal(hidden(allowed), false);
+    assert.deepEqual(reads, [1, 0]);
+
+    // No attributes or text change. The page reuses the same row for a manager with the same displayed name.
+    hide(true);
+    attachMessage(matching, nativeMessage({ ...viewer, id: "next", role: "streaming_chat_manager" }, 3));
+    await Promise.resolve();
+    assert.deepEqual(reads, [1, 0]);
+    hide(false);
+    assert.equal(hidden(matching), false);
+    assert.deepEqual(reads, [2, 0]);
+
+    f.set({ chatKeywordFilterWords: "일반 글" });
+    assert.equal(hidden(allowed), false, "the newly matching manager is exempt");
+    assert.deepEqual(reads, [2, 1]);
+    attachMessage(allowed, nativeMessage({ ...other, id: "new-viewer", role: "common_user" }, 4));
+    allowed.setAttribute("data-virtual-index", "4");
+    await Promise.resolve();
+    assert.equal(hidden(allowed), false, "metadata for another display name is not coherent yet");
+    assert.deepEqual(reads, [2, 2]);
+    nameOf(allowed).textContent = "작성자 new-viewer";
+    await Promise.resolve();
+    assert.equal(hidden(allowed), true);
+    assert.deepEqual(reads, [2, 3]);
+
+    f.set({ chatNicknameHidden: true });
+    await waitForCondition(() => buttonOf(matching).getAttribute(NATIVE_ROLE) === "manager");
+    assert.ok(reads[0] > 2, "nickname hiding still checks nonmatching authors");
+    assert.equal(buttonOf(allowed).getAttribute(NATIVE_ROLE), "none");
+    assert.equal(hidden(allowed), true);
+    assert.ok(f.published.every((messages) => !messages.length));
+});
+
+test("enabling collection or original recovery rechecks nonmatching messages even with only the filter previously on", async (t) => {
+    for (const option of ["chatToolsModeratorBoxEnabled", "chatToolsShowBlindEnabled"]) {
+        const f = fixture(t, [{ id: "manager", role: "streaming_chat_manager", text: "공지" }, { id: "anchor" }], {
+            options: { chatNicknameHidden: false },
+        });
+        const [manager, anchor] = f.rows;
+        let reads = 0;
+        manager.addEventListener("cheese-spanner:chat-blind-source-request", () => reads++);
+        await waitForCondition(() => hidden(anchor));
+        assert.equal(reads, 0);
+        f.set({ [option]: true });
+        await waitForCondition(() => reads > 0);
+        if (option === "chatToolsModeratorBoxEnabled") {
+            await waitForCondition(() => f.published.some((list) => list.length === 1 && list[0].text === "공지"));
+            f.set({ [option]: false });
+            const before = reads;
+            manager.setAttribute("data-position", "3");
+            await Promise.resolve();
+            assert.ok(reads > before, "existing collection records still get native verification");
+        }
+    }
+});
+
 test("manifest-order nickname activation applies native roles without changing the chat DOM", async (t) => {
     const f = fixture(
         t,

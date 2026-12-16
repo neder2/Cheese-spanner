@@ -378,10 +378,6 @@ h1 {
     transition: opacity 120ms ease;
 }
 
-.is-searching .tab-bar {
-    opacity: 0.55;
-}
-
 .tab {
     flex: 1 1 0;
     min-width: 0;
@@ -2858,11 +2854,30 @@ h1 {
 .options-body .settings-toolbar {
     position: sticky;
     top: 0;
-    gap: 12px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 12px 0;
     margin: -4px;
     padding: 8px 4px;
     background: var(--bg);
     backdrop-filter: none;
+}
+
+.settings-toolbar > :is(.filter-tools, .settings-search-jump) {
+    grid-column: 1 / -1;
+}
+
+.options-body .is-searching .settings-toolbar {
+    row-gap: 6px;
+}
+
+.options-body .options-page .is-searching :is(.tab-bar, .tab-picker),
+.options-body .inline-action-row[hidden],
+.options-body .toggle-row[hidden] {
+    display: none;
+}
+
+.options-body .search-field:has(.search-status[hidden]) input {
+    padding-right: 15px;
 }
 
 /* 시안 A: 테두리 없는 약한 면의 알약 검색창. 초점은 공통 브랜드 초점 고리 하나만 쓴다. */
@@ -2904,6 +2919,7 @@ h1 {
     min-width: 0;
     overflow-x: auto;
     overscroll-behavior-x: contain;
+    scrollbar-width: none;
     gap: 4px;
     padding: 4px 4px 6px;
     border: 0;
@@ -2912,13 +2928,50 @@ h1 {
     box-shadow: none;
 }
 
-.options-body .tab-bar::-webkit-scrollbar {
-    height: 4px;
+.tab-picker:not([hidden]) {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 34px;
+    height: 34px;
+    margin: 4px 0 6px 4px;
+    color: var(--text);
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    border-radius: 50%;
 }
 
-.options-body .tab-bar::-webkit-scrollbar-thumb {
-    border: 0;
-    background-color: var(--border-strong);
+.tab-picker select {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+    cursor: pointer;
+}
+
+.tab-picker svg {
+    width: 18px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 2;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    pointer-events: none;
+}
+
+.tab-picker:hover {
+    background: var(--surface-3);
+}
+
+.tab-picker:has(:focus-visible) {
+    outline: 2px solid var(--focus-ring);
+    outline-offset: 2px;
+}
+
+.options-body .tab.is-clipped:not(:focus-visible) {
+    opacity: 0;
+    pointer-events: none;
 }
 
 .options-body .options-page .tab {
@@ -3098,6 +3151,10 @@ h1 {
     padding-bottom: 4px;
 }
 
+.options-body .zoom-controls .toggle-row:has(+ [hidden]) {
+    padding-bottom: 4px;
+}
+
 /* 비활성 줄은 내용만 흐리게 해 구분선 굵기·색을 다른 줄과 같게 둔다. */
 .options-body .option-group-body :is(.toggle-row, .number-grid).is-disabled {
     opacity: 1;
@@ -3136,9 +3193,11 @@ h1 {
     font-size: 12px;
     line-height: 1.6;
     text-wrap: pretty;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
 }
 
-.options-body .option-group-body > .setting-note {
+.options-body :is(.option-group-body, .zoom-controls) > .setting-note {
     margin: 0 0 12px;
     padding: 0;
 }
@@ -3424,6 +3483,23 @@ h1 {
 @media (max-width: 480px) {
     .options-body {
         padding: 12px;
+    }
+
+    .options-body .options-page .tab {
+        padding-inline: 10px;
+    }
+
+    .options-body .settings-form:not(.is-searching) .section-heading {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        clip-path: inset(50%);
+        white-space: nowrap;
+        overflow: hidden;
+    }
+
+    .options-body .settings-form:not(.is-searching) .section-heading + .option-group {
+        margin-top: 8px;
     }
 
     .options-body .options-page .save-row {

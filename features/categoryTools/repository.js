@@ -137,6 +137,8 @@
             const channel = item.channel || {};
             return {
                 id: String(item.videoNo || ""),
+                videoType: item.videoType,
+                livePv: Number.isSafeInteger(item.livePv) && item.livePv > 0 ? item.livePv : null,
                 channelId: String(channel.channelId || ""),
                 title: item.videoTitle || "",
                 channelName: channel.channelName || "",
@@ -146,12 +148,13 @@
                 duration: typeof item.duration === "number" ? item.duration : null,
                 publishDate: item.publishDate || "",
                 views: Number(item.readCount) || 0,
-                tags: item.tags || [],
+                tags: Array.isArray(item.tags) ? item.tags : [],
             };
         }
         const channel = item.ownerChannel || {};
         return {
             id: String(item.clipUID || ""),
+            restricted: Boolean(item.adult || item.blindType || item.privateUserBlock),
             channelId: String(item.ownerChannelId || channel.channelId || ""),
             title: item.clipTitle || "",
             channelName: channel.channelName || "",

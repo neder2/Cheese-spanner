@@ -56,7 +56,7 @@
         multiviewQualities: "멀티뷰 화질",
     };
     const FEATURE_TEXT = {
-        liveStartNotificationsEnabled: "방송 시작 데스크톱 알림",
+        liveStartNotificationsEnabled: "데스크톱 알림",
         followingPreviewTooltipEnabled: "방송 목록 호버 미리보기",
         liveMultiviewEnabled: "라이브 멀티뷰",
     };
@@ -254,7 +254,7 @@
                     ? "시청 기록, 로그인 정보는 현재 값 유지"
                     : "시청 기록, 카테고리·태그 제외 목록, 로그인 정보는 현재 값 유지"
             ),
-            el("li", "", "진행 중인 방송은 건너뛰고 다음 새 방송부터 알림·자동 열기 적용")
+            el("li", "", "진행 중인 방송은 건너뛰고 다음 새 방송부터 알림·자동 탭 열기 적용")
         );
         if (preview.ignoredOptionKeys?.length)
             notes.append(el("li", "", `이 버전에서 지원하지 않는 옵션 ${preview.ignoredOptionKeys.length}개 제외`));

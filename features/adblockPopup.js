@@ -43,8 +43,10 @@
     const REVEAL_EVENTS = ["transitionend", "animationend"];
     const {
         bindFeatureOptions,
+        createContextLossGuard,
         createMutationObserverSync,
         mutationMatchesSelector,
+        outsideMessageLogs,
         normalizeCompact,
         onReady,
         startPageChangeDetection,
@@ -61,11 +63,13 @@
     let noticeWait = null;
     let removePageHideListener = null;
     let removeRevealListener = null;
+    let hasPopup = false;
     const noticeResults = { removed: 0, timedOut: 0, refused: 0 };
     const attempts = new Map();
     const concealed = new Map();
     const confirmedNoticeButtons = new WeakSet();
     let restoreFrame = 0;
+    const stopIfContextLost = createContextLossGuard(stop);
 
     function restoreConcealment(popup) {
         for (const node of concealed.get(popup) || []) node.removeAttribute(CLOSING_ATTR);
@@ -407,8 +411,9 @@
     }
 
     function closeAdsPopups() {
-        if (!options?.adblockPopupEnabled) return;
+        if (!options?.adblockPopupEnabled || stopIfContextLost()) return;
         const popups = new Set(document.querySelectorAll(POPUP));
+        hasPopup = popups.size > 0;
         for (const popup of attempts.keys()) {
             if (!popups.has(popup)) attempts.delete(popup);
         }
@@ -467,7 +472,7 @@
     }
 
     function handlePageChange() {
-        if (location.href === lastUrl) return;
+        if (location.href === lastUrl || stopIfContextLost()) return;
         lastUrl = location.href;
         if (location.pathname !== noticePath) {
             noticePath = location.pathname;
@@ -509,33 +514,58 @@
     // A CSS fade or slide-in changes opacity or position without a DOM mutation, so a title that was transparent
     // or off-screen at insertion is checked again when its transition or animation ends.
     function handlePopupReveal(event) {
+        if (stopIfContextLost()) return;
         const target = event.target;
         if (!(target instanceof Element)) return;
-        if (target.closest(POPUP) || target.querySelector(POPUP)) closeAdsPopups();
+        if (target.closest(POPUP) || (hasPopup && target.querySelector(POPUP))) closeAdsPopups();
     }
 
-    function mutationCouldAffectPopup(mutation) {
-        if (mutation.target instanceof Element && mutation.target.closest(POPUP)) return true;
-        if (mutation.target.parentElement?.closest(POPUP)) return true;
-        if (mutation.type === "attributes" && mutation.target.querySelector?.(POPUP)) return true;
-        return mutationMatchesSelector(mutation, POPUP);
+    function mutationsCouldAffectPopup(mutations) {
+        // 숨김·재삽입 이력은 별도로 전부 처리한다. 현재 팝업을 찾을 때만 같은 조상의
+        // 반복 속성 변경을 합쳐서 큰 레이아웃을 매 속성마다 다시 검색하지 않는다.
+        // POPUP은 조상 조건이 없다. 이전 조회에 팝업이 없었다면 새 하위 트리와
+        // role·aria-modal·class를 바꾼 요소 자체만 새 팝업이 될 수 있다.
+        if (!hasPopup)
+            return outsideMessageLogs(mutations).some((mutation) => {
+                if (mutation.type !== "attributes") return mutationMatchesSelector(mutation, POPUP);
+                const name = mutation.attributeName;
+                return (name === "role" || name === "aria-modal" || name === "class") && mutation.target.matches(POPUP);
+            });
+        const checkedAttributes = new Set();
+        let lastTarget;
+        for (const mutation of mutations) {
+            const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
+            if (target !== lastTarget && target?.closest(POPUP)) return true;
+            lastTarget = target;
+            if (mutation.type === "attributes") {
+                if (!target?.childElementCount || checkedAttributes.has(target)) continue;
+                checkedAttributes.add(target);
+                if (target.querySelector(POPUP)) return true;
+            } else if (mutationMatchesSelector(mutation, POPUP)) return true;
+        }
+        return false;
+    }
+
+    function stop() {
+        cancelNoticeWork();
+        restoreAllConcealment();
+        observer?.disconnectAll?.();
+        observer?.disconnect();
+        observer = null;
+        removeRouteListener?.();
+        removeRouteListener = null;
+        removePageHideListener?.();
+        removePageHideListener = null;
+        removeRevealListener?.();
+        removeRevealListener = null;
+        attempts.clear();
+        hasPopup = false;
     }
 
     function syncRuntimeFromOptions() {
-        if (!options) return;
+        if (!options || stopIfContextLost()) return;
         if (!options.adblockPopupEnabled) {
-            cancelNoticeWork();
-            restoreAllConcealment();
-            observer?.disconnectAll?.();
-            observer?.disconnect();
-            observer = null;
-            removeRouteListener?.();
-            removeRouteListener = null;
-            removePageHideListener?.();
-            removePageHideListener = null;
-            removeRevealListener?.();
-            removeRevealListener = null;
-            attempts.clear();
+            stop();
             publishReady();
             return;
         }
@@ -575,6 +605,7 @@
                     subtree: true,
                 },
                 onMutations(mutations) {
+                    if (stopIfContextLost()) return;
                     noticeWaitAffected(mutations);
                     for (const popup of attempts.keys()) {
                         if (hasNativeHideMutation(mutations, popup)) {
@@ -599,7 +630,7 @@
                         }
                     }
                     handlePageChange();
-                    if (mutations.some(mutationCouldAffectPopup)) closeAdsPopups();
+                    if (mutationsCouldAffectPopup(mutations)) closeAdsPopups();
                 },
                 onBodyReady: closeAdsPopups,
             });

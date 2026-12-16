@@ -181,6 +181,7 @@
     let lifecycle = 0,
         loadVersion = 0,
         storageRevision = 0,
+        removeStorageListener = null,
         syncFrame = 0;
     // 마지막으로 확인한 저장 원본이에요. 키가 없으면 undefined이며 저장 요청의 expected로 그대로 보내요.
     let storedRaw;
@@ -1881,7 +1882,7 @@
             onObserved: scheduleEntry,
             onBodyReady: scheduleEntry,
         });
-        globalThis.chrome?.storage?.onChanged?.addListener(onStorageChange);
+        removeStorageListener = root.utils.startStorageChangeListener(onStorageChange, "local");
         removeRoute = startPageChangeDetection(onRoute);
         void loadConfig();
         scheduleEntry();
@@ -1897,7 +1898,8 @@
         syncFrame = 0;
         removeRoute?.();
         removeRoute = null;
-        globalThis.chrome?.storage?.onChanged?.removeListener(onStorageChange);
+        removeStorageListener?.();
+        removeStorageListener = null;
         closePanel();
         removeEntry();
     }

@@ -15,13 +15,12 @@
  *   mergeBroadcastSegment), CheeseSpanner.monthlyBroadcastModel/monthlyBroadcastRepository,
  *   CheeseSpanner.utils(bindFeatureOptions, fetchJson,
  *   createMutationObserverSync, createThrottledDomSync, startPageChangeDetection, startStorageChangeListener,
- *   storageGet, KST 날짜/시간 포맷 및 watch-range 유틸 등), chrome.storage.local.
+ *   watchHistoryStorage, KST 날짜/시간 포맷 및 watch-range 유틸 등), chrome.storage.local.
  * 옵션 키: monthlyBroadcastTimeEnabled, monthlyBroadcastTimeCalendarEnabled, monthlyBroadcastTimeWatchEnabled,
  *   monthlyBroadcastTimeWindowDays, monthlyBroadcastTimeMaxPages, monthlyBroadcastTimeMaxCalendarPages.
  * DOM 마커: #cheese-spanner-monthly-broadcast-time(위젯 루트), #cheese-spanner-monthly-broadcast-time-style(스타일 태그),
  *   data-bcmb-host(위젯이 붙은 호스트 요소 표시).
- * 통신: chrome.storage.local의 betterChzzkLiveWatchHistory 키를 읽어(background가 liveWatchHistory.js의
- *   누적 snapshot mutation을 직렬 반영) 시청 시간을 방송 시작 시각과 매칭한다. 자체 DOM 변형은 옵저버
+ * 통신: 공용 기록 조회로 방송별 시청 시간을 읽고 방송 시작 시각과 매칭한다. 자체 DOM 변형은 옵저버
  *   재귀 트리거를 피하도록 별도로 식별한다.
  * 구조:
  *   - 상수/캐시 선언, 옵션 접근자(isFeatureEnabled 등) — 파일 상단.
@@ -59,7 +58,6 @@
         { mix: 90, text: "--bct-on-brand" },
     ];
 
-    const WATCH_HISTORY_STORAGE_KEY = "betterChzzkLiveWatchHistory";
     const MAX_STATS_CACHE_CHANNELS = 8;
     const MAX_MONTH_CACHE_ENTRIES = 36;
 
@@ -101,13 +99,17 @@
     let lastUrl = location.href;
     let featureOptions = CheeseSpannerSettings.normalizeOptions();
     let watchHistoryEntries = [];
+    let watchHistoryChannelId = null;
+    let watchHistoryDeferred = false;
+    let watchHistoryUpdatedAt = 0;
     let watchHistoryLoaded = false;
-    let watchHistoryLoading = false;
+    let watchHistoryLoading = null;
+    let removeWatchHistoryResume = null;
     // A refresh requested while a read is running; that read may predate the change behind the request.
     let watchHistoryRefreshPending = null;
     let watchHistoryRerenderTimer = 0;
     let watchHistoryNormalizeTimer = 0;
-    let pendingWatchHistoryRaw = null;
+    let pendingWatchHistory = null;
     // Counts storage-change notifications, so a read can tell whether one arrived after it started.
     let watchHistoryNotifySeq = 0;
     let watchHistoryVersion = 0;
@@ -134,7 +136,7 @@
         createThrottledDomSync,
         startStorageChangeListener,
         startPageChangeDetection,
-        storageGet,
+        watchHistoryStorage,
         touchMapEntry,
     } = CheeseSpanner.utils;
     const {
@@ -200,7 +202,7 @@
             return null;
         }
 
-        return channelId;
+        return watchHistoryStorage.channelKey(channelId);
     }
 
     function isChannelRoute() {
@@ -280,10 +282,7 @@
   top:100%;
   height:10px;
 }
-#${WIDGET_ID}:hover::after,
-#${WIDGET_ID}:focus::after,
-#${WIDGET_ID}:focus-within::after,
-#${WIDGET_ID}[data-open="1"]::after{
+#${WIDGET_ID}[aria-expanded="true"]::after{
   display:block;
 }
 #${WIDGET_ID} .bcmb-icon{
@@ -341,10 +340,7 @@
   z-index:var(--bct-z-popover);
   cursor:default;
 }
-#${WIDGET_ID}:hover .bcmb-calendar,
-#${WIDGET_ID}:focus .bcmb-calendar,
-#${WIDGET_ID}:focus-within .bcmb-calendar,
-#${WIDGET_ID}[data-open="1"] .bcmb-calendar{
+#${WIDGET_ID} .bcmb-calendar:not([hidden]){
   display:block;
 }
 #${WIDGET_ID} .bcmb-calendar-head{
@@ -634,9 +630,6 @@ ${CALENDAR_LEVELS.map(
 #${WIDGET_ID}[data-state="loading"] .bcmb-icon svg{
   animation:bcmb-spin 0.8s linear infinite;
 }
-#${WIDGET_ID}[data-state="loading"]:not([data-open="1"]):not(:hover):not(:focus):not(:focus-within) .bcmb-calendar{
-  display:none !important;
-}
 #${WIDGET_ID}[data-calendar-disabled="1"] .bcmb-calendar{
   display:none !important;
 }
@@ -679,7 +672,7 @@ ${CALENDAR_LEVELS.map(
   <span class="bcmb-value">계산 중</span>
   <span class="bcmb-meta">다시보기 기준</span>
 </span>
-<span class="bcmb-calendar" aria-hidden="true">
+<span class="bcmb-calendar" aria-hidden="true" hidden>
   <span class="bcmb-calendar-head">
     <button type="button" class="bcmb-nav" data-bcmb-nav="-1" aria-label="이전 달"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M15 18l-6-6 6-6"/></svg></button>
     <span class="bcmb-calendar-title">
@@ -766,15 +759,27 @@ ${CALENDAR_LEVELS.map(
                 setCalendarOpen(widget, widget.getAttribute("data-open") !== "1");
                 return;
             }
-            if (event.key === "Escape") setCalendarOpen(widget, false);
+            if (event.key === "Escape" && isCalendarInteractionActive(widget)) {
+                event.preventDefault();
+                widget.focus({ preventScroll: true });
+                setCalendarOpen(widget, false);
+            }
         });
 
-        const prepareCalendar = () => {
-            positionCalendar(widget);
-            flushDeferredCalendarRerender(widget);
+        // data-open pins the calendar. A hover or focus preview ends when both leave.
+        const preview = () => {
+            if (isCalendarEnabled() && !isCalendarInteractionActive(widget)) showCalendar(widget, true);
         };
-        widget.addEventListener("mouseenter", prepareCalendar);
-        widget.addEventListener("focusin", prepareCalendar);
+        widget.addEventListener("mouseenter", preview);
+        widget.addEventListener("focusin", preview);
+        widget.addEventListener("mouseleave", () => {
+            if (widget.dataset.open !== "1" && !widget.contains(document.activeElement)) showCalendar(widget, false);
+        });
+        widget.addEventListener("focusout", (event) => {
+            if (widget.dataset.open !== "1" && !widget.contains(event.relatedTarget) && !widget.matches(":hover")) {
+                showCalendar(widget, false);
+            }
+        });
 
         installCalendarCloseListener();
     }
@@ -782,7 +787,7 @@ ${CALENDAR_LEVELS.map(
     function handleCalendarDocumentClick(event) {
         const current = document.getElementById(WIDGET_ID);
         if (!current || current.contains(event.target)) return;
-        if (current.getAttribute("data-open") !== "1") return;
+        if (!isCalendarInteractionActive(current)) return;
         setCalendarOpen(current, false);
     }
 
@@ -801,19 +806,23 @@ ${CALENDAR_LEVELS.map(
     function setCalendarOpen(widget, open) {
         if (!widget) return;
         if (!isCalendarEnabled()) open = false;
-        if (open) positionCalendar(widget);
-        const wasOpen = widget.getAttribute("data-open") === "1";
         widget.setAttribute("data-open", open ? "1" : "0");
+        showCalendar(widget, open);
+    }
+
+    function showCalendar(widget, open) {
+        const wasOpen = isCalendarInteractionActive(widget);
+        if (open) positionCalendar(widget);
         widget.setAttribute("aria-expanded", open ? "true" : "false");
         const calendar = widget.querySelector(".bcmb-calendar");
-        if (calendar) calendar.setAttribute("aria-hidden", open ? "false" : "true");
+        calendar.hidden = !open;
+        calendar.setAttribute("aria-hidden", open ? "false" : "true");
         if (open) flushDeferredCalendarRerender(widget);
-        if (!open && wasOpen) resetCalendarToCurrentMonth(widget);
+        else if (wasOpen) resetCalendarToCurrentMonth(widget);
     }
 
     function isCalendarInteractionActive(widget) {
-        if (!widget) return false;
-        return widget.getAttribute("data-open") === "1" || widget.matches(":hover, :focus, :focus-within");
+        return widget?.getAttribute("aria-expanded") === "true";
     }
 
     function flushDeferredCalendarRerender(widget) {
@@ -827,7 +836,7 @@ ${CALENDAR_LEVELS.map(
 
         const now = getKstParts();
         const selected = getSelectedCalendarMonth(widget);
-        if (selected && selected.year === now.year && selected.month === now.month) return;
+        if (!selected || (selected.year === now.year && selected.month === now.month)) return;
 
         setSelectedCalendarMonth(widget, now.year, now.month);
         cancelCalendarLoad(currentChannelId);
@@ -1096,52 +1105,83 @@ ${CALENDAR_LEVELS.map(
         }
     }
 
-    function refreshWatchHistory({ rerender = true, deferWhenVisible = false } = {}) {
-        if (!isWatchDisplayEnabled()) return;
-        if (!storage) return;
+    function syncWatchHistoryChannel() {
+        const channelId = getChannelIdFromUrl();
+        if (watchHistoryChannelId !== channelId) {
+            discardWatchHistory();
+            watchHistoryChannelId = channelId;
+        }
+        return channelId;
+    }
+
+    function refreshWatchHistory({ rerender = true, deferWhenVisible = false, changes } = {}) {
+        if (!isWatchDisplayEnabled() || !storage) return;
+        const channelId = syncWatchHistoryChannel();
+        if (!channelId) return;
+        if (document.visibilityState === "hidden") {
+            watchHistoryDeferred = true;
+            return;
+        }
+        watchHistoryDeferred = false;
         if (watchHistoryLoading) {
-            // Keep the request instead of dropping it: read again, and render if asked, once this read ends.
+            // 요청이 끝날 때까지 알림을 합친다. 시각을 모르는 새로고침은 꼭 다시 읽는다.
             const pending = watchHistoryRefreshPending;
+            const revision = watchHistoryStorage.signal(changes)?.updatedAt;
             watchHistoryRefreshPending = {
+                revision: revision && (!pending || pending.revision) ? Math.max(pending?.revision || 0, revision) : 0,
                 rerender: Boolean(pending?.rerender || rerender),
                 deferWhenVisible: pending ? pending.deferWhenVisible && deferWhenVisible : deferWhenVisible,
             };
             return;
         }
 
-        watchHistoryLoading = true;
+        const request = {};
+        watchHistoryLoading = request;
         // This read sees at least the state behind every notification received so far, so a notification still
         // waiting for its debounce is older than the read: drop it, or it would roll the display back later.
         // Notifications arriving after this point stay newer than the read and are kept.
         const supersededNotification = takePendingWatchHistoryStorageChange();
         const readNotifySeq = watchHistoryNotifySeq;
         const readVersion = watchHistoryVersion;
-        storageGet(storage, WATCH_HISTORY_STORAGE_KEY)
-            .then((data) => {
-                // A queued re-read supersedes this result, and a storage change applied meanwhile is newer;
-                // either way this value must not restore an edited or deleted record.
-                if (watchHistoryRefreshPending || watchHistoryVersion !== readVersion) return;
-                watchHistoryEntries = normalizeWatchHistory(data?.[WATCH_HISTORY_STORAGE_KEY]);
-                watchHistoryVersion++;
-                watchHistoryLoaded = true;
+        watchHistoryStorage
+            .read(storage, { since: watchHistoryUpdatedAt, changes, channelId })
+            .then((history) => {
+                if (
+                    watchHistoryLoading !== request ||
+                    watchHistoryVersion !== readVersion ||
+                    channelId !== getChannelIdFromUrl()
+                )
+                    return;
+                const pending = watchHistoryRefreshPending;
+                if (pending) {
+                    // 복귀 조회가 놓친 통지의 재발행을 유발해도 같은 커밋을 두 번 읽지 않는다.
+                    if (!pending.revision || !(history?.updatedAt >= pending.revision)) return;
+                    watchHistoryRefreshPending = null;
+                    rerender ||= pending.rerender;
+                    deferWhenVisible &&= pending.deferWhenVisible;
+                }
+                if (!applyWatchHistory(history, history?.partial === true)) return;
                 if (rerender) rerenderCurrentCalendar({ deferWhenVisible });
             })
             .catch(() => {
                 // Preserve the previous behavior: storage read failures only skip watch-history enrichment.
                 // The notification dropped for this read is still the newest known state when nothing replaced it.
                 if (
+                    watchHistoryLoading === request &&
                     supersededNotification &&
                     isWatchDisplayEnabled() &&
+                    channelId === getChannelIdFromUrl() &&
                     !watchHistoryRefreshPending &&
                     watchHistoryNotifySeq === readNotifySeq &&
                     watchHistoryVersion === readVersion
                 ) {
-                    pendingWatchHistoryRaw = supersededNotification.raw;
+                    pendingWatchHistory = supersededNotification;
                     flushPendingWatchHistoryStorageChange({ deferWhenVisible: true });
                 }
             })
             .finally(() => {
-                watchHistoryLoading = false;
+                if (watchHistoryLoading !== request) return;
+                watchHistoryLoading = null;
                 const pending = watchHistoryRefreshPending;
                 watchHistoryRefreshPending = null;
                 if (pending) refreshWatchHistory(pending);
@@ -1149,8 +1189,27 @@ ${CALENDAR_LEVELS.map(
     }
 
     function ensureWatchHistoryLoaded() {
-        if (watchHistoryLoaded || watchHistoryLoading) return;
+        if (!isWatchDisplayEnabled() || !syncWatchHistoryChannel() || watchHistoryLoaded || watchHistoryLoading) return;
         refreshWatchHistory({ rerender: true, deferWhenVisible: true });
+    }
+
+    function handleWatchHistoryResume() {
+        if (!watchHistoryLoaded && !watchHistoryDeferred && !watchHistoryLoading) return;
+        // 동결 전 응답이 늦어지거나 사라져도 새 조회를 막거나 덮어쓰지 않는다.
+        watchHistoryLoading = null;
+        watchHistoryRefreshPending = null;
+        refreshWatchHistory({ deferWhenVisible: true });
+    }
+
+    function discardWatchHistory() {
+        takePendingWatchHistoryStorageChange();
+        watchHistoryChannelId = null;
+        watchHistoryDeferred = false;
+        watchHistoryEntries = [];
+        watchHistoryLoaded = false;
+        watchHistoryUpdatedAt = 0;
+        watchHistoryVersion++;
+        if (watchHistoryLoading) watchHistoryRefreshPending = { rerender: true, deferWhenVisible: true };
     }
 
     function rerenderCurrentCalendar({ deferWhenVisible = false } = {}) {
@@ -1179,26 +1238,45 @@ ${CALENDAR_LEVELS.map(
             window.clearTimeout(watchHistoryNormalizeTimer);
             watchHistoryNormalizeTimer = 0;
         }
-        const raw = pendingWatchHistoryRaw;
-        pendingWatchHistoryRaw = null;
-        watchHistoryEntries = normalizeWatchHistory(raw);
+        const { raw, partial } = pendingWatchHistory;
+        pendingWatchHistory = null;
+        if (!isChannelRoute()) {
+            discardWatchHistory();
+            return;
+        }
+        if (applyWatchHistory(raw, partial)) scheduleWatchHistoryRerender({ deferWhenVisible });
+    }
+
+    function applyWatchHistory(raw, partial) {
+        watchHistoryUpdatedAt = raw?.updatedAt || 0;
+        if (
+            partial &&
+            !Object.values(raw.entries).some(Boolean) &&
+            !watchHistoryEntries.some((entry) => Object.hasOwn(raw.entries, entry.id))
+        )
+            return false;
+        const updated =
+            raw?.view === "calendar" ? Object.values(raw.entries).filter(Boolean) : normalizeWatchHistory(raw);
+        watchHistoryEntries = partial
+            ? watchHistoryEntries.filter((entry) => !Object.hasOwn(raw.entries, entry.id)).concat(updated)
+            : updated;
         watchHistoryVersion++;
         watchHistoryLoaded = true;
-        scheduleWatchHistoryRerender({ deferWhenVisible });
+        return true;
     }
 
     function takePendingWatchHistoryStorageChange() {
         if (!watchHistoryNormalizeTimer) return null;
         window.clearTimeout(watchHistoryNormalizeTimer);
         watchHistoryNormalizeTimer = 0;
-        const raw = pendingWatchHistoryRaw;
-        pendingWatchHistoryRaw = null;
-        return { raw };
+        const previous = pendingWatchHistory;
+        pendingWatchHistory = null;
+        return previous;
     }
 
-    function scheduleWatchHistoryStorageChange(raw) {
+    function scheduleWatchHistoryStorageChange(raw, partial = false) {
         watchHistoryNotifySeq++;
-        pendingWatchHistoryRaw = raw;
+        pendingWatchHistory = { raw, partial };
         if (watchHistoryNormalizeTimer) window.clearTimeout(watchHistoryNormalizeTimer);
         watchHistoryNormalizeTimer = window.setTimeout(() => {
             flushPendingWatchHistoryStorageChange({ deferWhenVisible: true });
@@ -1519,11 +1597,17 @@ ${CALENDAR_LEVELS.map(
         const loading = widget.querySelector(".bcmb-calendar")?.getAttribute("data-loading") === "1";
         const prev = widget.querySelector('[data-bcmb-nav="-1"]');
         const next = widget.querySelector('[data-bcmb-nav="1"]');
-        if (prev) prev.disabled = loading;
-        if (next) {
-            const shifted = shiftMonth(year, month, 1);
-            next.disabled = loading || isFutureMonth(shifted.year, shifted.month);
+        const shifted = shiftMonth(year, month, 1);
+        const disableNext = loading || isFutureMonth(shifted.year, shifted.month);
+        // 버튼을 먼저 비활성화하면 초점이 본문으로 빠져 달력에서 Escape를 받을 수 없어요.
+        if (
+            isCalendarInteractionActive(widget) &&
+            ((loading && document.activeElement === prev) || (disableNext && document.activeElement === next))
+        ) {
+            widget.focus({ preventScroll: true });
         }
+        if (prev) prev.disabled = loading;
+        if (next) next.disabled = disableNext;
     }
 
     function renderBlankCalendarDays(daysEl, month, status = "조회 중") {
@@ -1985,7 +2069,11 @@ ${CALENDAR_LEVELS.map(
     function installRouteListeners() {
         if (routeListenersInstalled) return;
         routeListenersInstalled = true;
-        removePageChangeDetection = startPageChangeDetection(schedule);
+        removePageChangeDetection = startPageChangeDetection(() => {
+            ensureWatchHistoryLoaded();
+            schedule();
+        });
+        removeWatchHistoryResume = watchHistoryStorage.onResume(handleWatchHistoryResume);
         window.addEventListener("resize", schedule, true);
     }
 
@@ -1997,17 +2085,42 @@ ${CALENDAR_LEVELS.map(
             removePageChangeDetection = null;
         }
         window.removeEventListener("resize", schedule, true);
+        removeWatchHistoryResume?.();
+        removeWatchHistoryResume = null;
     }
 
     function handleWatchHistoryStorageChange(changes, areaName) {
         if (!isWatchDisplayEnabled()) return;
-        if (areaName !== "local" || !changes[WATCH_HISTORY_STORAGE_KEY]) return;
-        scheduleWatchHistoryStorageChange(changes[WATCH_HISTORY_STORAGE_KEY].newValue);
+        if (areaName !== "local" || !watchHistoryStorage.changed(changes)) return;
+        if (!syncWatchHistoryChannel()) return;
+        if (watchHistoryStorage.signal(changes)) return refreshWatchHistory({ deferWhenVisible: true, changes });
+        if (changes[watchHistoryStorage.key]) {
+            const base = changes[watchHistoryStorage.key].newValue;
+            if (base?.recentRequired) refreshWatchHistory({ deferWhenVisible: true });
+            else scheduleWatchHistoryStorageChange(base);
+            return;
+        }
+        // 최근 값은 원본 이후의 모든 변경 행을 포함한다. 대기 중인 전체 교체를 놓치지 않는다.
+        if (pendingWatchHistory && !pendingWatchHistory.partial) {
+            const next = watchHistoryStorage.update(pendingWatchHistory.raw, changes);
+            if (next) return scheduleWatchHistoryStorageChange(next);
+        } else if (watchHistoryLoaded) {
+            const recent = watchHistoryStorage.recentChange(
+                pendingWatchHistory?.raw.updatedAt ?? watchHistoryUpdatedAt,
+                changes
+            );
+            if (recent) {
+                // 연속 알림을 모으는 동안 앞서 밀려난 행의 제거 표시도 유지한다.
+                if (pendingWatchHistory) recent.entries = { ...pendingWatchHistory.raw.entries, ...recent.entries };
+                return scheduleWatchHistoryStorageChange(recent, true);
+            }
+        }
+        refreshWatchHistory({ deferWhenVisible: true });
     }
 
     function installStorageListener() {
         if (removeStorageChangeListener) return;
-        removeStorageChangeListener = startStorageChangeListener(handleWatchHistoryStorageChange);
+        removeStorageChangeListener = startStorageChangeListener(handleWatchHistoryStorageChange, "local");
     }
 
     function uninstallStorageListener() {
@@ -2026,7 +2139,7 @@ ${CALENDAR_LEVELS.map(
             window.clearTimeout(watchHistoryNormalizeTimer);
             watchHistoryNormalizeTimer = 0;
         }
-        pendingWatchHistoryRaw = null;
+        pendingWatchHistory = null;
     }
 
     function installRuntime({ rerenderWatchHistory = false } = {}) {
@@ -2055,7 +2168,7 @@ ${CALENDAR_LEVELS.map(
         featureOptions = options;
         // Changes are ignored while the display is off, so a notification still waiting from before is no longer
         // known to be the newest state; the read when the display turns back on replaces it.
-        if (isWatchDisplayEnabled(prev) && !isWatchDisplayEnabled()) takePendingWatchHistoryStorageChange();
+        if (isWatchDisplayEnabled(prev) && !isWatchDisplayEnabled()) discardWatchHistory();
         if (
             prev.monthlyBroadcastTimeWindowDays !== options.monthlyBroadcastTimeWindowDays ||
             prev.monthlyBroadcastTimeMaxPages !== options.monthlyBroadcastTimeMaxPages ||

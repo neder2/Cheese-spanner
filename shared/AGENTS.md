@@ -16,6 +16,7 @@
 | `liveTiming.js`                              | 관측한 라이브 끝 보정과 현재 위치의 연속 버퍼만 계산해요. 시계·DOM·재생·저장은 호출자가 소유해요                                                                                                                    |
 | `volumeControls.js`, `volumeControlsPage.js` | 각 world에서 독립적으로 볼륨 hit test를 제공해요. 두 파일의 구현 일치와 별도 경로를 유지해요                                                                                                                        |
 | `watchHistoryStore.js`                       | 시청 기록 mutation 검증·멱등 병합·삭제 시점·임시 ID 연결을 계산해요. 실제 쓰기는 background의 큐가 수행해요                                                                                                         |
+| `watchHistoryDatabase.js`                    | 워커 기록 큐에서만 기존 기록 이관과 방송별 IndexedDB 저장·부분 조회·변경 통지를 맡아요.                                                                                                                             |
 | `watchHistoryBackup.js`                      | 시청·내 채팅의 파일 투영·엄격 검증·요약을 담당해요. 후원·설정·인증 정보와 저장 호출을 넣지 않아요                                                                                                                   |
 | `watchHistoryBackupMerge.js`                 | 백업 병합·불확실 항목 분류·파일에 한정한 삭제 복원 범위를 계산해요. 파일 입출력과 실제 저장은 맡지 않아요                                                                                                           |
 | `watchHistoryBackupController.js`            | 워커에서 기록 페이지의 발신 문서·확인 토큰·요청 순서를 조정해요. 주입된 기존 기록 큐와 writer만 사용해요                                                                                                            |
@@ -71,7 +72,7 @@
 
 카테고리 제외는 `tests/category-exclusions-store.test.js`에서 순수 검증·실제 worker 로드·다중 탭 순서·콜백 실패·손상 보존·독립 큐를 확인해요. 소비자인 `tests/category-tools-exclusions.test.js`와 category-tools 모델·repository·lifecycle, extension-pages·refactoring-data-modules의 로드 순서도 함께 확인해요. 브라우저 재시작·실제 Chrome SPA 발신 정보는 합성 테스트 통과로 대신하지 않아요.
 
-기록 변경은 `tests/watch-history-store.test.js`, `tests/watch-activity.test.js`, `tests/donation-history-import.test.js`에서 재전송·삭제 경합·다중 탭·소유 계정·활동만 저장하는 경로를 확인해요. 분할 방송은 `tests/vod-timeline.test.js`와 실제 통계·시계 소비자 회귀도 함께 실행해요.
+기록 변경은 `tests/watch-history-store.test.js`, `tests/watch-activity.test.js`, `tests/donation-history-import.test.js`에서 재전송·삭제 경합·다중 탭·소유 계정·활동만 저장하는 경로를 확인해요. `tests/watch-history-database.test.js`에서는 이관 중단·트랜잭션 실패·워커 재시작과 부분 조회를 확인해요. 분할 방송은 `tests/vod-timeline.test.js`와 실제 통계·시계 소비자 회귀도 함께 실행해요.
 
 알림은 `tests/live-start.test.js`, 등록은 `tests/live-start-registration.test.js`, 동적 스크립트는 `tests/ad-video-registration.test.js`를 확인해요. world·단일 writer·로컬 실행 코드 경계는 `tests/release-safety.test.js`가 보호해요.
 

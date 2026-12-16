@@ -54,7 +54,8 @@
         const moderatorTransitionOwnerships = new Map();
         let rowMutationRevisions = new WeakMap();
         let rowIds = new WeakMap();
-        let rowOriginalTexts = new WeakMap();
+        // DOM 원문을 실제로 저장한 뒤에만 제거된 하위 트리의 캐시를 정리한다.
+        let rowOriginalTexts = null;
         // Same-root remounts may reuse an explicit message ID. Keep only text and identity,
         // never detached DOM nodes, and discard this bounded cache with the root/session.
         const originalMessages = new Map();
@@ -68,7 +69,7 @@
         let retiredNativeMessageIds = new Set();
 
         function clearOriginalMessages() {
-            rowOriginalTexts = new WeakMap();
+            rowOriginalTexts = null;
             originalMessages.clear();
         }
         let nextRowId = 1;
@@ -265,7 +266,7 @@
             if (source) {
                 // Native props and rendered text can update in separate mutations. Never bind old DOM text
                 // to a newly observed native identity; native messages use only their own validated original.
-                rowOriginalTexts.delete(row);
+                rowOriginalTexts?.delete(row);
                 const identity = getCacheMessageIdentity(row, parsed.textEl);
                 if (identity) originalMessages.delete(identity);
                 const pageIdentity = pageMessageIdentity(source);
@@ -278,7 +279,7 @@
             }
             if (parsed.isBlind || !parsed.text || isBlindNoticeText(parsed.text)) return;
             const rowReuseSignal = getCacheRowReuseSignal(row);
-            const cached = rowOriginalTexts.get(row);
+            const cached = rowOriginalTexts?.get(row);
             const identity = getCacheMessageIdentity(row, parsed.textEl);
             if (
                 cached &&
@@ -301,6 +302,7 @@
                     originalMessages.delete(originalMessages.keys().next().value);
                 }
             }
+            rowOriginalTexts ??= new WeakMap();
             rowOriginalTexts.set(row, {
                 author: parsed.author,
                 identity: getCacheMessageIdentity(row, parsed.textEl),
@@ -324,7 +326,7 @@
                     bodyParts: text ? parser.buildOriginalBodyParts(text, source.originalEmojis) : [],
                 };
             }
-            const cached = rowOriginalTexts.get(row);
+            const cached = rowOriginalTexts?.get(row);
             const identity = getCacheMessageIdentity(row, parsed.textEl);
             if (!cached) {
                 const original = identity && originalMessages.get(identity);
@@ -975,8 +977,9 @@
             }
             for (const row of rows) {
                 if (!(row instanceof HTMLElement)) continue;
-                const parsed = parser.parseChatRow(row);
-                const source = parser.readPageMessage(row, parsed, false, !!destinationChannel);
+                const before = parser.createRowParseContext(row);
+                const parsed = parser.parseChatRow(row, before);
+                const source = parser.readPageMessage(row, parsed, false, !!destinationChannel, before);
                 const nativeIdentity = pageMessageIdentity(source);
                 if (
                     destinationChannel &&
@@ -1168,6 +1171,10 @@
             return null;
         }
 
+        function needsRemountCandidate(binding) {
+            return String(binding?.message?.id || "").startsWith("row:");
+        }
+
         function queueModeratorRemounts(
             bindings,
             addedNodes,
@@ -1175,7 +1182,7 @@
             { preserveAcrossEmptyScan = false, ordered = false } = {}
         ) {
             const addedRoots = Array.from(addedNodes || []);
-            if (!addedRoots.length) return;
+            if (!addedRoots.length && root) return;
 
             // 한 번의 재마운트(제거·추가 또는 root 교체)에서 나온 후보 묶음이에요. 행 순서 대기와 앞선 후보 정리는
             // 같은 묶음 안에서만 비교해요. 비운 목록은 행을 하나씩 지워 제거 레코드가 여러 개(호출도 여러 번)로
@@ -1192,7 +1199,7 @@
                     )?.group) ||
                 {};
             for (const binding of bindings) {
-                if (!binding?.message || !String(binding.message.id || "").startsWith("row:")) continue;
+                if (!needsRemountCandidate(binding)) continue;
                 if (pendingModeratorRemounts.some((candidate) => candidate.message === binding.message)) continue;
                 pendingModeratorRemounts.push({
                     ...binding,
@@ -1230,6 +1237,7 @@
                 if (binding && !binding.message.nodes.size) detachedBindings.push(binding);
             }
 
+            if (!rowOriginalTexts) return detachedBindings;
             rowOriginalTexts.delete(node);
             for (const el of node.querySelectorAll("*")) rowOriginalTexts.delete(el);
             return detachedBindings;
@@ -1237,17 +1245,18 @@
 
         function adoptObservedChatRoot(node) {
             const rootChanged = chatRoot !== node;
+            // 새 목록이 늦게 붙으면 그동안 root와 addedRoots를 비운 후보만 유지한다.
+            const detachedBindings = !chatRoot && node ? pendingModeratorRemounts : [];
             if (rootChanged) {
                 clearOriginalMessages();
                 clearModeratorTransitions();
                 clearModeratorTransitionOwnerships();
                 pendingModeratorRemounts = [];
             }
-            const detachedBindings = [];
             // 밀려난 기록도 원본 행 binding을 유지하므로 오래된 순서대로 함께 후보로 넘겨요.
             for (const message of [...evictedModeratorMessages, ...moderatorMessages]) {
                 for (const row of message.nodes) {
-                    if (!node.contains(row)) {
+                    if (!node?.contains(row)) {
                         const binding = detachModeratorRowBinding(row);
                         if (binding && !message.nodes.size) detachedBindings.push(binding);
                         continue;
@@ -1268,7 +1277,7 @@
             // 첫 hydration에서 안정화를 기다리는 행(과 그 뒤에서 순서를 기다리는 행)이 맡은
             // 후보만 그 행의 transition과 함께 최종 확인까지 남고, 취소 때 함께 사라진다.
             if (rootChanged && detachedBindings.length) {
-                queueModeratorRemounts(detachedBindings, [node], node, {
+                queueModeratorRemounts(detachedBindings, node ? [node] : [], node, {
                     preserveAcrossEmptyScan: true,
                 });
             }
@@ -1279,6 +1288,9 @@
             for (const node of removedNodes) {
                 detachedBindings.push(...clearOriginalTextCachesInRemovedSubtree(node));
             }
+            // 네이티브·명시 ID가 있는 행은 자신의 ID로 연결한다. 목록 비움 검사는
+            // 행 순서로 다시 연결할 후보가 있을 때만 필요하다.
+            if (!detachedBindings.some(needsRemountCandidate)) return;
             if (addedRoots.length) {
                 queueModeratorRemounts(detachedBindings, addedRoots);
                 return;
@@ -1287,7 +1299,7 @@
             // 붙인다. 목록이 완전히 빈 경우에만 id 없는 기록을 다음 hydration 한 번 동안 순서대로
             // 후보로 남긴다. 그 뒤 실제로 도착한 같은 문구 메시지는 새 메시지로 수집된다.
             // 행별 제거 레코드마다 호출돼도 같은 비움의 후보는 한 묶음으로 이어져 순서 규칙이 목록 전체에 적용된다.
-            if (detachedBindings.length && chatRoot?.isConnected && isListCleared?.()) {
+            if (chatRoot?.isConnected && isListCleared?.()) {
                 queueModeratorRemounts(detachedBindings, [chatRoot], chatRoot, {
                     preserveAcrossEmptyScan: true,
                     ordered: true,
@@ -1295,12 +1307,27 @@
             }
         }
 
-        function parseChatMessage(row, keepOriginal = false) {
-            const domParsed = parser.parseChatRow(row);
-            // Read before the DOM role gate so renamed badges do not exclude native role metadata.
-            // Collection, keyword exceptions and blind reveal share this single synchronous response.
-            const source = parser.readPageMessage(row, domParsed, keepOriginal);
-            const parsed = parser.enrichChatRole(domParsed, source);
+        function parseChatMessage(row, keepOriginal = false, needsRoleForText = null) {
+            const before = parser.createRowParseContext(row);
+            const domParsed = parser.parseChatRow(row, before);
+            // 문구 숨김만 사용하면 일치하는 본문에만 역할 예외가 필요하다. 이전 수집 기록을
+            // 보완하거나 다른 채널의 행을 구분하는 동안은 기존처럼 원본을 확인한다.
+            const skipSource =
+                typeof needsRoleForText === "function" &&
+                !keepOriginal &&
+                !moderatorEnabled &&
+                !moderatorMessages.length &&
+                !evictedModeratorMessages.length &&
+                !retiredRows.has(row) &&
+                !needsRoleForText(domParsed.text);
+            // 수집·문구 예외·닉네임·원문은 DOM 배지와 무관하게 한 번의 검증 응답을 공유한다.
+            // 응답 속성을 지운 뒤의 같은 동기 검사에서만 스타일 조회를 재사용한다.
+            // 저장 객체와 나중의 역할 재검사에는 컨텍스트를 넘기지 않는다.
+            const check = {};
+            const source = skipSource
+                ? null
+                : parser.readPageMessage(row, domParsed, keepOriginal, false, before, check);
+            const parsed = parser.enrichChatRole(domParsed, source, check.after);
             parsed.domRole = domParsed.role;
             parsed.pageSource = source;
             parsed.nativeIdentity = pageMessageIdentity(parsed.pageSource);
@@ -1356,6 +1383,7 @@
             maxModeratorMessages = Number.isFinite(maximum) && maximum > 0 ? maximum : DEFAULT_MAX_MODERATOR_MESSAGES;
             trimModeratorMessages();
             if (!moderatorEnabled) {
+                pendingModeratorRemounts = [];
                 nativeObservationOrders.clear();
                 rowObservationOrders = new WeakMap();
                 clearModeratorTransitions();

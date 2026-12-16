@@ -158,9 +158,58 @@
     padding: 12px 0 8px;
 }
 
-.live-start-channels > label {
+.live-start-channel-heading {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 4px 8px;
     font-size: var(--options-text-body);
     font-weight: 600;
+}
+
+.live-start-channel-heading span {
+    color: var(--accent-text);
+    font-size: var(--options-text-meta);
+    font-weight: 550;
+}
+
+.options-body .live-start-save {
+    color: var(--text);
+    font-size: var(--options-text-meta);
+    font-weight: 500;
+}
+
+.live-start-details {
+    font-size: var(--options-text-caption);
+    margin-bottom: 12px;
+}
+
+.live-start-details summary {
+    padding-block: 3px;
+    font-weight: 550;
+    cursor: pointer;
+}
+
+#liveStartChannelHelp {
+    margin-top: 4px;
+}
+
+#liveStartMonitorStatus:empty {
+    margin: 0;
+}
+
+#updateGuideRoute {
+    padding: 12px 0 5px;
+    border-top: 1px solid var(--border);
+}
+
+#updateGuideRoute strong {
+    font-weight: 600;
+}
+
+#updateGuideRoute p {
+    margin: 5px 0 0;
 }
 
 .live-start-add {
@@ -413,9 +462,10 @@
 
 .settings-search-jump summary {
     width: fit-content;
-    padding: 4px 8px;
+    padding: 4px 3px;
     color: var(--text);
     font-size: 13px;
+    font-weight: 600;
     cursor: pointer;
 }
 
@@ -432,7 +482,7 @@
     border-radius: 6px;
     background: var(--surface-2);
     color: var(--text);
-    padding: 7px 10px;
+    padding: 8px 10px;
     font: inherit;
     font-size: 13px;
     text-align: start;

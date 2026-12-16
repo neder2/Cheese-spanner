@@ -59,14 +59,20 @@ function fixture(
         w.document.close();
     }
     const doc = w.document;
+    const errors = [];
+    (dom || outer).virtualConsole.on("jsdomError", (error) => errors.push(error));
     w.chrome = chrome;
     for (const file of ["shared/settings.js", "shared/data.js", "content.js", "shared/uiTheme.js"]) {
         w.eval(readRepoFile(file));
     }
     w.eval(readRepoFile("features/chatInputAutoHide.js"));
-    t.after(() => {
+    t.after(async () => {
+        // The combined reward fixture owns an additional observer on the same aside.
+        w.dispatchEvent(new w.Event("pagehide"));
         w.CheeseSpanner?.chatInputAutoHide?.stop?.();
         (dom || outer).window.close();
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.deepEqual(errors, []);
     });
     doc.dispatchEvent(new w.Event("DOMContentLoaded"));
 
@@ -93,6 +99,43 @@ function fixture(
     };
 }
 
+for (const trigger of ["chat", "draft"]) {
+    test(`chat input restores the native field on context loss during ${trigger} changes and cannot restart`, async (t) => {
+        const f = fixture(t);
+        await waitForCondition(() => f.sensor());
+        const field = f.textarea();
+        const runtime = f.chrome.runtime;
+        const id = runtime.id;
+        assert.ok(id);
+        const removed = t.mock.method(f.w, "removeEventListener");
+        assert.equal(f.aside().getAttribute(ACTIVE_ATTR), "1");
+        delete runtime.id;
+        field.value = "작성 중";
+        if (trigger === "chat") f.aside().querySelector('[role="log"]').append(f.doc.createElement("div"));
+        else field.dispatchEvent(new f.w.Event("input", { bubbles: true }));
+        await waitForAsyncCallbacks();
+        assert.equal(f.sensor(), null);
+        assert.equal(f.doc.getElementById(STYLE_ID), null);
+        assert.equal(f.aside().hasAttribute(ACTIVE_ATTR), false);
+        assert.equal(f.textarea(), field);
+        assert.equal(field.value, "작성 중");
+        for (const event of ["pagehide", "pageshow"]) {
+            assert.ok(
+                removed.mock.calls.some(({ arguments: [type, , capture] }) => type === event && !capture),
+                event
+            );
+        }
+        runtime.id = id;
+        f.w.dispatchEvent(new f.w.Event("pageshow"));
+        f.change({ chatInputAutoHideEnabled: false });
+        f.change({ chatInputAutoHideEnabled: true });
+        await waitForAsyncCallbacks();
+        assert.equal(f.sensor(), null);
+        assert.equal(f.doc.getElementById(STYLE_ID), null);
+        assert.equal(field.value, "작성 중");
+    });
+}
+
 test("chat input auto-hide stays off by default, skips VOD aside, and skips subframes", async (t) => {
     const off = fixture(t, { sync: {} });
     await waitForAsyncCallbacks();
@@ -109,6 +152,21 @@ test("chat input auto-hide stays off by default, skips VOD aside, and skips subf
     await waitForAsyncCallbacks();
     assert.equal(subframe.sensor(), null);
     assert.equal(subframe.doc.getElementById(STYLE_ID), null);
+});
+
+test("an id-only handoff between connected asides moves the input sensor and releases the first input", async (t) => {
+    const f = fixture(t, { html: LIVE_HTML + LIVE_HTML.replace('id="aside-chatting"', 'id="next-chat"') });
+    await waitForCondition(() => f.sensor());
+    const first = f.aside();
+    const next = f.doc.getElementById("next-chat");
+    first.removeAttribute("id");
+    next.id = "aside-chatting";
+    await waitForCondition(() => next.contains(f.sensor()));
+    assert.equal(first.hasAttribute(ACTIVE_ATTR), false);
+    assert.equal(first.querySelector(`[${INPUT_ATTR}]`), null);
+    assert.equal(f.doc.querySelectorAll(`#${SENSOR_ID}`).length, 1);
+    f.sensor().dispatchEvent(new f.w.Event("pointerenter"));
+    assert.equal(next.getAttribute(OPEN_ATTR), "1");
 });
 
 test("transparent hover sensor opens input on hover and closes after 1000ms leave delay", async (t) => {
@@ -143,6 +201,66 @@ test("transparent hover sensor opens input on hover and closes after 1000ms leav
     assert.equal(f.aside().getAttribute(OPEN_ATTR), "1", "stays open until the 1000ms close delay elapses");
 
     await waitForCondition(() => !f.aside().hasAttribute(OPEN_ATTR), { timeoutMs: 2500 });
+});
+
+test("standalone chat keeps the collapsed input at the panel bottom without clipping the hover sensor", async (t) => {
+    const f = fixture(t, {
+        path: `/live/${"a".repeat(32)}/chat`,
+        html: LIVE_HTML.replace(
+            'id="aside-chatting"',
+            'id="aside-chatting" class="_container_test_2 _is_popup_chat_test_13"'
+        ),
+    });
+    await waitForCondition(() => f.sensor());
+
+    const style = (node) => f.w.getComputedStyle(node);
+    assert.equal(style(f.inputArea()).opacity, "0");
+    assert.equal(style(f.inputArea()).pointerEvents, "none");
+    assert.equal(style(f.inputArea()).bottom, "0px");
+    assert.match(style(f.inputArea()).transform, /^(?:none|translateY\(0(?:px)?\))$/);
+    assert.equal(style(f.sensor()).bottom, "0px");
+    assert.equal(style(f.sensor()).height, "24px");
+    assert.doesNotMatch(style(f.aside()).overflow, /hidden|clip/);
+    f.sensor().dispatchEvent(new f.w.Event("pointerenter"));
+    assert.equal(style(f.inputArea()).opacity, "1");
+    assert.equal(style(f.inputArea()).pointerEvents, "auto");
+});
+
+test("the hover sensor recovers alone without resetting IME, duplicating handlers or restarting after OFF", async (t) => {
+    const f = fixture(t);
+    await waitForCondition(() => f.sensor());
+    const input = f.inputArea();
+    input.dispatchEvent(new f.w.Event("compositionstart", { bubbles: true }));
+    f.sensor().remove();
+    await waitForCondition(() => f.sensor()?.parentElement === f.aside());
+    assert.equal(f.inputArea(), input);
+    assert.equal(f.aside().getAttribute(OPEN_ATTR), "1", "a sensor repair must preserve IME composition");
+    input.dispatchEvent(new f.w.Event("compositionend", { bubbles: true }));
+    await waitForCondition(() => !f.aside().hasAttribute(OPEN_ATTR), { timeoutMs: 2500 });
+
+    f.doc.body.append(f.sensor());
+    await waitForCondition(() => f.sensor()?.parentElement === f.aside());
+    assert.equal(f.doc.querySelectorAll(`#${SENSOR_ID}`).length, 1);
+    f.sensor().dispatchEvent(new f.w.Event("pointerenter"));
+    assert.equal(f.aside().getAttribute(OPEN_ATTR), "1");
+
+    f.sensor().remove();
+    await Promise.resolve();
+    f.change({ chatInputAutoHideEnabled: false });
+    // Let a queued sensor repair pass the 80 ms discovery throttle.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(f.sensor(), null);
+    assert.equal(input.hasAttribute(INPUT_ATTR), false);
+    assert.equal(f.aside().hasAttribute(ACTIVE_ATTR), false);
+});
+
+test("switching input auto-hide off also clears a sensor copied during a pending repair", async (t) => {
+    const f = fixture(t);
+    await waitForCondition(() => f.sensor());
+    f.sensor().replaceWith(f.sensor().cloneNode());
+    f.change({ chatInputAutoHideEnabled: false });
+    assert.equal(f.sensor(), null);
+    assert.equal(f.aside().hasAttribute(ACTIVE_ATTR), false);
 });
 
 test("keeps input open while focused, holding draft text, composing IME, or showing a popup", async (t) => {
@@ -307,5 +425,267 @@ test("opens and stays open for alertdialog popups inside input area and direct c
 
     // Closing the rules alertdialog allows inputArea to close after the delay.
     rulesDialog.remove();
+    await waitForCondition(() => !f.aside().hasAttribute(OPEN_ATTR), { timeoutMs: 2500 });
+});
+
+function createWatchRewardNotice(doc, { hours = 1, amount = 100 } = {}) {
+    const container = doc.createElement("div");
+    container.className = "_container_1v78k_1";
+
+    const button = doc.createElement("button");
+    button.type = "button";
+    button.className = "_button_1v78k_21";
+
+    const label = doc.createElement("span");
+    label.className = "_text_1v78k_13";
+    label.textContent = `${hours}시간 시청 통나무 파워 배달 완료!`;
+
+    const icon = doc.createElementNS("http://www.w3.org/2000/svg", "svg");
+    icon.setAttribute("class", "_icon_power_1v78k_17");
+
+    button.append(label, icon, `${amount} 받기`);
+    container.append(button);
+    return { container, button };
+}
+
+test("direct chat dialogs follow visibility and role changes without unrelated input mutations", async (t) => {
+    const f = fixture(t, {
+        html: LIVE_HTML.replace("</aside>", '<div id="rules" role="dialog" hidden></div></aside>'),
+    });
+    await waitForCondition(() => f.sensor());
+    const dialog = f.doc.getElementById("rules");
+    assert.equal(f.aside().hasAttribute(OPEN_ATTR), false);
+    dialog.hidden = false;
+    await waitForCondition(() => f.aside().hasAttribute(OPEN_ATTR));
+    dialog.setAttribute("aria-hidden", "true");
+    await waitForCondition(() => !f.aside().hasAttribute(OPEN_ATTR), { timeoutMs: 2500 });
+
+    dialog.removeAttribute("role");
+    dialog.removeAttribute("aria-hidden");
+    await waitForAsyncCallbacks();
+    assert.equal(f.aside().hasAttribute(OPEN_ATTR), false);
+    dialog.setAttribute("role", "alertdialog");
+    await waitForCondition(() => f.aside().hasAttribute(OPEN_ATTR));
+    dialog.style.display = "none";
+    await waitForCondition(() => !f.aside().hasAttribute(OPEN_ATTR), { timeoutMs: 2500 });
+
+    const replacement = dialog.cloneNode();
+    dialog.replaceWith(replacement);
+    // The replacement itself schedules discovery. Check the later CSS-only change separately.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    dialog.style.display = "";
+    await waitForAsyncCallbacks();
+    assert.equal(f.aside().hasAttribute(OPEN_ATTR), false);
+    replacement.style.display = "";
+    await waitForCondition(() => f.aside().hasAttribute(OPEN_ATTR));
+});
+
+for (const [name, invalid, valid] of [
+    ["type", "submit", "button"],
+    ["aria-haspopup", "menu", null],
+]) {
+    test(`manual reward notice follows ${name} alone in both directions without clicking`, async (t) => {
+        const f = fixture(t, { sync: { chatInputAutoHideEnabled: true, rewardAutoCollectEnabled: false } });
+        await waitForCondition(() => f.sensor());
+        const { container, button } = createWatchRewardNotice(f.doc);
+        let clicks = 0;
+        button.addEventListener("click", () => clicks++);
+        button.setAttribute(name, invalid);
+        f.inputArea().prepend(container);
+        await waitForAsyncCallbacks();
+        assert.equal(f.aside().hasAttribute(OPEN_ATTR), false);
+        if (valid === null) button.removeAttribute(name);
+        else button.setAttribute(name, valid);
+        await waitForCondition(() => f.aside().hasAttribute(OPEN_ATTR));
+        button.setAttribute(name, invalid);
+        await waitForCondition(() => !f.aside().hasAttribute(OPEN_ATTR), { timeoutMs: 2500 });
+        assert.equal(clicks, 0);
+    });
+}
+
+test("stays collapsed for watch reward notice when reward auto-collect is enabled and clicks it in place", async (t) => {
+    const f = fixture(t, {
+        sync: { chatInputAutoHideEnabled: true, rewardAutoCollectEnabled: true },
+        path: "/live/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    });
+    const nativeSetTimeout = f.w.setTimeout.bind(f.w);
+    f.w.setTimeout = (cb, delay = 0, ...args) => nativeSetTimeout(cb, delay === 800 ? 0 : delay, ...args);
+    f.w.fetch = async () => ({
+        ok: true,
+        status: 200,
+        async json() {
+            return { content: { active: true, amount: 0, claims: [] } };
+        },
+    });
+    f.w.eval(readRepoFile("features/rewardAutoCollect.js"));
+
+    await waitForCondition(() => f.sensor());
+    assert.equal(f.aside().hasAttribute(OPEN_ATTR), false);
+
+    const { container, button } = createWatchRewardNotice(f.doc);
+    button.getBoundingClientRect = () => ({ width: 200, height: 30, left: 0, top: 0, right: 200, bottom: 30 });
+    let clicks = 0;
+    button.addEventListener("click", () => {
+        clicks += 1;
+        container.style.display = "none";
+    });
+    f.inputArea().prepend(container);
+
+    await waitForCondition(() => clicks === 1 && button.getAttribute("data-bcra-clicked") === "1");
+    assert.equal(f.aside().hasAttribute(OPEN_ATTR), false);
+});
+
+test("opens for manual watch reward notice when reward auto-collect is disabled and closes once hidden or removed", async (t) => {
+    const f = fixture(t, {
+        sync: { chatInputAutoHideEnabled: true, rewardAutoCollectEnabled: true },
+    });
+    await waitForCondition(() => f.sensor());
+
+    const { container } = createWatchRewardNotice(f.doc);
+    f.inputArea().prepend(container);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(f.aside().hasAttribute(OPEN_ATTR), false);
+
+    // Turning reward auto-collect off opens the input immediately so the user can claim manually.
+    f.change({ rewardAutoCollectEnabled: false });
+    await waitForCondition(() => f.aside().getAttribute(OPEN_ATTR) === "1");
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    assert.equal(f.aside().getAttribute(OPEN_ATTR), "1");
+
+    // Hiding the wrapper (as CHZZK does via _is_hide_ after click) lets the input close after delay.
+    container.style.display = "none";
+    await waitForCondition(() => !f.aside().hasAttribute(OPEN_ATTR), { timeoutMs: 2500 });
+
+    // A ranking button with similar structure must not open the input.
+    const fake = createWatchRewardNotice(f.doc, { hours: 2, amount: 200 });
+    fake.button.classList.add("_ranking_button_wl8bq_141");
+    fake.button.setAttribute("aria-expanded", "false");
+    f.inputArea().prepend(fake.container);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(f.aside().hasAttribute(OPEN_ATTR), false);
+
+    // Removing the hidden notice and mounting a fresh manual notice opens again, then closes on removal.
+    container.remove();
+    const fresh = createWatchRewardNotice(f.doc, { hours: 2, amount: 200 });
+    f.inputArea().prepend(fresh.container);
+    await waitForCondition(() => f.aside().getAttribute(OPEN_ATTR) === "1");
+    fresh.container.remove();
+    await waitForCondition(() => !f.aside().hasAttribute(OPEN_ATTR), { timeoutMs: 2500 });
+});
+
+test("a hidden emoticon picker does not trigger one ancestor search per button on manual reward checks", async (t) => {
+    const f = fixture(t, {
+        sync: { chatInputAutoHideEnabled: true, rewardAutoCollectEnabled: false },
+    });
+    await waitForCondition(() => f.sensor());
+    const grid = f.doc.createElement("div");
+    grid.hidden = true;
+    let searches = 0;
+    for (let i = 0; i < 250; i++) {
+        const item = f.doc.createElement("button");
+        item.type = "button";
+        item.className = "_button_emoji";
+        item.textContent = "🙂";
+        const closest = item.closest.bind(item);
+        item.closest = (selector) => {
+            searches++;
+            return closest(selector);
+        };
+        grid.append(item);
+    }
+    f.inputArea().append(grid);
+    await Promise.resolve();
+    grid.firstElementChild.style.opacity = "0.8";
+    await Promise.resolve();
+    assert.equal(f.aside().hasAttribute(OPEN_ATTR), false);
+    const notice = createWatchRewardNotice(f.doc);
+    const icon = notice.button.lastElementChild;
+    icon.setAttribute("class", "extra icon_power_test");
+    f.inputArea().append(notice.container);
+    await waitForCondition(() => f.aside().getAttribute(OPEN_ATTR) === "1");
+    assert.equal(searches, 0);
+});
+
+test("manual reward notices follow disabled and inert state on the button and its ancestors", async (t) => {
+    const f = fixture(t, {
+        sync: { chatInputAutoHideEnabled: true, rewardAutoCollectEnabled: false },
+    });
+    await waitForCondition(() => f.sensor());
+    const { container, button } = createWatchRewardNotice(f.doc);
+    button.disabled = true;
+    f.inputArea().prepend(container);
+    await waitForAsyncCallbacks();
+    assert.equal(f.aside().hasAttribute(OPEN_ATTR), false);
+    button.disabled = false;
+    await waitForCondition(() => f.aside().getAttribute(OPEN_ATTR) === "1");
+    container.setAttribute("aria-disabled", "true");
+    await waitForCondition(() => !f.aside().hasAttribute(OPEN_ATTR), { timeoutMs: 2500 });
+    container.setAttribute("inert", "");
+    container.setAttribute("aria-disabled", "false");
+    await waitForAsyncCallbacks();
+    assert.equal(f.aside().hasAttribute(OPEN_ATTR), false);
+    container.removeAttribute("inert");
+    await waitForCondition(() => f.aside().getAttribute(OPEN_ATTR) === "1");
+});
+
+test("a manual reward notice waits for the height drag to end and opens only if still present", async (t) => {
+    const f = fixture(t, {
+        sync: { chatInputAutoHideEnabled: true, rewardAutoCollectEnabled: false },
+    });
+    await waitForCondition(() => f.sensor());
+    const handle = f.doc.createElement("div");
+    handle.setAttribute("data-bcpr-handle", "chat-height");
+    f.aside().append(handle);
+
+    handle.setAttribute("data-bcpr-dragging", "1");
+    const expired = createWatchRewardNotice(f.doc);
+    f.inputArea().prepend(expired.container);
+    await waitForAsyncCallbacks();
+    assert.equal(f.aside().hasAttribute(OPEN_ATTR), false);
+    expired.container.remove();
+    handle.removeAttribute("data-bcpr-dragging");
+    await waitForAsyncCallbacks();
+    assert.equal(f.aside().hasAttribute(OPEN_ATTR), false);
+
+    handle.setAttribute("data-bcpr-dragging", "1");
+    f.inputArea().prepend(createWatchRewardNotice(f.doc).container);
+    // Let the aside discovery triggered by appending the handle settle before releasing it.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(f.aside().hasAttribute(OPEN_ATTR), false);
+    handle.removeAttribute("data-bcpr-dragging");
+    await waitForCondition(() => f.aside().getAttribute(OPEN_ATTR) === "1");
+});
+
+test("opens manual watch reward notice when amount text is populated via characterData mutation", async (t) => {
+    const f = fixture(t, {
+        sync: { chatInputAutoHideEnabled: true, rewardAutoCollectEnabled: false },
+    });
+    await waitForCondition(() => f.sensor());
+    assert.equal(f.aside().hasAttribute(OPEN_ATTR), false);
+
+    const container = f.doc.createElement("div");
+    container.className = "_container_1v78k_1";
+    const button = f.doc.createElement("button");
+    button.type = "button";
+    button.className = "_button_1v78k_21";
+    const label = f.doc.createElement("span");
+    label.className = "_text_1v78k_13";
+    label.textContent = "1시간 시청 통나무 파워 배달 완료!";
+    const icon = f.doc.createElementNS("http://www.w3.org/2000/svg", "svg");
+    icon.setAttribute("class", "_icon_power_1v78k_17");
+    const amountNode = f.doc.createTextNode("");
+    button.append(label, icon, amountNode);
+    container.append(button);
+    f.inputArea().prepend(container);
+
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    assert.equal(f.aside().hasAttribute(OPEN_ATTR), false);
+
+    // Populate the existing text node (characterData mutation only).
+    amountNode.data = "100 받기";
+    await waitForCondition(() => f.aside().getAttribute(OPEN_ATTR) === "1");
+
+    // Clearing the text node back closes the input after delay.
+    amountNode.data = "";
     await waitForCondition(() => !f.aside().hasAttribute(OPEN_ATTR), { timeoutMs: 2500 });
 });

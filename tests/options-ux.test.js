@@ -7,6 +7,7 @@ const {
     dispatch,
     queryOption,
     waitForAsyncCallbacks,
+    waitForCondition,
 } = require("./helpers/extension-page-fixture.js");
 
 async function openOptions(t, sync = { autoQualityEnabled: true, skipSeconds: 15 }) {
@@ -18,6 +19,107 @@ async function openOptions(t, sync = { autoQualityEnabled: true, skipSeconds: 15
     await waitForAsyncCallbacks();
     return { dom, chrome, document: dom.window.document };
 }
+
+test("the category picker uses the real tabs, keeps the draft and stays in sync with keyboard navigation", async (t) => {
+    const { dom, chrome, document } = await openOptions(t);
+    const picker = document.getElementById("categoryPicker");
+    const tabs = Array.from(document.querySelectorAll(".tab"));
+    assert.equal(picker.getAttribute("aria-label"), "전체 분류 보기");
+    assert.deepEqual(
+        Array.from(picker.options, (opt) => [opt.value, opt.text]),
+        tabs.map((btn) => [btn.dataset.tab, btn.textContent.trim()])
+    );
+    const quality = queryOption(document, "autoQualityEnabled");
+    assert.equal(quality.closest("label").textContent.trim(), "입장 시 화질 자동 설정");
+    assert.equal(
+        quality.closest("label").nextElementSibling,
+        queryOption(document, "autoQualityPreferred").closest("label")
+    );
+    assert.equal(document.getElementById("save").textContent.trim(), "설정 저장");
+    quality.click();
+    picker.value = "live-start";
+    dispatch(dom, picker, "change");
+    assert.ok(document.getElementById("tab-panel-live-start").classList.contains("is-active"));
+    tabs.at(-1).focus();
+    tabs.at(-1).dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "Home", bubbles: true }));
+    assert.equal(picker.value, "player");
+    assert.equal(quality.checked, false);
+    assert.equal(chrome.testState.sync.autoQualityEnabled, true);
+    assert.deepEqual(chrome.testState.permissionRequests, []);
+});
+
+test("a matching category leads both lists, shortcut counts describe visible buttons and clearing restores order", async (t) => {
+    const { dom, document } = await openOptions(t);
+    const search = document.getElementById("settingsSearch");
+    const order = () => Array.from(document.querySelectorAll(".settings-form > .settings-card"), (panel) => panel.id);
+    const initial = order();
+    const jump = document.getElementById("settingsSearchJump");
+    function find(text) {
+        search.value = text;
+        dispatch(dom, search, "input");
+        return Array.from(jump.querySelectorAll("button"));
+    }
+    const chat = find("채팅");
+    assert.equal(order()[0], "tab-panel-chat");
+    assert.match(chat[0].textContent, /^채팅 ·/);
+    assert.ok(chat.some((item) => item.textContent.startsWith("시청 기록 ·")));
+    assert.equal(jump.querySelector("summary").textContent, `설정 바로가기 ${chat.length}개`);
+    assert.equal(document.getElementById("searchStatus").hidden, true);
+    assert.match(find("시청 기록")[0].textContent, /^시청 기록 ·/);
+    assert.equal(order()[0], "tab-panel-history");
+    assert.deepEqual(
+        find("화질").map((btn) => btn.dataset.jumpOption),
+        ["autoQualityEnabled", "autoQualityPreferred"]
+    );
+    assert.equal(jump.querySelector("summary").textContent, "설정 바로가기 2개");
+    find("videoScreenshotAction");
+    assert.equal(document.getElementById("captureActionHelp").closest(".search-miss"), null);
+    assert.equal(queryOption(document, "videoScreenshotEnabled").closest(".search-miss"), null);
+    find("방송 알림");
+    assert.equal(order()[0], "tab-panel-live-start");
+    find("");
+    assert.deepEqual(order(), initial);
+    assert.equal(jump.hidden, true);
+});
+
+test("capture, zoom and chat help follow the current draft and reset without saving", async (t) => {
+    const { dom, chrome, document } = await openOptions(t, { videoScreenshotEnabled: true, playerZoomEnabled: true });
+    function select(key, value) {
+        const field = queryOption(document, key);
+        field.value = value;
+        dispatch(dom, field, "change");
+    }
+    const text = (id) => document.getElementById(id).textContent;
+    assert.match(text("chat-keyword-help"), /닉네임과 모아보기 대상 채팅은 제외/);
+    assert.doesNotMatch(text("videoScreenshotHelp"), /다운로드/);
+    assert.match(text("captureActionHelp"), /Chrome 다운로드 위치에 PNG 파일 저장/);
+    select("videoScreenshotAction", "clipboard");
+    assert.match(text("captureActionHelp"), /클립보드에만 복사하고 파일은 저장하지 않음/);
+    select("videoScreenshotAction", "both");
+    assert.match(text("captureActionHelp"), /파일 저장 및 클립보드 복사/);
+    const shortcut = document.getElementById("zoomShortcutRow");
+    assert.equal(shortcut.hidden, true);
+    select("playerZoomMode", "shortcut");
+    assert.equal(shortcut.hidden, false);
+    assert.doesNotMatch(text("zoomShortcutHelp"), /Ctrl/);
+    select("playerZoomShortcutKey", "ctrl");
+    assert.match(text("zoomShortcutHelp"), /Ctrl\+휠/);
+    select("playerZoomMode", "always");
+    assert.equal(shortcut.hidden, true);
+    assert.equal(document.getElementById("zoomShortcutHelp").hidden, true);
+    select("playerZoomMode", "shortcut");
+    assert.equal(queryOption(document, "playerZoomShortcutKey").value, "ctrl");
+    select("chatKeywordFilterMatchMode", "exact");
+    assert.match(text("chat-keyword-match-help"), /내용 전체가 문구와 같으면/);
+    select("chatKeywordFilterApplyMode", "individual");
+    assert.match(text("chat-keyword-mode-help"), /문구마다/);
+    assert.match(text("chat-keyword-match-help"), /‘포함’.*‘완전 일치’/);
+    document.getElementById("discardChanges").click();
+    assert.equal(shortcut.hidden, true);
+    assert.match(text("captureActionHelp"), /PNG 파일 저장/);
+    assert.match(text("chat-keyword-match-help"), /채팅 내용에 문구가 있으면/);
+    assert.deepEqual(chrome.testState.sync, { videoScreenshotEnabled: true, playerZoomEnabled: true });
+});
 
 test("options count unsaved changes across categories and discard without writing or clearing search", async (t) => {
     const { dom, chrome, document } = await openOptions(t);
@@ -173,6 +275,150 @@ for (const granted of [true, false]) {
     });
 }
 
+test("a bundled permission denial names unchecked features and explains the remaining recording folder edit", async (t) => {
+    const initial = {
+        videoRecorderEnabled: true,
+        videoRecorderFolder: "임시",
+        followingPreviewTooltipEnabled: false,
+        liveMultiviewEnabled: false,
+        liveStartNotificationsEnabled: false,
+        chatMultiviewEnabled: false,
+    };
+    const { dom, chrome, document } = await openOptions(t, initial);
+    const requests = [];
+    chrome.permissions.request = (spec, complete) => requests.push({ spec, complete });
+    chrome.permissions.contains = (_spec, callback) => callback(false);
+    const denied = ["followingPreviewTooltipEnabled", "liveMultiviewEnabled", "liveStartNotificationsEnabled"];
+    for (const key of [...denied, "chatMultiviewEnabled"]) queryOption(document, key).click();
+    const folder = queryOption(document, "videoRecorderFolder");
+    folder.value = "QA/테스트";
+    dispatch(dom, folder, "input");
+    const save = document.getElementById("save");
+    const message = document.getElementById("message");
+    save.click();
+    assert.deepEqual([...requests[0].spec.permissions], ["notifications", "downloads"]);
+    assert.deepEqual([...requests[0].spec.origins], ["https://*.pstatic.net/*"]);
+    requests[0].complete(false);
+    assert.deepEqual(chrome.testState.sync, initial);
+    for (const key of denied) assert.equal(queryOption(document, key).checked, false);
+    assert.equal(queryOption(document, "chatMultiviewEnabled").checked, true);
+    assert.equal(folder.value, "QA/테스트");
+    assert.equal(document.getElementById("notice").textContent, "변경 2개");
+    assert.doesNotMatch(message.textContent, /알림을 끄면/);
+    for (const phrase of [
+        "데스크톱 알림",
+        "방송 목록 호버 미리보기",
+        "라이브 멀티뷰",
+        "선택 해제",
+        "다운로드",
+        "녹화",
+        "되돌",
+        "비우",
+        "다시 요청",
+    ]) {
+        assert.ok(message.textContent.includes(phrase), phrase);
+    }
+    save.click();
+    assert.deepEqual([...requests[1].spec.permissions], ["downloads"]);
+    assert.equal(requests[1].spec.origins, undefined);
+    requests[1].complete(false);
+    assert.doesNotMatch(message.textContent, /알림|멀티뷰|미리보기/);
+    assert.match(message.textContent, /다운로드 권한 거부로 저장 중단/);
+    folder.value = initial.videoRecorderFolder;
+    dispatch(dom, folder, "input");
+    save.click();
+    await waitForCondition(() => document.getElementById("notice").dataset.state === "saved");
+    assert.equal(requests.length, 2);
+    assert.equal(chrome.testState.sync.videoRecorderFolder, initial.videoRecorderFolder);
+    assert.equal(chrome.testState.sync.chatMultiviewEnabled, true);
+    for (const key of denied) assert.equal(chrome.testState.sync[key], false);
+});
+
+test("permission guidance reflects a recording folder already reverted during a pending request", async (t) => {
+    const { dom, chrome, document } = await openOptions(t, { videoRecorderEnabled: true, videoRecorderFolder: "" });
+    let done;
+    chrome.permissions.request = (_spec, callback) => (done = callback);
+    const folder = queryOption(document, "videoRecorderFolder");
+    folder.value = "테스트";
+    dispatch(dom, folder, "input");
+    queryOption(document, "liveStartNotificationsEnabled").click();
+    document.getElementById("save").click();
+    folder.value = "";
+    dispatch(dom, folder, "input");
+    done(false);
+    assert.equal(document.getElementById("save").disabled, true);
+    assert.equal(queryOption(document, "liveStartNotificationsEnabled").checked, false);
+    const message = document.getElementById("message").textContent;
+    assert.match(message, /데스크톱 알림.*선택 해제/);
+    assert.doesNotMatch(message, /끄면|비우|되돌|다시 요청/);
+});
+
+test("repeated number edits leave unrelated controls, dependency groups and permission checks alone", async (t) => {
+    const { dom, chrome, document } = await openOptions(t, {
+        optionsTheme: "light",
+        videoRecorderEnabled: true,
+        videoRecorderFolder: "녹화",
+        chatKeywordFilterWords: "첫 문구\n둘째 문구",
+        chatKeywordFilterApplyMode: "individual",
+    });
+    let checks = 0;
+    chrome.permissions.contains = (_spec, reply) => {
+        checks++;
+        reply(true);
+    };
+    const skip = queryOption(document, "skipSeconds");
+    skip.value = "10";
+    dispatch(dom, skip, "input");
+    const observer = new dom.window.MutationObserver(() => {});
+    observer.observe(document.documentElement, { attributes: true, childList: true, subtree: true });
+    for (const value of ["20", "25", "30"]) {
+        skip.value = value;
+        dispatch(dom, skip, "input");
+    }
+    const changes = observer.takeRecords();
+    observer.disconnect();
+    assert.equal(checks, 0);
+    assert.equal(changes.length, 0, "no other UI change when only the edited value changes");
+    assert.equal(document.getElementById("notice").textContent, "변경 1개");
+    queryOption(document, "skipControlEnabled").click();
+    assert.equal(skip.disabled, true);
+    assert.equal(skip.closest("[data-depends-on]").getAttribute("aria-disabled"), "true");
+    queryOption(document, "skipControlEnabled").click();
+    assert.equal(skip.disabled, false);
+    assert.equal(skip.value, "30");
+});
+
+test("recording permission status follows current folder and enabled state through late callbacks", async (t) => {
+    const { dom, chrome, document } = await openOptions(t, { videoRecorderEnabled: true });
+    const replies = [];
+    chrome.permissions.contains = (_spec, reply) => replies.push(reply);
+    const folder = queryOption(document, "videoRecorderFolder");
+    const button = document.getElementById("videoRecorderPermission");
+    const status = document.getElementById("videoRecorderPermissionStatus");
+    const enabled = queryOption(document, "videoRecorderEnabled");
+    for (const name of ["처음", "현재"]) {
+        folder.value = name;
+        dispatch(dom, folder, "input");
+    }
+    enabled.click();
+    assert.equal(replies.length, 2);
+    replies[1](false);
+    replies[0](true);
+    assert.equal(button.hidden, false);
+    assert.equal(button.disabled, true);
+    assert.match(status.textContent, /다운로드 권한이 없어/);
+    enabled.click();
+    assert.equal(button.disabled, false);
+    dom.window.CheeseSpannerOptionsPage.setExternalBusy(true);
+    assert.equal(button.disabled, true);
+    dom.window.CheeseSpannerOptionsPage.setExternalBusy(false);
+    assert.equal(button.disabled, false);
+    button.click();
+    replies[2](true);
+    assert.equal(button.hidden, true);
+    assert.match(status.textContent, /현재/);
+});
+
 test("save errors persist until dismissed or successfully retried while successes remain temporary", async (t) => {
     const { dom, chrome, document } = await openOptions(t);
     const timers = new Map();
@@ -294,7 +540,7 @@ test("search aliases offer the matching controls and jumping preserves the unsav
     const jump = document.getElementById("settingsSearchJump");
     const trigger = jump.querySelector("summary");
     assert.equal(jump.hidden, true);
-    assert.equal(trigger.textContent.trim(), "설정으로 이동");
+    assert.equal(trigger.textContent.trim(), "설정 바로가기");
     const multiview = ["liveMultiviewEnabled", "vodMultiviewEnabled", "chatMultiviewEnabled"];
     for (const [query, keys] of [
         ["도네", ["liveWatchHistoryDonationEnabled", "chatWeeklyRankingHidden", "chatDonationMessagesHidden"]],
@@ -366,6 +612,57 @@ test("search jump keyboard navigation leaves IME keys alone and returns focus on
     assert.equal(jump.hidden, true);
     assert.equal(document.getElementById("searchEmpty").classList.contains("hidden"), false);
     assert.equal(keydown("ArrowDown"), false);
+});
+
+test("ordinary search indexes every option key and offers a jump for each visible control", async (t) => {
+    const { dom, document } = await openOptions(t);
+    const search = document.getElementById("settingsSearch");
+    const jump = document.getElementById("settingsSearchJump");
+    for (const key of dom.window.CheeseSpannerSettings.OPTION_KEYS) {
+        search.value = key;
+        dispatch(dom, search, "input");
+        const control = queryOption(document, key);
+        assert.notEqual(document.getElementById("searchStatus").textContent, "0개 항목", key);
+        assert.equal(document.getElementById("searchEmpty").classList.contains("hidden"), true, key);
+        assert.equal(control.closest(".search-miss"), null, key);
+        const visible = control.type !== "hidden" && !control.closest("[hidden]");
+        assert.equal(jump.querySelectorAll(`[data-jump-option="${key}"]`).length, visible ? 1 : 0, key);
+    }
+});
+
+test("the header theme appears once in ordinary and filtered search and can be focused without editing", async (t) => {
+    const { dom, chrome, document } = await openOptions(t, { optionsTheme: "system" });
+    const search = document.getElementById("settingsSearch");
+    const jump = document.getElementById("settingsSearchJump");
+    const filter = document.getElementById("nonDefaultOnly");
+    const theme = document.getElementById("optionsTheme");
+    const status = document.getElementById("searchStatus");
+    for (const query of ["화면 테마", "테마 화면", "optionsTheme"]) {
+        search.value = query;
+        dispatch(dom, search, "input");
+        assert.equal(status.textContent, "1개 항목");
+        assert.equal(jump.hidden, false);
+        assert.equal(jump.querySelectorAll("button").length, 1);
+        assert.equal(jump.querySelector("button").textContent, "화면 · 화면 테마");
+    }
+    filter.click();
+    assert.equal(status.textContent, "0개 항목");
+    assert.equal(jump.hidden, true);
+    theme.click();
+    assert.equal(status.textContent, "1개 항목");
+    assert.equal(document.querySelector("#nonDefaultList button").textContent, "화면 · 화면 테마 · 화이트");
+    filter.click();
+    search.focus();
+    search.dispatchEvent(new dom.window.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+    assert.equal(document.activeElement, jump.querySelector("button"));
+    document.activeElement.click();
+    assert.equal(document.activeElement, theme);
+    assert.equal(search.value, "");
+    assert.equal(theme.value, "light");
+    assert.equal(chrome.testState.sync.optionsTheme, "system");
+    assert.equal(document.getElementById("notice").textContent, "변경 1개");
+    document.getElementById("discardChanges").click();
+    assert.equal(theme.value, "system");
 });
 
 test("a disabled search target reveals and focuses its label without enabling its dependency", async (t) => {

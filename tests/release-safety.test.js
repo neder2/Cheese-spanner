@@ -305,6 +305,14 @@ test("watch history writes stay behind the background single-writer boundary", (
     );
     assert.match(backgroundSource, /enqueueWatchHistoryMutation/);
     assert.match(backgroundSource, /shared\/watchHistoryStore\.js/);
+    assert.match(backgroundSource, /shared\/watchHistoryDatabase\.js/);
+    const pages = fs.readdirSync(repoRoot).filter((name) => name.endsWith(".html"));
+    for (const file of [...runtimeFiles, ...pages, ...collectJsFiles("features"), ...collectJsFiles("shared")]) {
+        if (file === "background.js" || file === path.join("shared", "watchHistoryDatabase.js")) continue;
+        assert.doesNotMatch(readRepoFile(file), /watchHistoryDatabase\.js|CheeseSpannerWatchHistoryDatabase/, file);
+    }
+    for (const source of [historySource, readRepoFile("historyBackup.js"), liveWatchHistorySource])
+        assert.doesNotMatch(source, /\bindexedDB\b/);
 });
 
 test("auto quality must not scan every DOM element", () => {

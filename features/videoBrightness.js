@@ -46,7 +46,6 @@
     const MIN_LEVEL = CheeseSpannerSettings.VIDEO_BRIGHTNESS_MIN || 50;
     const MAX_LEVEL = CheeseSpannerSettings.VIDEO_BRIGHTNESS_MAX || 200;
     const DEFAULT_LEVEL = CheeseSpannerSettings.VIDEO_BRIGHTNESS_DEFAULT || 100;
-    const STEP = 5;
     const PERSIST_DELAY_MS = 250;
 
     let options = CheeseSpannerSettings.normalizeOptions();
@@ -80,8 +79,7 @@
     function clampLevel(value) {
         const number = Number(value);
         if (!Number.isFinite(number)) return DEFAULT_LEVEL;
-        const clamped = Math.min(MAX_LEVEL, Math.max(MIN_LEVEL, number));
-        return Math.round(clamped / STEP) * STEP;
+        return Math.min(MAX_LEVEL, Math.max(MIN_LEVEL, Math.round(number)));
     }
 
     function currentLevel() {
@@ -157,10 +155,13 @@ video[${VIDEO_ATTR}="1"]{filter:brightness(var(${VIDEO_VAR}))!important}
         const text = `${level}%`;
         if (headerValue && headerValue.textContent !== text) headerValue.textContent = text;
         if (sliderInput) {
+            const step = String(CheeseSpannerSettings.getEffectSliderStep(level));
+            if (sliderInput.step !== step) sliderInput.step = step;
             if (sliderInput.value !== String(level)) sliderInput.value = String(level);
-            sliderInput.setAttribute("aria-valuetext", text);
+            if (sliderInput.getAttribute("aria-valuetext") !== text) sliderInput.setAttribute("aria-valuetext", text);
         }
-        if (resetButton) resetButton.disabled = level === DEFAULT_LEVEL;
+        const isDefault = level === DEFAULT_LEVEL;
+        if (resetButton && resetButton.disabled !== isDefault) resetButton.disabled = isDefault;
     }
 
     function renderMenu() {
@@ -215,7 +216,7 @@ video[${VIDEO_ATTR}="1"]{filter:brightness(var(${VIDEO_VAR}))!important}
     function onSliderInput(event) {
         event.stopPropagation();
         if (!event.isTrusted || event.currentTarget !== sliderInput || !validMenuRow(controlRow)) return;
-        levelOverride = clampLevel(sliderInput.value);
+        levelOverride = CheeseSpannerSettings.snapEffectSliderEdit(clampLevel(sliderInput.value), currentLevel());
         renderControl();
         applyVideoFilter();
         if (persistTimer) window.clearTimeout(persistTimer);
@@ -288,6 +289,7 @@ video[${VIDEO_ATTR}="1"]{filter:brightness(var(${VIDEO_VAR}))!important}
     }
 
     function buildMenu(container) {
+        root.utils.removeClonedPlayerControls(container, ROW_ID, CONTROL_ROW_ID);
         menu = container;
         menuRow = document.createElement("div");
         menuRow.setAttribute("role", "none");
@@ -323,7 +325,6 @@ video[${VIDEO_ATTR}="1"]{filter:brightness(var(${VIDEO_VAR}))!important}
         sliderInput.type = "range";
         sliderInput.min = String(MIN_LEVEL);
         sliderInput.max = String(MAX_LEVEL);
-        sliderInput.step = String(STEP);
         sliderInput.setAttribute("aria-label", "화면 밝기");
         controlParts.left.append(sliderInput);
 
@@ -358,7 +359,12 @@ video[${VIDEO_ATTR}="1"]{filter:brightness(var(${VIDEO_VAR}))!important}
 
     function syncMenu() {
         const container = active && player ? player.querySelector(SETTINGS_MENU) : null;
-        if (menuRow && menu === container && menuRow.parentElement === container) {
+        if (
+            menuRow &&
+            menu === container &&
+            menuRow.parentElement === container &&
+            controlRow.parentElement === container
+        ) {
             if (menuRow.nextElementSibling !== controlRow) menuRow.after(controlRow);
             return;
         }
@@ -388,6 +394,7 @@ video[${VIDEO_ATTR}="1"]{filter:brightness(var(${VIDEO_VAR}))!important}
     }
 
     function relevantMutations(rows) {
+        if (menuRow && (!menuRow.isConnected || !controlRow.isConnected)) return true;
         return rows.some((row) =>
             [...row.addedNodes, ...row.removedNodes].some(
                 (node) =>
@@ -444,14 +451,15 @@ video[${VIDEO_ATTR}="1"]{filter:brightness(var(${VIDEO_VAR}))!important}
     });
     bindFeatureOptions((next) => {
         if (disposed) return;
-        const prevLevel = options.videoBrightnessLevel;
+        const changed = next.videoBrightnessLevel !== options.videoBrightnessLevel;
         options = next;
-        if (!persistTimer && next.videoBrightnessLevel !== prevLevel) levelOverride = null;
+        if (!persistTimer && changed) levelOverride = null;
         if (!enabled()) stopUI();
-        else if (active) {
+        else if (!active) start();
+        else if (changed) {
             renderControl();
             applyVideoFilter();
-        } else start();
+        }
     });
     onReady(() => {
         ready = true;

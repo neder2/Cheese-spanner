@@ -263,6 +263,7 @@ function createCategoryRoutePage(t) {
     load("shared/settings.js");
     window.CheeseSpannerSettings.getOptions = () => {};
     load("shared/data.js");
+    load("content.js");
     load("shared/categoryExclusions.js");
     Object.assign(window.CheeseSpanner.utils, {
         bindFeatureOptions() {},

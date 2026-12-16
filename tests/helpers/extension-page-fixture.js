@@ -161,6 +161,42 @@ function waitForAsyncCallbacks() {
     return new Promise((resolve) => setTimeout(resolve, 20));
 }
 
+// jsdom retains every observed node in its observer's _nodeList after disconnect. Keep the
+// actual observation and disconnect behavior, but use a fresh native observer on reconnect.
+function releaseDisconnectedTargets(window) {
+    const NativeObserver = window.MutationObserver;
+    window.MutationObserver = class {
+        constructor(callback) {
+            this.callback = callback;
+        }
+        observe(...args) {
+            this.observer ||= new NativeObserver(this.callback);
+            this.observer.observe(...args);
+        }
+        disconnect() {
+            this.observer?.disconnect();
+            this.observer = null;
+        }
+    };
+}
+
+async function countRetainedReferences(refs) {
+    // A WeakRef keeps its target alive through the current job. Let queued DOM callbacks finish
+    // before collecting the local test isolate, without requiring --expose-gc or an external port.
+    const { Session } = require("node:inspector/promises");
+    const session = new Session();
+    session.connect();
+    try {
+        for (let i = 0; i < 2; i++) {
+            await new Promise((resolve) => setImmediate(resolve));
+            await session.post("HeapProfiler.collectGarbage");
+        }
+    } finally {
+        session.disconnect();
+    }
+    return refs.filter((ref) => ref.deref() !== undefined).length;
+}
+
 module.exports = {
     readRepoFile,
     createFakeChrome,
@@ -171,5 +207,7 @@ module.exports = {
     dispatchTrusted,
     queryOption,
     waitForAsyncCallbacks,
+    releaseDisconnectedTargets,
+    countRetainedReferences,
     waitForCondition,
 };

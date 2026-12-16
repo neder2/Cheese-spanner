@@ -330,19 +330,36 @@
                     <section id="historyBackup" class="history-backup" aria-labelledby="historyBackupTitle">
                         <h3 id="historyBackupTitle">시청 기록·내 채팅 백업</h3>
                         <p id="historyBackupScope">
-                            화면 조건과 무관하게 전체 시청 기록·내 채팅을 JSON으로 저장. 후원 제외. 기록 수집을 꺼도
-                            사용 가능.
+                            필터와 관계없이 전체 시청 기록과 내 채팅을 JSON으로 저장. <strong>후원은 제외.</strong>
+                        </p>
+                        <p id="historyBackupLocal" class="history-backup-note">
+                            기록 저장을 꺼도 이용 가능. 로그인이나 인터넷 연결 없이 이 기기에서만 처리.
                         </p>
                         <p id="historyBackupPrivacy" class="history-backup-note">
-                            시청 이력·채팅·작성자 식별 정보가 암호화 없이 저장되므로 안전한 곳에 보관. 파일은 로그인이나
-                            인터넷 조회 없이 이 기기에서 처리.
+                            <svg
+                                viewBox="0 0 20 20"
+                                width="16"
+                                height="16"
+                                fill="none"
+                                stroke="currentColor"
+                                stroke-width="1.65"
+                                stroke-linecap="round"
+                                stroke-linejoin="round"
+                                aria-hidden="true"
+                            >
+                                <path d="M10 2 1.7 17H18.3L10 2Z M10 7v4.5M10 14.3v.1" />
+                            </svg>
+                            <span
+                                ><strong>백업 파일은 암호화되지 않음.</strong> 작성자 식별 정보가 담길 수 있으니 안전한
+                                곳에 보관.</span
+                            >
                         </p>
                         <div class="history-backup-actions">
                             <button
                                 id="historyBackupExport"
                                 class="secondary-button"
                                 type="button"
-                                aria-describedby="historyBackupScope historyBackupPrivacy"
+                                aria-describedby="historyBackupScope historyBackupLocal historyBackupPrivacy"
                             >
                                 백업 파일 저장
                             </button>
@@ -350,7 +367,7 @@
                                 id="historyBackupImport"
                                 class="secondary-button"
                                 type="button"
-                                aria-describedby="historyBackupScope historyBackupPrivacy"
+                                aria-describedby="historyBackupScope historyBackupLocal historyBackupPrivacy"
                             >
                                 백업 파일 불러오기
                             </button>
@@ -452,6 +469,7 @@
             </div>
             <p id="message" class="message hidden" role="status" aria-live="polite"></p>
         </main>
+        <script src="shared/settings.js"></script>
         <script src="shared/data.js"></script>
         <script src="shared/vodTimeline.js"></script>
         <script src="shared/donationHistory.js"></script>

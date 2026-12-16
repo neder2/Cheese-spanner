@@ -22,16 +22,20 @@
     }
 
     function install(chrome) {
-        const { fetchJson, parseChzzkDate, storageGet, storageSet } = CheeseSpanner.utils;
+        const { fetchJson, parseChzzkDate, storageGet, storageSet, startStorageChangeListener } = CheeseSpanner.utils;
         let queue = Promise.resolve();
         let generation = 0;
         let active = null;
-        chrome.storage.onChanged?.addListener((changes, area) => {
-            if (area === "local" && changes[MODE_KEY] && changes[MODE_KEY].newValue !== "recent") {
-                generation++;
-                active?.abort();
-            }
-        });
+        startStorageChangeListener(
+            (changes) => {
+                if (changes[MODE_KEY] && changes[MODE_KEY].newValue !== "recent") {
+                    generation++;
+                    active?.abort();
+                }
+            },
+            "local",
+            chrome.storage
+        );
 
         async function resolve(message, token) {
             if (token !== generation) return;

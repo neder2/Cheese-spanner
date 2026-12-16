@@ -466,6 +466,7 @@
 `;
     const {
         bindFeatureOptions,
+        createContextLossGuard,
         cleanEntryTitle,
         compactSpaces,
         fetchJson: sharedFetchJson,
@@ -559,8 +560,13 @@
         return "";
     }
 
+    const stopIfContextLost = createContextLossGuard(() => {
+        uninstallListeners();
+        publishFastHoverOptions();
+    });
+
     function isFeatureEnabled() {
-        return featureOptions.followingPreviewTooltipEnabled;
+        return !stopIfContextLost() && featureOptions.followingPreviewTooltipEnabled;
     }
 
     function isRightClickSoundEnabled() {
@@ -1480,11 +1486,11 @@
 
         const startPlayer = async () => {
             playerStartTimer = 0;
-            if (activeVideoRequestId !== requestId || !video.isConnected) return;
+            if (stopIfContextLost() || activeVideoRequestId !== requestId || !video.isConnected) return;
 
             if (!window.Hls) {
                 await CheeseSpanner.utils.loadPackagedHls();
-                if (activeVideoRequestId !== requestId || !video.isConnected) return;
+                if (stopIfContextLost() || activeVideoRequestId !== requestId || !video.isConnected) return;
             }
             stopPreviewPlayer();
             activeVideoRequestId = requestId;
@@ -1650,7 +1656,7 @@
     }
 
     function updateElapsedText() {
-        if (!tooltip?.hasAttribute("data-show") || !activeMeta?.elapsedStartMs) return;
+        if (stopIfContextLost() || !tooltip?.hasAttribute("data-show") || !activeMeta?.elapsedStartMs) return;
 
         const elapsed = tooltip.querySelector("[data-bcfp-elapsed='1']");
         if (!elapsed) return;
@@ -1695,6 +1701,7 @@
         if (!document.body || !activeInjectedInfo) return;
 
         injectedDisconnectObserver = new MutationObserver(() => {
+            if (stopIfContextLost()) return;
             if (
                 !activeInjectedInfo?.card?.isConnected ||
                 !activeInjectedInfo?.host?.isConnected ||
@@ -1771,7 +1778,7 @@
         getInjectedPreviewMeta(info, { signal: controller.signal })
             .then((meta) => {
                 if (injectedFetchController === controller) injectedFetchController = null;
-                if (token !== injectedRequestToken || activeInjectedInfo !== info) return;
+                if (stopIfContextLost() || token !== injectedRequestToken || activeInjectedInfo !== info) return;
                 renderInjectedPreview(info, meta);
             })
             .catch(() => {
@@ -1851,7 +1858,7 @@
     }
 
     function isPreviewRequestCurrent(info, token) {
-        if (token !== requestToken || activeInfo !== info) return false;
+        if (stopIfContextLost() || token !== requestToken || activeInfo !== info) return false;
         if (isPreviewSourceCurrent(info)) return true;
         hidePreview();
         return false;
@@ -1867,6 +1874,7 @@
         if (typeof MutationObserver !== "function" || !document.body) return;
 
         previewSourceObserver = new MutationObserver(() => {
+            if (stopIfContextLost()) return;
             if (activeInfo === info && !isPreviewSourceCurrent(info)) hidePreview();
         });
         previewSourceObserver.observe(document.body, {
@@ -2067,7 +2075,7 @@
         stopListExpansionObserver();
         if (!(state?.card instanceof HTMLElement)) return;
         listExpansionObserver = new MutationObserver(() => {
-            if (activeListExpansion !== state) return;
+            if (stopIfContextLost() || activeListExpansion !== state) return;
             if (!state.card.isConnected || !state.surface?.isConnected || !state.video?.isConnected) {
                 restoreListExpansion();
             }
@@ -2313,6 +2321,7 @@
     }
 
     function handleContextMenu(event) {
+        if (stopIfContextLost()) return;
         if (!(event.target instanceof Element)) return;
 
         const followingTip = event.target.closest(`#${TOOLTIP_ID}`);
@@ -2375,6 +2384,7 @@
     }
 
     function handlePointerOver(event) {
+        if (stopIfContextLost()) return;
         const injectedInfo = resolveInjectedPreviewInfo(event.target);
         if (injectedInfo) {
             openInjectedPreview(injectedInfo);
@@ -2502,6 +2512,7 @@
     }
 
     function applyOptions(options) {
+        if (stopIfContextLost()) return;
         const previousOptions = featureOptions;
         featureOptions = options;
         publishFastHoverOptions();

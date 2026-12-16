@@ -18,6 +18,7 @@
 (() => {
     const {
         bindFeatureOptions,
+        createContextLossGuard,
         createMutationObserverSync,
         createThrottledDomSync,
         fetchJson,
@@ -30,7 +31,7 @@
         startStorageChangeListener,
         storageGet,
     } = CheeseSpanner.utils;
-    const { STORAGE_KEY, getPreviousRows, normalizeId, normalizeStore, normalizeTitle } =
+    const { STORAGE_KEY, archiveKey, joinArchive, getPreviousRows, normalizeId, normalizeStore, normalizeTitle } =
         globalThis.CheeseSpannerFollowingTitleHistory;
 
     const STYLE_ID = "cheese-spanner-following-title-history-style";
@@ -66,6 +67,7 @@
     const PANEL_Z_INDEX = 999;
 
     const storage = globalThis.chrome?.storage?.local;
+    let unbindOptions = null;
     let featureOptions = CheeseSpannerSettings.normalizeOptions();
     let runtimeInstalled = false;
     let domObserver = null;
@@ -77,6 +79,8 @@
     let storeLoadPromise = null;
     let storeRevision = 0;
     let storeEntries = new Map();
+    let pendingStore;
+    let archives = new Map();
     let activeFetchCount = 0;
     let activeChannelId = "";
     let liveTitleEl = null;
@@ -88,8 +92,13 @@
     const verifiedLives = new Map();
     const panelRenderKeys = new WeakMap();
 
+    const stopIfContextLost = createContextLossGuard(() => {
+        teardownRuntime();
+        unbindOptions?.();
+    });
+
     function isEnabled() {
-        return Boolean(featureOptions.followingTitleHistoryEnabled && storage);
+        return Boolean(featureOptions.followingTitleHistoryEnabled && storage && !stopIfContextLost());
     }
 
     function isFollowingRoute() {
@@ -119,24 +128,54 @@
         }
     }
 
-    function setStore(raw) {
-        storeEntries = new Map(normalizeStore(raw).entries.map((entry) => [entry.channelId, entry]));
+    function invalidateStore(raw) {
+        storeRevision += 1;
+        storeLoadPromise = null;
+        storeLoaded = false;
+        pendingStore = raw;
+        storeEntries.clear();
+        fetchQueue.clear();
+    }
+
+    async function readStore(revision) {
+        const raw = pendingStore ?? (await storageGet(storage, STORAGE_KEY))?.[STORAGE_KEY];
+        if (revision !== storeRevision) return;
+        const live = getLiveRouteChannelId();
+        const entries = normalizeStore(raw).entries.filter((entry) => !live || entry.channelId === live);
+        const used = new Map();
+        const current = new Map();
+        const needed = [];
+        function useArchive(entry, archive) {
+            const full = joinArchive(entry, archive);
+            if (!full) return false;
+            current.set(entry.channelId, full);
+            used.set(archiveKey(entry), archive);
+            return true;
+        }
+        // 목록 변경만 도착한 경우에도 같은 위치의 다른 방송·이력 번호를 다시 읽는다.
+        for (const entry of entries) {
+            if (!entry.archive) current.set(entry.channelId, entry);
+            else if (!useArchive(entry, archives.get(archiveKey(entry)))) needed.push(entry);
+        }
+        if (needed.length) {
+            const loaded = await storageGet(storage, needed.map(archiveKey));
+            if (revision !== storeRevision) return;
+            for (const entry of needed) useArchive(entry, loaded[archiveKey(entry)]);
+        }
+        archives = used;
+        storeEntries = current;
+        pendingStore = undefined;
         storeLoaded = true;
-        return storeEntries;
     }
 
     function loadStore() {
-        if (!storage) return Promise.resolve(new Map());
-        if (storeLoaded) return Promise.resolve(storeEntries);
+        if (!storage || storeLoaded) return Promise.resolve();
         if (storeLoadPromise) return storeLoadPromise;
 
-        const revision = storeRevision;
         // 읽는 사이 변경 알림으로 더 새 값이 들어왔으면 늦게 도착한 읽기 결과로 되돌리지 않아요.
-        const request = storageGet(storage, STORAGE_KEY)
-            .then((data) => (revision === storeRevision ? setStore(data?.[STORAGE_KEY]) : storeEntries))
-            .finally(() => {
-                if (storeLoadPromise === request) storeLoadPromise = null;
-            });
+        const request = readStore(storeRevision).finally(() => {
+            if (storeLoadPromise === request) storeLoadPromise = null;
+        });
         storeLoadPromise = request;
         return request;
     }
@@ -454,7 +493,7 @@
     }
 
     function pumpFetchQueue() {
-        if (!runtimeInstalled || !isEnabled() || !isSupportedRoute()) return;
+        if (!storeLoaded || !runtimeInstalled || !isEnabled() || !isSupportedRoute()) return;
         while (activeFetchCount < MAX_FETCH_CONCURRENCY && fetchQueue.size) {
             const [channelId, candidate] = fetchQueue.entries().next().value;
             fetchQueue.delete(channelId);
@@ -636,9 +675,10 @@
             await loadStore();
         } catch (error) {
             console.warn("[Cheese Spanner] 팔로잉 방제 이력 로드 실패", error);
+            if (!storeLoaded) cleanupUi();
             return;
         }
-        if (!runtimeInstalled || !isEnabled() || !isSupportedRoute()) return;
+        if (!storeLoaded || !runtimeInstalled || !isEnabled() || !isSupportedRoute()) return;
 
         if (isFollowingRoute()) syncFollowingCards();
         else syncLiveTitle();
@@ -674,7 +714,7 @@
     }
 
     function scheduleSync() {
-        if (syncFrame) return;
+        if (syncFrame || stopIfContextLost()) return;
         syncFrame = requestAnimationFrame(() => {
             syncFrame = 0;
             syncCandidates();
@@ -701,6 +741,8 @@
 
     function handlePageChange() {
         runtimeGeneration += 1;
+        invalidateStore();
+        archives.clear();
         // 확인한 방송은 2분 동안 유효해 팔로잉을 잠시 떠났다 돌아와도 다시 묻지 않아요. 지난 확인만 버려요.
         const now = Date.now();
         for (const [channelId, verified] of verifiedLives) {
@@ -721,9 +763,10 @@
 
     function handleStorageChange(changes, areaName) {
         if (areaName !== "local" || !changes[STORAGE_KEY]) return;
-        storeRevision += 1;
-        storeLoadPromise = null;
-        setStore(changes[STORAGE_KEY].newValue);
+        if (!isSupportedRoute()) return;
+        // 시각만 바뀌면 이전 제목을 다시 읽지 않는다. 숨긴 탭은 다음 렌더링에서 최신 목록만 처리한다.
+        for (const key of archives.keys()) if (changes[key]) archives.delete(key);
+        invalidateStore(changes[STORAGE_KEY].newValue ?? {});
         scheduleSync();
     }
 
@@ -768,6 +811,7 @@
         removePageChangeDetection = startPageChangeDetection(handlePageChange);
         domObserver = createMutationObserverSync({
             onMutations(mutations) {
+                if (stopIfContextLost()) return;
                 if (!isFollowingRoute()) {
                     if (getLiveRouteChannelId()) handleLiveMutations(mutations);
                     return;
@@ -793,7 +837,7 @@
                 attributeFilter: ["href"],
             },
         });
-        removeStorageChangeListener = startStorageChangeListener(handleStorageChange);
+        removeStorageChangeListener = startStorageChangeListener(handleStorageChange, "local");
         window.addEventListener("resize", handleViewportChange, true);
         window.addEventListener("scroll", handleViewportChange, true);
         scheduleSync();
@@ -820,9 +864,8 @@
         verifiedLives.clear();
         lastFetches.clear();
         // 꺼져 있는 동안은 변경 알림을 받지 않으니 다시 켤 때 저장값을 새로 읽어요.
-        storeRevision += 1;
-        storeLoaded = false;
-        storeLoadPromise = null;
+        invalidateStore();
+        archives.clear();
         cleanupUi();
         document.getElementById(STYLE_ID)?.remove();
     }
@@ -833,5 +876,5 @@
         else teardownRuntime();
     }
 
-    bindFeatureOptions(applyOptions);
+    unbindOptions = bindFeatureOptions(applyOptions);
 })();

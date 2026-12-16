@@ -329,9 +329,10 @@
             regularRowsOnly,
             offset = 0,
             pageSize = COMMENT_PAGE_SIZE,
+            visitedOffsets,
         } = {}
     ) {
-        const page = parseCommentPage(content, { offset, pageSize });
+        const page = parseCommentPage(content, { offset, pageSize, visitedOffsets });
         const merged = mergeCommentItems(existingItems, page.bestRows, page.rows, {
             maxItems,
             maxRepliesPerComment,

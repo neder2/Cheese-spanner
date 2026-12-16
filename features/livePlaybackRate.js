@@ -4,6 +4,10 @@
     const STATE_EVENT = "cheese-spanner:live-playback-rate:state";
     let enabled = false;
     let loaded = false;
+    const stopIfContextLost = CheeseSpanner.utils.createContextLossGuard(() => {
+        enabled = false;
+        publish();
+    });
 
     function publish() {
         const root = document.documentElement;
@@ -15,6 +19,7 @@
     }
 
     CheeseSpanner.utils.bindFeatureOptions((options) => {
+        if (stopIfContextLost()) return;
         enabled = options.livePlaybackRateLockEnabled === true;
         loaded = true;
         publish();

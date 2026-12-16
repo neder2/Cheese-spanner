@@ -101,6 +101,36 @@ test("video brightness stays inactive by default and applies remembered level wh
     assert.equal(on.reset().disabled, true);
 });
 
+test("the brightness filter and slider keep the stored percentage until an explicit five-percent edit", async (t) => {
+    const f = fixture(t, { videoBrightnessEnabled: true, videoBrightnessLevel: 137 });
+    await waitForCondition(() => f.slider());
+    assert.equal(f.video().style.getPropertyValue("--bcvb-brightness"), "1.37");
+    assert.equal(f.valueLabel().textContent, "137%");
+    assert.equal(f.slider().value, "137");
+    assert.equal(f.slider().validity.stepMismatch, false);
+    assert.equal(f.chrome.testState.runtimeMessages.length, 0);
+    f.slider().stepUp();
+    dispatchTrusted(f.slider(), new f.w.Event("input", { bubbles: true }));
+    dispatchTrusted(f.slider(), new f.w.Event("change", { bubbles: true }));
+    assert.equal(f.slider().value, "140");
+    assert.equal(f.slider().step, "5");
+    assert.equal(f.slider().getAttribute("aria-valuetext"), "140%");
+    assert.equal(f.video().style.getPropertyValue("--bcvb-brightness"), "1.4");
+    await waitForCondition(() => f.chrome.testState.sync.videoBrightnessLevel === 140);
+    assert.equal(f.chrome.testState.runtimeMessages.filter((message) => message.type === SETTINGS_STORE).length, 1);
+});
+
+test("unrelated option changes do not rewrite brightness menu attributes", async (t) => {
+    const f = fixture(t, { videoBrightnessEnabled: true, videoBrightnessLevel: 120 });
+    await waitForCondition(() => f.slider());
+    const observer = new f.w.MutationObserver(() => {});
+    observer.observe(f.controlRow(), { attributes: true, subtree: true });
+    f.change({ optionsTheme: "dark" });
+    const mutations = observer.takeRecords();
+    observer.disconnect();
+    assert.equal(mutations.length, 0);
+});
+
 test("gear menu expands slider, persists trusted edits through settings store, and resets to 100%", async (t) => {
     const f = fixture(t, { videoBrightnessEnabled: true });
     await waitForCondition(() => f.row());

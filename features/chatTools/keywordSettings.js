@@ -169,6 +169,14 @@
         s.matchMode.disabled = busy || individual;
         s.matchModeRow.hidden = individual;
         s.individual.hidden = !individual;
+        const modeHint = individual ? "문구마다 ‘포함’ 또는 ‘완전 일치’ 선택." : "모든 문구에 같은 조건 적용.";
+        const matchHint = individual
+            ? "‘포함’은 문구가 들어간 채팅을, ‘완전 일치’는 내용 전체가 같은 채팅만 숨김."
+            : s.draft.chatKeywordFilterMatchMode === "exact"
+              ? "채팅 내용 전체가 문구와 같으면 숨김."
+              : "채팅 내용에 문구가 있으면 숨김.";
+        if (s.modeHelp.textContent !== modeHint) s.modeHelp.textContent = modeHint;
+        if (s.matchHelp.textContent !== matchHint) s.matchHelp.textContent = matchHint;
         renderRules(s, busy || !individual);
         s.save.disabled = busy || s.conflict;
         s.reload.disabled = busy;
@@ -339,13 +347,13 @@
         panel.setAttribute("role", "dialog");
         panel.setAttribute("aria-label", "문구 숨김");
         panel.innerHTML = `<header><h2>문구 숨김</h2><button type="button" data-action="close" aria-label="문구 숨김 닫기">${CheeseSpanner.utils.panelCloseIcon}</button></header>
-<label class="bcct-keyword-choice">조건 적용 방식<span class="bcct-select-wrap"><select data-field="applyMode" aria-describedby="cheese-spanner-chat-keywords-mode-help"><option value="all">전체 적용</option><option value="individual">부분 적용</option></select>${CHEVRON_ICON}</span></label>
-<p id="cheese-spanner-chat-keywords-mode-help">전체 적용은 모든 문구에 같은 조건, 부분 적용은 문구마다 다른 조건</p>
-<label class="bcct-keyword-choice">모든 문구의 일치 조건<span class="bcct-select-wrap"><select data-field="matchMode" aria-describedby="cheese-spanner-chat-keywords-match-help"><option value="contains">포함</option><option value="exact">완전 일치</option></select>${CHEVRON_ICON}</span></label>
-<p id="cheese-spanner-chat-keywords-match-help">완전 일치: 본문 전체가 같으면 숨김. 포함: 본문에 문구가 있으면 숨김</p>
+<label class="bcct-keyword-choice">조건 적용 방식<span class="bcct-select-wrap"><select data-field="applyMode" aria-describedby="cheese-spanner-chat-keywords-mode-help"><option value="all">일괄 적용</option><option value="individual">문구별 적용</option></select>${CHEVRON_ICON}</span></label>
+<p id="cheese-spanner-chat-keywords-mode-help"></p>
+<label class="bcct-keyword-choice">일치 조건<span class="bcct-select-wrap"><select data-field="matchMode" aria-describedby="cheese-spanner-chat-keywords-match-help"><option value="contains">포함</option><option value="exact">완전 일치</option></select>${CHEVRON_ICON}</span></label>
+<p id="cheese-spanner-chat-keywords-match-help"></p>
 <label for="cheese-spanner-chat-keywords">숨길 문구</label><textarea id="cheese-spanner-chat-keywords" data-field="words" rows="5" maxlength="2000" aria-describedby="cheese-spanner-chat-keywords-help" placeholder="한 줄에 문구 하나씩 입력" spellcheck="false"></textarea>
-<p id="cheese-spanner-chat-keywords-help">영문 대소문자 구분 없음. 최대 50개, 한 문구 100자, 전체 2,000자</p>
-<div data-field="individual" hidden><p>문구마다 일치 조건 선택. 새 문구는 기본 ‘포함’</p><div data-field="rules" role="group" aria-label="문구별 일치 조건"></div></div>
+<p id="cheese-spanner-chat-keywords-help">닉네임과 모아보기 대상 채팅은 제외. 영문 대소문자 구분 없음. 최대 50개, 한 문구 100자, 전체 2,000자</p>
+<div data-field="individual" hidden><p>새 문구는 기본 ‘포함’.</p><div data-field="rules" role="group" aria-label="문구별 일치 조건"></div></div>
 <p role="status" aria-live="polite"></p><div class="bcct-keyword-actions"><button type="button" data-action="reload" hidden>최신 설정 불러오기</button><button type="button" data-action="save">저장</button></div>`;
         const matchMode = panel.querySelector('[data-field="matchMode"]');
         const s = {
@@ -365,6 +373,8 @@
             applyMode: panel.querySelector('[data-field="applyMode"]'),
             matchMode,
             matchModeRow: matchMode.closest("label"),
+            modeHelp: panel.querySelector("#cheese-spanner-chat-keywords-mode-help"),
+            matchHelp: panel.querySelector("#cheese-spanner-chat-keywords-match-help"),
             exactWords: "",
             individual: panel.querySelector('[data-field="individual"]'),
             rules: panel.querySelector('[data-field="rules"]'),
@@ -413,7 +423,7 @@
         });
         for (const type of ["click", "pointerdown", "mousedown"])
             panel.addEventListener(type, (click) => click.stopPropagation());
-        s.removeStorage = startStorageChangeListener((changes, area) => storageChanged(s, changes, area));
+        s.removeStorage = startStorageChangeListener((changes, area) => storageChanged(s, changes, area), "sync");
         controls(s);
         position(s);
         if (typeof ResizeObserver === "function") {

@@ -13,6 +13,7 @@ function fixture(t, { defaultEnabled = false } = {}) {
         pretendToBeVisual: true,
     });
     const w = dom.window;
+    w.chrome = { runtime: { id: "test-context" } };
     w.HTMLButtonElement.prototype.getBoundingClientRect = () => ({ width: 80, height: 30 });
     // jsdom has no text layout. Text is laid out inside the 1024x768 viewport unless a test places the text of an
     // element (and its descendants) elsewhere, as Chrome reported for the measured 0x0 and off-screen titles.
@@ -312,6 +313,26 @@ test("a report input cannot borrow a group outside its popup", async (t) => {
     assert.equal(p.el.isConnected, false);
 });
 
+test("an invalidated popup observer reveals pending dialogs and never clicks the next notice", async (t) => {
+    const f = fixture(t);
+    f.options(true);
+    const closing = "data-cheese-spanner-adblock-popup-closing";
+    const first = f.popup({ close: false });
+    await flush();
+    assert.equal(first.clicks(), 1);
+    assert.equal(first.el.hasAttribute(closing), true);
+    delete f.w.chrome.runtime.id;
+    const next = f.popup();
+    await flush();
+    assert.equal(first.el.hasAttribute(closing), false);
+    assert.equal(next.clicks(), 0);
+    assert.equal(next.el.hasAttribute(closing), false);
+    f.options(true);
+    next.el.dispatchEvent(new f.w.Event("animationend", { bubbles: true }));
+    f.frame();
+    assert.equal(next.clicks(), 0);
+});
+
 test("saved options load before any default-enabled popup action", async (t) => {
     const f = fixture(t, { defaultEnabled: true });
     const p = f.popup();
@@ -410,6 +431,34 @@ for (const [name, hide] of Object.entries(visibilityCycles)) {
         assert.equal(p.clicks(), 2);
     });
 }
+
+test("repeated layout attribute changes search the same subtree once and still handle a nested popup", async (t) => {
+    const f = fixture(t);
+    f.options(true);
+    const root = f.w.document.createElement("main");
+    f.w.document.body.append(root);
+    await flush();
+    const scan = t.mock.method(root, "querySelector");
+    for (let i = 0; i < 100; i++) root.setAttribute("aria-hidden", String(i % 2 === 0));
+    await flush();
+    assert.equal(scan.mock.callCount(), 0);
+    const ad = f.popup();
+    root.append(ad.el);
+    await flush();
+    assert.equal(ad.clicks(), 1);
+});
+
+test("an existing root can become a popup solely by changing its own attributes", async (t) => {
+    const f = fixture(t);
+    const notice = f.popup();
+    notice.el.removeAttribute("role");
+    f.options(true);
+    await flush();
+    assert.equal(notice.clicks(), 0);
+    notice.el.setAttribute("aria-modal", "true");
+    await flush();
+    assert.equal(notice.clicks(), 1);
+});
 
 test("only visible enabled close controls count toward ambiguity", async (t) => {
     const f = fixture(t);

@@ -154,6 +154,224 @@ function wheelOn(dom, target, init) {
     return dispatchTrusted(target, new dom.window.WheelEvent("wheel", { bubbles: true, cancelable: true, ...init }));
 }
 
+test("an old live document releases seek keys, pending restores and controls on extension loss", async (t) => {
+    const f = await openSkipPage(t, {
+        path: "/live/test-channel",
+        sync: { skipKeyboardEnabled: true, skipLivePauseResumeEnabled: true, skipLivePillEnabled: true },
+    });
+    const pill = await waitForSkipPill(f.document);
+    assert.ok(f.document.getElementById("cheese-spanner-live-fast-forward"));
+    f.state.paused = true;
+    f.fire("pause");
+    const clear = t.mock.method(f.dom.window, "clearInterval");
+    delete f.chrome.runtime.id;
+    f.document.body.append(f.document.createElement("section"));
+    await Promise.resolve();
+    assert.equal(pill.isConnected, false);
+    assert.equal(f.document.getElementById("cheese-spanner-live-fast-forward"), null);
+    assert.ok(clear.mock.callCount() > 0);
+    assert.equal(f.keydown(f.document.body, "ArrowLeft").defaultPrevented, false);
+    assert.deepEqual(f.state.writes, []);
+});
+
+test("live skip ignores unrelated buttons and settings but repairs replaced controls without repeated ready writes", async (t) => {
+    const { document, chrome, dom } = await openSkipPage(t, {
+        path: "/live/test-channel",
+        sync: { skipLivePauseResumeEnabled: false },
+    });
+    const ready = "data-cheese-spanner-ready";
+    const fast = "cheese-spanner-live-fast-forward";
+    const controls = document.getElementById("controls");
+    const original = document.getElementById(fast);
+    const log = document.createElement("aside");
+    log.setAttribute("role", "log");
+    document.body.append(log);
+    // Allow the startup check and the visibility transition to settle before measuring.
+    await delay(1200);
+    const writes = [];
+    const observer = new dom.window.MutationObserver((records) => writes.push(...records));
+    observer.observe(original, { attributes: true, attributeFilter: [ready] });
+    t.after(() => observer.disconnect());
+    const queries = [];
+    const queryAll = document.querySelectorAll.bind(document);
+    document.querySelectorAll = (selector) => {
+        if (selector === "video" || selector.includes("bottom-buttons")) queries.push(selector);
+        return queryAll(selector);
+    };
+    for (let i = 0; i < 14; i++) {
+        const row = document.createElement("div");
+        row.innerHTML = "<button type=button>name</button>";
+        log.append(row);
+        await nextTask();
+        row.firstChild.setAttribute("aria-label", "author");
+    }
+    document.body.append(document.createElement("button"));
+    emitSyncChange(chrome, { optionsTheme: { oldValue: "system", newValue: "dark" } });
+    await delay(500); // Includes a full throttle and delayed visibility check.
+    assert.deepEqual(queries, []);
+    assert.equal(writes.length, 0);
+    const play = document.getElementById("play");
+    play.classList.add("updated");
+    await waitForCondition(() => original.classList.contains("updated"));
+    assert.equal(writes.length, 0, "a real change of style does not imply a different live edge");
+    original.remove();
+    document.getElementById("cheese-spanner-skip-pill").remove();
+    await waitForCondition(
+        () => controls.querySelector("#" + fast) && controls.querySelector("#cheese-spanner-skip-pill")
+    );
+    assert.equal(queryAll("#" + fast).length, 1);
+    assert.equal(queryAll("#cheese-spanner-skip-pill").length, 1);
+});
+
+for (const path of ["/live/test-channel", "/video/1"]) {
+    test(`skip controls stay unique when a cloned bar replaces a still-connected hidden bar on ${path}`, async (t) => {
+        const { document, dom, chrome, state } = await openSkipPage(t, {
+            path,
+            sync: { skipSeconds: 5, skipWheelStep: 2, skipLivePauseResumeEnabled: false },
+        });
+        const bar = document.getElementById("controls");
+        const pill = await waitForSkipPill(document);
+        const fastId = "cheese-spanner-live-fast-forward";
+        const copy = bar.cloneNode(true);
+        copy.removeAttribute("id");
+        copy.getBoundingClientRect = bar.getBoundingClientRect;
+        const play = copy.querySelector("#play");
+        play.getBoundingClientRect = document.getElementById("play").getBoundingClientRect;
+        play.classList.add("replacement");
+        bar.hidden = true;
+        bar.getBoundingClientRect = rect(0, 0, 0, 0);
+        bar.after(copy);
+
+        await waitForCondition(() => copy.querySelector(".replacement .bc-value"));
+        assert.ok(bar.isConnected);
+        assert.equal(document.querySelectorAll("#" + pill.id).length, 1);
+        const visiblePill = copy.querySelector("#" + pill.id);
+        visiblePill.focus();
+        dispatchTrusted(visiblePill, new dom.window.KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+        assert.equal(visiblePill.querySelector(".bc-value").textContent, "7");
+        if (path.startsWith("/live/")) {
+            assert.equal(document.querySelectorAll("#" + fastId).length, 1);
+            const fast = copy.querySelector("#" + fastId);
+            assert.equal(fast.previousElementSibling, play);
+            fast.click();
+            assert.deepEqual(state.writes, [state.end]);
+        }
+        emitSyncChange(chrome, { skipControlEnabled: { oldValue: true, newValue: false } });
+        await waitForAsyncCallbacks();
+        assert.equal(document.querySelectorAll("#" + pill.id + ", #" + fastId).length, 0);
+        assert.ok(play.isConnected);
+    });
+}
+
+test("skip cleanup handles copies in the active bar, a hidden bar, and a replacement arriving just before OFF", async (t) => {
+    const { document, chrome } = await openSkipPage(t, { path: "/live/test-channel" });
+    const bar = document.getElementById("controls");
+    const pill = await waitForSkipPill(document);
+    const fast = document.getElementById("cheese-spanner-live-fast-forward");
+    const hidden = bar.cloneNode(true);
+    hidden.hidden = true;
+    bar.after(hidden);
+    bar.append(pill.cloneNode(true), fast.cloneNode(true));
+    const count = () => document.querySelectorAll(`#${pill.id}, #${fast.id}`).length;
+    await waitForCondition(() => count() === 2);
+    assert.ok(bar.contains(pill) && bar.contains(fast));
+
+    const incoming = bar.cloneNode(true);
+    bar.replaceWith(incoming);
+    emitSyncChange(chrome, { skipControlEnabled: { oldValue: true, newValue: false } });
+    await waitForAsyncCallbacks();
+    assert.equal(count(), 0);
+    assert.ok(incoming.querySelector(".pzp-pc__playback-switch"));
+});
+
+test("the VOD time fallback discards a cloned pill and honors a display toggle before remount", async (t) => {
+    const { document, chrome } = await openSkipPage(t, { path: "/video/1" });
+    const bar = document.getElementById("controls");
+    const pill = await waitForSkipPill(document);
+    const time = document.createElement("div");
+    time.className = "pzp-vod-time";
+    time.getBoundingClientRect = rect(60, 318, 140, 35);
+    bar.className = "time-only";
+    bar.append(time);
+    await waitForCondition(() => time.nextElementSibling === pill);
+    const copy = bar.cloneNode(true);
+    const newTime = copy.querySelector(".pzp-vod-time");
+    newTime.getBoundingClientRect = time.getBoundingClientRect;
+    time.getBoundingClientRect = rect(0, 0, 0, 0);
+    bar.after(copy);
+    await waitForCondition(() => newTime.nextElementSibling === pill);
+    assert.equal(document.querySelectorAll("#" + pill.id).length, 1);
+    copy.replaceWith(copy.cloneNode(true));
+    emitSyncChange(chrome, { skipPillEnabled: { oldValue: true, newValue: false } });
+    await waitForAsyncCallbacks();
+    assert.equal(document.querySelectorAll("#" + pill.id).length, 0);
+});
+
+test("live fast-forward follows media availability without chat or resume guard, including player replacement", async (t) => {
+    const { document, dom, state, fire, chrome } = await openSkipPage(t, {
+        path: "/live/test-channel",
+        sync: { skipLivePauseResumeEnabled: false },
+        video: { end: 0 },
+    });
+    const button = () => document.getElementById("cheese-spanner-live-fast-forward");
+    await delay(1200); // No startup checks or mounting mutations should accidentally update availability.
+    assert.ok(button().disabled);
+    state.end = 42;
+    fire("progress");
+    await waitForCondition(() => !button().disabled);
+    state.end = 0;
+    fire("emptied");
+    await waitForCondition(() => button().disabled);
+    const original = document.getElementById("video");
+    const next = original.cloneNode();
+    next.getBoundingClientRect = original.getBoundingClientRect;
+    Object.defineProperty(next, "seekable", { get: () => createTimeRanges([[0, 73]]) });
+    original.replaceWith(next);
+    await waitForCondition(() => !button().disabled);
+    fire("progress");
+    assert.equal(button().dataset.cheeseSpannerReady, "1");
+    document.getElementById("controls").append(document.createElement("button"));
+    await nextTask();
+    emitSyncChange(chrome, { skipControlEnabled: { oldValue: true, newValue: false } });
+    next.dispatchEvent(new dom.window.Event("progress"));
+    await delay(350);
+    assert.equal(button(), null);
+    assert.equal(document.getElementById("cheese-spanner-skip-pill"), null);
+});
+
+test("skip controls recover on an ancestor becoming visible with no replacement nodes", async (t) => {
+    const { document } = await openSkipPage(t, { path: "/live/test-channel" });
+    const wrapper = document.createElement("section");
+    const player = document.getElementById("playerRoot");
+    const controls = document.getElementById("controls");
+    const visibleRect = controls.getBoundingClientRect;
+    controls.getBoundingClientRect = () => (wrapper.hidden ? rect(0, 0, 0, 0)() : visibleRect());
+    player.before(wrapper);
+    wrapper.append(player);
+    wrapper.hidden = true;
+    await waitForCondition(() => !document.getElementById("cheese-spanner-live-fast-forward"));
+    await delay(1200); // Restore after any mount checks, using only the wrapper's hidden attribute.
+    wrapper.hidden = false;
+    await waitForCondition(() => document.getElementById("cheese-spanner-live-fast-forward"));
+    assert.equal(document.querySelectorAll("#cheese-spanner-skip-pill").length, 1);
+});
+
+test("fallback inline skip controls pick up the settled opacity after a native fade", async (t) => {
+    const { document, dom } = await openSkipPage(t, { path: "/live/test-channel" });
+    const play = document.getElementById("play");
+    const nativeStyle = dom.window.getComputedStyle.bind(dom.window);
+    let opacity = "0";
+    dom.window.getComputedStyle = (node) => ({ ...nativeStyle(node), opacity: node === play ? opacity : "1" });
+    play.className = "pzp-pc-playback-switch";
+    const pill = document.getElementById("cheese-spanner-skip-pill");
+    const fast = document.getElementById("cheese-spanner-live-fast-forward");
+    await waitForCondition(() => pill.classList.contains("pzp-pc-playback-switch"));
+    opacity = "1"; // CSS settles without a new attribute mutation.
+    await delay(350);
+    assert.equal(pill.style.opacity, "");
+    assert.equal(fast.style.opacity, "");
+});
+
 test("live and VOD skip pills use the shared Korean player tooltip", async (t) => {
     for (const path of ["/live/test-channel", "/video/1"]) {
         const { document } = await openSkipPage(t, { path, sync: { skipSeconds: 10 } });
