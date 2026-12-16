@@ -171,7 +171,7 @@ async function createCategoryUI(
     if (!bootstrapOptions) window.CheeseSpannerSettings.getOptions = () => {};
     load("shared/data.js");
     load("shared/categoryExclusions.js");
-    if (bootstrapOptions) load("content.js");
+    load("content.js");
     const defaultMetadata = ["a", "b", "c"].map((id, i) => ({
         liveId: i + 1,
         liveTitle: `게임 하나 ${id}`,

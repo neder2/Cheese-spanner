@@ -68,6 +68,8 @@ function setup(
     let currentOnLine = onLine;
     let currentRecording = recording;
     const store = new Map();
+    const runtime = { id: "playback-test" };
+    let deliveries = 0;
     if (initialStorage !== null) store.set(STORAGE_KEY, JSON.stringify(initialStorage));
 
     const RealDate = Date;
@@ -121,11 +123,18 @@ function setup(
     };
 
     let observer = null;
+    vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../content.js"), "utf8"), {
+        window: dom.window,
+        document: dom.window.document,
+        location: dom.window.location,
+        chrome: { runtime },
+    });
     const CheeseSpanner = {
         videoRecorder: {
             isRecording: () => currentRecording,
         },
         utils: {
+            createContextLossGuard: dom.window.CheeseSpanner.utils.createContextLossGuard,
             NATIVE_AD_MEDIA_SELECTOR:
                 '[data-role="imaAdContainerEl"], [data-role="gvAdContainerEl"], #preAdPlayerWrapper, #midAdPlayerWrapper',
             normSpace(value) {
@@ -153,6 +162,7 @@ function setup(
                 let disconnected = false;
                 const mo = new dom.window.MutationObserver((mutations) => {
                     if (disconnected) return;
+                    deliveries++;
                     if (config.shouldSchedule && !config.shouldSchedule(mutations)) return;
                     config.schedule();
                 });
@@ -178,6 +188,7 @@ function setup(
 
     vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../features/playbackErrorReload.js"), "utf8"), {
         Date: FakeDate,
+        chrome: { runtime },
         window: dom.window,
         document: dom.window.document,
         Element: dom.window.Element,
@@ -191,6 +202,10 @@ function setup(
         dom,
         timers,
         store,
+        runtime,
+        get deliveries() {
+            return deliveries;
+        },
         get reloads() {
             return reloads;
         },
@@ -321,6 +336,57 @@ test("self-recovery before 2s cancels reload and unrelated mutations do not dupl
     await flushMutations();
     assert.equal(h.timers.size, 0);
     assert.equal(h.reloads, 0);
+});
+
+test("playback reload releases hidden and unrelated observers and rechecks the current error on return", async (t) => {
+    const h = setup(t, { visibilityState: "hidden" });
+    const player = h.dom.window.document.querySelector(".pzp-pc");
+    player.classList.remove("pzp-pc--error");
+    await flushMutations();
+    assert.equal(h.deliveries, 0);
+    h.setVisibility("visible");
+    assert.equal(h.timers.size, 0);
+    player.classList.add("pzp-pc--error");
+    await flushMutations();
+    assert.equal(h.deliveries, 1);
+    assert.equal(h.timers.size, 1);
+    h.setVisibility("hidden");
+    assert.equal(h.timers.size, 0);
+    player.style.opacity = "0.8";
+    await flushMutations();
+    assert.equal(h.deliveries, 1);
+    h.navigate("/following");
+    h.setVisibility("visible");
+    player.style.opacity = "1";
+    await flushMutations();
+    assert.equal(h.deliveries, 1);
+    assert.equal(h.timers.size, 0);
+    h.navigate("/video/233");
+    h.tick();
+    assert.equal(h.reloads, 1);
+});
+
+test("playback reload stops after invalidation both before a new error and inside the pending timer", async (t) => {
+    const pending = setup(t);
+    delete pending.runtime.id;
+    pending.tick();
+    assert.equal(pending.reloads, 0);
+    assert.equal(pending.store.size, 0);
+    const later = setup(t, { markup: errorMarkup({ errorClass: false }) });
+    delete later.runtime.id;
+    const player = later.dom.window.document.querySelector(".pzp-pc");
+    player.classList.add("pzp-pc--error");
+    await flushMutations();
+    assert.equal(later.timers.size, 0);
+    const deliveries = later.deliveries;
+    later.runtime.id = "playback-test";
+    later.setVisibility("visible");
+    later.navigate("/video/456");
+    player.style.opacity = "0.9";
+    await flushMutations();
+    assert.equal(later.deliveries, deliveries);
+    assert.equal(later.timers.size, 0);
+    assert.equal(later.reloads, 0);
 });
 
 test("caps reloads at 3 per route within 2 minutes and resets after the window expires", (t) => {

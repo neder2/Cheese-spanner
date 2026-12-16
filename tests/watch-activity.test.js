@@ -167,6 +167,29 @@ test("global transcript limit preserves totals and deletion barriers prevent res
     assert.equal(Object.keys(cleared.history.entries).length, 0);
 });
 
+test("a recent chat saving at capacity also persists the other broadcast's eviction without mutating the base", () => {
+    let base = {};
+    for (let index = 0; index < 6; index++) {
+        const rows = Array.from({ length: 500 }, (_, i) => activity(i + index * 500));
+        base = store.applyMutation(base, snapshot(rows, `live:${index}`), NOW).history;
+    }
+    const before = structuredClone(base);
+    const operation = { ...snapshot([activity(3000)], "live:new"), kind: "appendActivities" };
+    const outcome = store.applySessionUpdate(base, operation, NOW + 1);
+    assert.deepEqual(Object.keys(outcome.updated).sort(), ["live:0", "live:new"]);
+    assert.equal(outcome.updated["live:0"].activities.length, 499);
+    assert.equal(outcome.updated["live:0"].activityCutoffAt, activity(0).at);
+    assert.equal(outcome.updated["live:0"].activityDaily[DAY].chatCount, 500);
+    assert.deepEqual(structuredClone(base), before);
+    assert.deepEqual(outcome.history, store.applyMutation(base, operation, NOW + 1).history);
+    const plan = store.getSessionStoragePlan({ base }, outcome);
+    assert.equal(plan.base.entries["live:0"], undefined);
+    assert.equal(plan.recent.entries["live:0"].activities.length, 499);
+    assert.ok(!JSON.stringify(plan).includes(activity(0).id), "the expired message is absent from both keys");
+    const history = globalThis.CheeseSpanner.utils.watchHistoryStorage.combine(plan.base, plan.recent);
+    assert.deepEqual(history, outcome.history);
+});
+
 function message(overrides = {}) {
     return {
         user: "viewer",
@@ -1555,6 +1578,8 @@ test("an open history page reflects activity immediately and ignores an older pe
     assert.match(document.querySelector(".history-item-time").textContent, /활동만 기록/);
     document.querySelector(".history-entry-detail").click();
     document.querySelector(".history-entry-delete").click();
+    await waitForCondition(() => pending.length === 3, { timeoutMs: 500 });
+    pending[2]({ [store.STORAGE_KEY]: {} });
     await waitForCondition(() => document.querySelector(".history-item") === null);
     document.getElementById("activityViewTab").click();
     assert.match(document.getElementById("activitySummary").textContent, /내 채팅 0개/);

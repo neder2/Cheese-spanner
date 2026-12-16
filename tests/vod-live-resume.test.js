@@ -95,6 +95,13 @@ function makeHistoryEntry({
     };
 }
 
+function projectReplayHistory(row, cutoffMs = row.lastWatchedAt) {
+    const projected = { ...row, vodCutoff: { cutoffMs, hasExactRanges: true } };
+    delete projected.sessionDetails;
+    delete projected.watchedSeconds;
+    return projected;
+}
+
 function makeReplayDetail({
     videoNo = "1001",
     channelId = CHANNEL_ID,
@@ -133,6 +140,7 @@ async function createRuntimeFixture({
     withBroadcastClock = false,
     withChapterControls = false,
     fetchDetail = null,
+    onCompute = null,
 } = {}) {
     const chrome = createFakeChrome({
         local: {
@@ -227,6 +235,16 @@ async function createRuntimeFixture({
     evalRepoScript(dom, "shared", "vodTimeline.js");
     evalRepoScript(dom, "shared", "vodLiveResumeModel.js");
     evalRepoScript(dom, "shared", "vodDetailStore.js");
+    if (onCompute) {
+        const model = dom.window.CheeseSpanner.vodLiveResumeModel;
+        dom.window.CheeseSpanner.vodLiveResumeModel = {
+            ...model,
+            computeLiveResumePin(options) {
+                onCompute(options);
+                return model.computeLiveResumePin(options);
+            },
+        };
+    }
     if (withBroadcastClock) evalRepoScript(dom, "features", "vodBroadcastClock.js");
     evalRepoScript(dom, "features", "vodLiveResume.js");
 
@@ -397,6 +415,332 @@ test("vodLiveResumeModel rejects uploads, restarts, early exits, completed broad
     assert.ok(legacyPin);
     assert.equal(legacyPin.cutoffSeconds, 2400);
     assert.equal(legacyPin.hasExactRanges, false);
+});
+
+test("pin matching never opens the sessions of an unrelated channel or broadcast", (t) => {
+    const model = loadModel(t);
+    let unrelatedReads = 0;
+    const unrelated = [{ channelId: "different-channel" }, { liveId: "9002" }].map((fields) => {
+        const row = makeHistoryEntry(fields);
+        Object.defineProperty(row, "sessionDetails", {
+            get() {
+                unrelatedReads++;
+                return [];
+            },
+        });
+        return row;
+    });
+    const pin = model.computeLiveResumePin({
+        videoNo: "1001",
+        detail: makeReplayDetail({ liveId: "9001" }),
+        startInfo: { originalStartMs: OPEN_MS, segmentStartMs: OPEN_MS },
+        rawHistory: { entries: [...unrelated, makeHistoryEntry()] },
+    });
+    assert.equal(pin.cutoffSeconds, 3600);
+    assert.equal(unrelatedReads, 0);
+});
+
+for (const hasMatch of [true, false]) {
+    test(`timeupdates reuse the last pin decision including a miss (match=${hasMatch})`, async () => {
+        let computations = 0;
+        const f = await createRuntimeFixture({
+            watchHistory: hasMatch ? [makeHistoryEntry()] : [],
+            onCompute: () => computations++,
+        });
+        const fire = (type) => f.video.dispatchEvent(new f.dom.window.Event(type));
+        await waitForCondition(() => computations > 0);
+        for (let i = 0; i < 3; i++) {
+            f.setPosition(i * 60);
+            fire("timeupdate");
+            await new Promise((resolve) => setTimeout(resolve, 150));
+        }
+        assert.equal(computations, 1);
+        assert.equal(Boolean(f.document.getElementById(PIN_ID)), hasMatch);
+        f.setDuration(14399);
+        fire("durationchange");
+        await waitForCondition(() => computations === 2);
+        assert.equal(f.seekWrites.length, 0);
+    });
+}
+
+test("a late detail cannot restore a deleted pin and the two replay consumers share a database revision", async () => {
+    let finish;
+    const detail = new Promise((resolve) => {
+        finish = resolve;
+    });
+    let runs = 0;
+    const f = await createRuntimeFixture({
+        withBroadcastClock: true,
+        fetchDetail: () => detail,
+        onCompute: () => runs++,
+    });
+    const { vodDetailStore, utils } = f.dom.window.CheeseSpanner;
+    const { key, database } = utils.watchHistoryStorage;
+    await vodDetailStore.getWatchHistorySnapshot();
+    const queries = [];
+    const replies = [
+        { updatedAt: 20, entries: {} },
+        { updatedAt: 21, partial: true, entries: { "live:9001": makeHistoryEntry() } },
+    ];
+    f.chrome.runtime.sendMessage = (message, callback) => {
+        queries.push(message.since);
+        queueMicrotask(() => callback({ ok: true, history: replies.shift() }));
+    };
+    function notify(updatedAt) {
+        const newValue = { database, updatedAt };
+        f.chrome.testState.local[key] = newValue;
+        for (const listener of f.chrome.testState.storageChangeListeners) listener({ [key]: { newValue } }, "local");
+    }
+    notify(20);
+    await vodDetailStore.getWatchHistorySnapshot();
+    finish(makeReplayDetail());
+    await waitForCondition(() => runs > 0);
+    assert.equal(f.document.getElementById(PIN_ID), null);
+    notify(21);
+    await waitForCondition(() => Boolean(f.document.getElementById(PIN_ID)));
+    assert.deepEqual(queries, [0, 20]);
+    assert.equal(f.seekWrites.length, 0);
+});
+
+test("a replay already open during migration switches once from raw sessions to worker cutoffs", async () => {
+    const row = makeHistoryEntry();
+    const key = "betterChzzkLiveWatchHistory";
+    const f = await createRuntimeFixture({
+        syncOptions: { vodLiveResumeEnabled: false },
+        extraLocal: { [key]: { updatedAt: 10, entries: { [row.id]: row } } },
+    });
+    const { vodDetailStore, utils, vodLiveResumeModel } = f.dom.window.CheeseSpanner;
+    const original = await vodDetailStore.getWatchHistorySnapshot(CHANNEL_ID);
+    const last = (state) => vodLiveResumeModel.extractHistoryEntries(state)[0]?.cutoffMs;
+    assert.equal(last(original), row.lastWatchedAt);
+    const queries = [];
+    let version = 10;
+    f.chrome.runtime.sendMessage = (message, respond) => {
+        queries.push(message.since);
+        const stored = projectReplayHistory(row, row.lastWatchedAt + 1000 * (version - 10));
+        const history = { view: "vod", updatedAt: version, partial: message.since > 0, entries: { [row.id]: stored } };
+        queueMicrotask(() => respond({ ok: true, history }));
+    };
+    for (version = 10; version <= 12; version++) {
+        const oldValue = f.chrome.testState.local[key];
+        const newValue = { database: utils.watchHistoryStorage.database, updatedAt: version };
+        f.chrome.testState.local[key] = newValue;
+        for (const listener of f.chrome.testState.storageChangeListeners)
+            listener({ [key]: { oldValue, newValue } }, "local");
+        const state = await vodDetailStore.getWatchHistorySnapshot(CHANNEL_ID);
+        assert.equal(last(state), row.lastWatchedAt + 1000 * (version - 10));
+        if (version > 10) assert.equal(state.entries[row.id].sessionDetails, undefined);
+    }
+    assert.equal(queries[0], 0);
+    assert.equal(queries.at(-1), 11);
+    assert.equal(queries.filter((since) => since === 0).length, 1);
+});
+
+test("a replay checks for a missed deletion once on return and keeps the same pin if unchanged", async () => {
+    const load = Promise.withResolvers();
+    const key = "betterChzzkLiveWatchHistory";
+    const marker = { database: "cheese-spanner:watch-history:v1", updatedAt: 20 };
+    let computes = 0;
+    const f = await createRuntimeFixture({
+        withBroadcastClock: true,
+        extraLocal: { [key]: marker },
+        fetchDetail: () => load.promise,
+        onCompute: () => computes++,
+    });
+    const { window } = f.dom;
+    const row = makeHistoryEntry();
+    const queries = [];
+    const responses = [
+        { updatedAt: 20, entries: { [row.id]: projectReplayHistory(row) } },
+        { updatedAt: 20, partial: true, entries: {} },
+        { updatedAt: 21, partial: true, entries: { [row.id]: null } },
+    ];
+    f.chrome.runtime.sendMessage = (message, respond) => {
+        queries.push([message.view, message.channelId, message.since]);
+        const history = { view: "vod", ...responses.shift() };
+        queueMicrotask(() => respond({ ok: true, history }));
+    };
+    const visibility = (hidden) => {
+        Object.defineProperty(f.document, "hidden", { configurable: true, value: hidden });
+        f.document.dispatchEvent(new window.Event("visibilitychange"));
+    };
+    load.resolve(makeReplayDetail());
+    const pin = () => f.document.getElementById(PIN_ID);
+    await waitForCondition(pin);
+    const before = pin();
+    const initialComputes = computes;
+    visibility(true);
+    await waitForAsyncCallbacks();
+    assert.equal(queries.length, 1);
+    visibility(false);
+    await waitForAsyncCallbacks();
+    assert.equal(queries.length, 2);
+    assert.equal(pin(), before);
+    assert.equal(computes, initialComputes);
+
+    window.dispatchEvent(new window.PageTransitionEvent("pagehide", { persisted: true }));
+    visibility(true);
+    visibility(false);
+    window.dispatchEvent(new window.PageTransitionEvent("pageshow", { persisted: true }));
+    await waitForCondition(() => !pin());
+    assert.deepEqual(queries, [
+        ["vod", CHANNEL_ID, 0],
+        ["vod", CHANNEL_ID, 20],
+        ["vod", CHANNEL_ID, 20],
+    ]);
+    assert.equal(f.seekWrites.length, 0);
+});
+
+test("a replay can recover before an old read returns and a delayed snapshot cannot bring back its pin", async () => {
+    const load = Promise.withResolvers();
+    const key = "betterChzzkLiveWatchHistory";
+    const marker = (updatedAt) => ({ database: "cheese-spanner:watch-history:v1", updatedAt });
+    const f = await createRuntimeFixture({
+        withBroadcastClock: true,
+        extraLocal: { [key]: marker(20) },
+        fetchDetail: () => load.promise,
+    });
+    const { window } = f.dom;
+    const requests = [];
+    f.chrome.runtime.sendMessage = (message, respond) => requests.push({ message, respond });
+    const row = makeHistoryEntry();
+    const send = (request, updatedAt, value) => {
+        const partial = request.message.since > 0;
+        request.respond({ ok: true, history: { view: "vod", updatedAt, partial, entries: { [row.id]: value } } });
+    };
+    load.resolve(makeReplayDetail());
+    const pin = () => f.document.getElementById(PIN_ID);
+    await waitForCondition(() => requests.length === 1);
+    send(requests.shift(), 20, projectReplayHistory(row));
+    await waitForCondition(pin);
+    for (const listener of f.chrome.testState.storageChangeListeners)
+        listener({ [key]: { newValue: marker(21) } }, "local");
+    await waitForCondition(() => requests.length === 1);
+    const stale = requests.shift();
+    window.dispatchEvent(new window.PageTransitionEvent("pagehide", { persisted: true }));
+    window.dispatchEvent(new window.PageTransitionEvent("pageshow", { persisted: true }));
+    await waitForCondition(() => requests.length === 1);
+    const latest = requests.shift();
+    assert.equal(latest.message.since, 20);
+    for (const listener of f.chrome.testState.storageChangeListeners)
+        listener({ [key]: { newValue: marker(22) } }, "local");
+    await waitForAsyncCallbacks();
+    assert.equal(requests.length, 0, "the reissued notice should share the pending return read");
+    send(latest, 22, null);
+    await waitForCondition(() => !pin());
+    send(stale, 21, projectReplayHistory(row));
+    await waitForAsyncCallbacks();
+    assert.equal(pin(), null);
+    assert.equal(requests.length, 0);
+    assert.equal(f.seekWrites.length, 0);
+});
+
+test("a replay shares a channel-scoped read, skips unrelated revisions and refreshes a matching deletion", async () => {
+    const load = Promise.withResolvers();
+    let computes = 0;
+    const key = "betterChzzkLiveWatchHistory";
+    const marker = (updatedAt) => ({ database: "cheese-spanner:watch-history:v1", updatedAt });
+    const f = await createRuntimeFixture({
+        withBroadcastClock: true,
+        extraLocal: { [key]: marker(20) },
+        fetchDetail: () => load.promise,
+        onCompute: () => computes++,
+    });
+    const queries = [];
+    const row = makeHistoryEntry();
+    const projected = projectReplayHistory(row);
+    const responses = [
+        { view: "vod", updatedAt: 20, entries: { [row.id]: projected } },
+        { view: "vod", updatedAt: 21, partial: true, entries: { "live:other": null } },
+        { view: "vod", updatedAt: 22, partial: true, entries: { [row.id]: null } },
+    ];
+    f.chrome.runtime.sendMessage = (message, respond) => {
+        queries.push([message.view, message.channelId, message.since]);
+        const history = responses.shift();
+        queueMicrotask(() => respond({ ok: true, history }));
+    };
+    function notify(updatedAt) {
+        const newValue = marker(updatedAt);
+        f.chrome.testState.local[key] = newValue;
+        for (const listener of f.chrome.testState.storageChangeListeners) listener({ [key]: { newValue } }, "local");
+    }
+    load.resolve(makeReplayDetail());
+    await waitForCondition(() => Boolean(f.document.getElementById(PIN_ID)));
+    const initialComputes = computes;
+    assert.deepEqual(queries, [["vod", CHANNEL_ID, 0]]);
+    notify(21);
+    const current = await f.dom.window.CheeseSpanner.vodDetailStore.getWatchHistorySnapshot();
+    assert.equal(current.updatedAt, 21);
+    await waitForAsyncCallbacks();
+    assert.equal(computes, initialComputes);
+    assert.ok(f.document.getElementById(PIN_ID));
+    notify(22);
+    await waitForCondition(() => !f.document.getElementById(PIN_ID));
+    assert.deepEqual(queries, [
+        ["vod", CHANNEL_ID, 0],
+        ["vod", CHANNEL_ID, 20],
+        ["vod", CHANNEL_ID, 21],
+    ]);
+    assert.equal(f.seekWrites.length, 0);
+});
+
+test("a delayed replay lookup cannot replace a new channel's results or reuse its cursor", async () => {
+    const f = await createRuntimeFixture({ syncOptions: { vodLiveResumeEnabled: false } });
+    const { vodDetailStore, utils } = f.dom.window.CheeseSpanner;
+    const { key, database } = utils.watchHistoryStorage;
+    f.chrome.testState.local[key] = { database, updatedAt: 10 };
+    const requests = [];
+    f.chrome.runtime.sendMessage = (message, reply) => requests.push({ message, reply });
+    const first = vodDetailStore.getWatchHistorySnapshot(CHANNEL_ID);
+    await waitForCondition(() => requests.length === 1);
+    const other = "b".repeat(32);
+    const second = vodDetailStore.getWatchHistorySnapshot(other);
+    await waitForCondition(() => requests.length === 2);
+    requests[1].reply({ ok: true, history: { updatedAt: 10, entries: {} } });
+    const current = await second;
+    requests[0].reply({ ok: true, history: { updatedAt: 9, entries: { "live:9001": makeHistoryEntry() } } });
+    assert.equal(await first, null);
+    assert.equal(await vodDetailStore.getWatchHistorySnapshot(other), current);
+    const back = vodDetailStore.getWatchHistorySnapshot(CHANNEL_ID);
+    await waitForCondition(() => requests.length === 3);
+    assert.deepEqual(
+        requests.map(({ message }) => [message.channelId, message.since]),
+        [
+            [CHANNEL_ID, 0],
+            [other, 0],
+            [CHANNEL_ID, 0],
+        ]
+    );
+    requests[2].reply({ ok: true, history: { updatedAt: 11, entries: { "live:9001": makeHistoryEntry() } } });
+    assert.equal((await back).updatedAt, 11);
+});
+
+test("both replay consumers see a recent cutoff change without another full history read or a seek", async (t) => {
+    const initial = makeHistoryEntry();
+    const f = await createRuntimeFixture({
+        withBroadcastClock: true,
+        extraLocal: { betterChzzkLiveWatchHistory: { updatedAt: 10, entries: { [initial.id]: initial } } },
+    });
+    t.after(() => f.dom.window.close());
+    await waitForCondition(() => Boolean(f.document.getElementById(PIN_ID)));
+    const { vodDetailStore, utils } = f.dom.window.CheeseSpanner;
+    const { key, recentKey } = utils.watchHistoryStorage;
+    const get = f.chrome.storage.local.get.bind(f.chrome.storage.local);
+    let reads = 0;
+    f.chrome.storage.local.get = (keys, callback) => {
+        if ([keys].flat().includes(key)) reads++;
+        get(keys, callback);
+    };
+    const finished = makeHistoryEntry({ cutoffOffsetSec: 14395 });
+    const recent = { baseUpdatedAt: 10, updatedAt: 11, entries: { [initial.id]: finished } };
+    f.chrome.testState.local[recentKey] = recent;
+    for (const listener of f.chrome.testState.storageChangeListeners)
+        listener({ [recentKey]: { newValue: recent } }, "local");
+    await waitForCondition(() => !f.document.getElementById(PIN_ID));
+    const snapshot = await vodDetailStore.getWatchHistorySnapshot();
+    assert.equal(snapshot.entries[initial.id].lastWatchedAt, finished.lastWatchedAt);
+    assert.equal(f.seekWrites.length, 0);
+    assert.equal(reads, 0);
 });
 
 test("vodLiveResume renders pin before slider, preserves chapter sibling, seeks on trusted click, and removes pin", async () => {

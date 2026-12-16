@@ -9,7 +9,7 @@
  *   - 원본 서버 시각이 없거나 잘못된 행에는 현재 시각을 대신 붙이지 않는다.
  * 의존: CheeseSpannerSettings.normalizeOptions, CheeseSpanner.utils(bindFeatureOptions, createMutationObserverSync,
  *   injectStyleOnce, isLiveRoute, isVodRoute, startPageChangeDetection).
- * 옵션 키: chatTimestampEnabled, vodChatTimestampEnabled(각 기본값 false).
+ * 옵션 키: chatTimestampEnabled, vodChatTimestampEnabled, chatToolsModeratorBoxEnabled(각 기본값 false).
  * 통신: cheese-spanner:chat-timestamp-source-request/page-ready 이벤트와 data-bcmt-source-time DOM 속성.
  * DOM 마커: data-bcmt-time(표시용 HH:MM), data-bcmt-source-time(검증된 원본 millisecond epoch).
  */
@@ -22,6 +22,7 @@
     const { normalizeOptions } = CheeseSpannerSettings;
     const {
         bindFeatureOptions,
+        createContextLossGuard,
         createMutationObserverSync,
         injectStyleOnce,
         isLiveRoute,
@@ -65,6 +66,10 @@
     let observer = null;
     let installPending = false;
     let removePageChangeDetection = null;
+    const stopIfContextLost = createContextLossGuard(() => {
+        window.removeEventListener(PAGE_READY_EVENT, handlePageReady);
+        teardownRuntime();
+    });
 
     function normalizeSourceTime(rawValue) {
         if (!/^\d{13}$/.test(rawValue || "")) return null;
@@ -87,6 +92,8 @@
     }
 
     function getChatLogSelector() {
+        // 라이브 모아보기는 화면에서 사라진 행도 서버 작성 시각과 함께 보관한다.
+        if (document.hidden && !(isLiveRoute() && featureOptions.chatToolsModeratorBoxEnabled)) return "";
         if (isLiveRoute() && featureOptions.chatTimestampEnabled) return LIVE_CHAT_LOG_SELECTOR;
         if (isVodRoute() && featureOptions.vodChatTimestampEnabled) return VOD_CHAT_LOG_SELECTOR;
         return "";
@@ -146,6 +153,7 @@
     }
 
     function syncChatLog(chatLog) {
+        if (stopIfContextLost()) return;
         if (!(chatLog instanceof Element)) return;
         const containers = new Set();
         collectMessageContainers(chatLog, chatLog, containers);
@@ -153,6 +161,7 @@
     }
 
     function handleChatMutations(mutations, chatLog) {
+        if (stopIfContextLost()) return;
         const containers = new Set();
         for (const mutation of mutations) {
             if (mutation.type === "attributes") {
@@ -215,12 +224,19 @@
     }
 
     function restartRuntime() {
+        if (stopIfContextLost()) return;
         stopObserver();
         clearTimestampMarkers();
         if (isEnabled()) startObserver();
     }
 
+    function handleVisibilityChange() {
+        if (stopIfContextLost() || Boolean(observer) === Boolean(getChatLogSelector())) return;
+        restartRuntime();
+    }
+
     function installRuntime() {
+        if (stopIfContextLost()) return;
         if (!isEnabled() || removePageChangeDetection) return;
         if (!document.documentElement) {
             if (!installPending) {
@@ -233,6 +249,7 @@
         installPending = false;
         root.utils.ensureUiTheme?.();
         injectStyleOnce(STYLE_ID, STYLE_TEXT);
+        document.addEventListener("visibilitychange", handleVisibilityChange);
         startObserver();
         if (!removePageChangeDetection) {
             removePageChangeDetection = startPageChangeDetection(restartRuntime);
@@ -241,6 +258,7 @@
 
     function teardownRuntime() {
         document.removeEventListener("DOMContentLoaded", installRuntime);
+        document.removeEventListener("visibilitychange", handleVisibilityChange);
         installPending = false;
         stopObserver();
         removePageChangeDetection?.();
@@ -258,9 +276,10 @@
         else if (previousSelector !== getChatLogSelector()) restartRuntime();
     }
 
-    window.addEventListener(PAGE_READY_EVENT, () => {
+    function handlePageReady() {
         if (isEnabled()) restartRuntime();
-    });
+    }
+    window.addEventListener(PAGE_READY_EVENT, handlePageReady);
     root.chatTimestamp = { formatMessageTime, teardownRuntime };
     bindFeatureOptions(applyOptions);
 })();

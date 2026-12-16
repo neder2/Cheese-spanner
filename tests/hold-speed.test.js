@@ -295,6 +295,25 @@ test("left-button holds share the Space option and restore speed without togglin
     }
 });
 
+test("pressing a chat message skips the document-wide main video search", (t) => {
+    const fixture = createFixture();
+    t.after(() => fixture.dom.window.close());
+    const chat = fixture.document.createElement("div");
+    chat.innerHTML = "<span>일반 채팅</span>";
+    fixture.document.body.append(chat);
+    const scan = t.mock.method(fixture.document, "querySelectorAll");
+    dispatchPointer(fixture, "pointerdown", { target: chat });
+    assert.equal(
+        scan.mock.calls.some((call) => call.arguments[0] === "video"),
+        false
+    );
+    dispatchPointer(fixture, "pointerdown", { target: fixture.video.parentElement });
+    assert.equal(
+        scan.mock.calls.some((call) => call.arguments[0] === "video"),
+        true
+    );
+});
+
 test("short left clicks and double clicks keep native behavior on the video and its wrapper", (t) => {
     const fixture = createFixture();
     t.after(() => fixture.dom.window.close());

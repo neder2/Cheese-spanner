@@ -423,7 +423,7 @@
         });
         for (const type of ["click", "pointerdown", "mousedown"])
             panel.addEventListener(type, (click) => click.stopPropagation());
-        s.removeStorage = startStorageChangeListener((changes, area) => storageChanged(s, changes, area));
+        s.removeStorage = startStorageChangeListener((changes, area) => storageChanged(s, changes, area), "sync");
         controls(s);
         position(s);
         if (typeof ResizeObserver === "function") {

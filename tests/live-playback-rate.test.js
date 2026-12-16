@@ -283,8 +283,12 @@ test("unwritable or disposed native config fails without leaving listeners or a 
 test("isolated bridge waits for settings, publishes changes, and does not repeat identical state", (t) => {
     const f = setup(t, { enabled: false });
     let apply, ready;
+    f.w.chrome = { runtime: { id: "test-extension" } };
+    f.w.eval(read("content.js"));
+    const checkContext = f.w.CheeseSpanner.utils.createContextLossGuard(() => {});
     f.w.CheeseSpanner = {
         utils: {
+            createContextLossGuard: f.w.CheeseSpanner.utils.createContextLossGuard,
             bindFeatureOptions: (fn) => {
                 apply = fn;
             },
@@ -305,5 +309,14 @@ test("isolated bridge waits for settings, publishes changes, and does not repeat
     assert.equal(events, 1);
     apply({ livePlaybackRateLockEnabled: false });
     assert.equal(events, 2);
+    assert.equal(f.active.listeners.size, 0);
+    apply({ livePlaybackRateLockEnabled: true });
+    assert.equal(f.active.listeners.size, 1);
+    delete f.w.chrome.runtime.id;
+    assert.equal(checkContext(), true);
+    assert.equal(f.active.listeners.size, 0);
+    assert.equal(f.active.hls.config[RATE], 1.03);
+    apply({ livePlaybackRateLockEnabled: true });
+    ready();
     assert.equal(f.active.listeners.size, 0);
 });

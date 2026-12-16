@@ -12,7 +12,7 @@
         normalizeChannels,
         parseSnapshot,
     } = globalThis.CheeseSpannerLiveStart;
-    const { storageGet, storageSet, fetchJson } = CheeseSpanner.utils;
+    const { storageGet, storageSet, fetchJson, startStorageChangeListener } = CheeseSpanner.utils;
     const { normalizeOptions, withOptionsStorageLock } = CheeseSpannerSettings;
     const OPTION_KEYS = ["liveStartNotificationsEnabled", "liveStartAutoOpenEnabled"];
     const ALARM = "betterchzzk:live-start";
@@ -442,36 +442,28 @@
             })
             .catch(() => {});
     });
-    chrome.storage.onChanged.addListener((changes, area) => {
-        if (area === "sync") {
-            for (const [key, action] of [
-                ["liveStartNotificationsEnabled", "notify"],
-                ["liveStartAutoOpenEnabled", "autoOpen"],
-            ]) {
-                if (Object.hasOwn(changes, key)) resetActions.add(action);
+    startStorageChangeListener((changes) => {
+        if (Object.hasOwn(changes, "liveStartNotificationsEnabled")) resetActions.add("notify");
+        if (Object.hasOwn(changes, "liveStartAutoOpenEnabled")) resetActions.add("autoOpen");
+        if (OPTION_KEYS.some((key) => Object.hasOwn(changes, key))) refresh();
+    }, "sync");
+    startStorageChangeListener((changes) => {
+        if (!Object.hasOwn(changes, CHANNELS_KEY)) return;
+        const change = changes[CHANNELS_KEY];
+        const previous = new Map(normalizeChannels(change.oldValue).map((channel) => [channel.channelId, channel]));
+        for (const channel of normalizeChannels(change.newValue)) {
+            for (const action of ["notify", "autoOpen"]) {
+                if (previous.get(channel.channelId)?.[action] !== channel[action])
+                    resetRules.add(`${channel.channelId}:${action}`);
             }
+            previous.delete(channel.channelId);
         }
-        if (area === "local" && Object.hasOwn(changes, CHANNELS_KEY)) {
-            const change = changes[CHANNELS_KEY];
-            const previous = new Map(normalizeChannels(change.oldValue).map((channel) => [channel.channelId, channel]));
-            for (const channel of normalizeChannels(change.newValue)) {
-                for (const action of ["notify", "autoOpen"]) {
-                    if (previous.get(channel.channelId)?.[action] !== channel[action])
-                        resetRules.add(`${channel.channelId}:${action}`);
-                }
-                previous.delete(channel.channelId);
-            }
-            // Removed channels also cancel effects that an in-flight check has not run yet.
-            for (const channelId of previous.keys()) {
-                for (const action of ["notify", "autoOpen"]) resetRules.add(`${channelId}:${action}`);
-            }
+        // Removed channels also cancel effects that an in-flight check has not run yet.
+        for (const channelId of previous.keys()) {
+            for (const action of ["notify", "autoOpen"]) resetRules.add(`${channelId}:${action}`);
         }
-        if (
-            (area === "sync" && OPTION_KEYS.some((key) => Object.hasOwn(changes, key))) ||
-            (area === "local" && Object.hasOwn(changes, CHANNELS_KEY))
-        )
-            refresh();
-    });
+        refresh();
+    }, "local");
     const changesApiAccess = (change) =>
         Boolean(change.origins?.some((origin) => API_HOST_PERMISSION.origins.includes(origin)));
     chrome.permissions.onAdded?.addListener((change) => {

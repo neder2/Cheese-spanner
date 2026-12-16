@@ -8,6 +8,7 @@
     }
     const {
         bindFeatureOptions,
+        createContextLossGuard,
         createMutationObserverSync,
         getMainVideoElement,
         getPlayerRoot,
@@ -15,6 +16,7 @@
         isLiveAdBreakActive,
         startPageChangeDetection,
         mutationMatchesSelector,
+        playerMutations,
         injectStyleOnce,
         fetchJson,
         NATIVE_AD_MEDIA_SELECTOR,
@@ -59,6 +61,13 @@
         "invalid-rate": "배속 확인 불가",
     };
     let enabled = false;
+    const stopIfContextLost = createContextLossGuard(() => {
+        enabled = false;
+        window.removeEventListener("pagehide", pageHide);
+        window.removeEventListener("pageshow", pageShow);
+        document.removeEventListener(AUXILIARY, onAuxiliaryChange);
+        stopRuntime();
+    });
     let preferredQuality = null;
     let suspended = false;
     let observer = null;
@@ -193,6 +202,7 @@
     }
 
     function onSettingsItemClick(event) {
+        if (stopIfContextLost()) return;
         event.stopPropagation();
         if (
             !enabled ||
@@ -334,7 +344,7 @@
                 `https://api.chzzk.naver.com/service/v3/channels/${encodeURIComponent(channel)}/live-detail`,
                 { signal: controller.signal }
             );
-            if (controller.signal.aborted || request !== controller || !panel) return;
+            if (stopIfContextLost() || controller.signal.aborted || request !== controller || !panel) return;
             if (video !== target || target.currentSrc !== source || location.pathname !== route || document.hidden) {
                 metadataNeeded = true;
                 return;
@@ -503,7 +513,7 @@
     }
 
     function collect(type = null) {
-        if (!panel || document.hidden) return;
+        if (!panel || stopIfContextLost() || document.hidden) return;
         if (livePanel) {
             const input = snapshot(!type);
             if (!panel || !model || panelRoute !== location.pathname) return;
@@ -726,7 +736,7 @@
     }
 
     function startSampling() {
-        if (!panel || document.hidden || timer) return;
+        if (stopIfContextLost() || !panel || document.hidden || timer) return;
         collect();
         void loadMetadata();
         timer = setInterval(collect, 1000);
@@ -963,6 +973,7 @@
     }
 
     function sync() {
+        if (stopIfContextLost()) return;
         if (!enabled || suspended || !isPlaybackRoute()) {
             unmount();
             return;
@@ -1031,7 +1042,7 @@
     }
 
     function startRuntime() {
-        if (observer || suspended) return;
+        if (observer || suspended || stopIfContextLost()) return;
         // Colors, radii, shadow and Pretendard come from shared/uiTheme.js (--bct-*), which follows CHZZK's root theme.
         CheeseSpanner.utils.ensureUiTheme?.();
         injectStyleOnce(
@@ -1063,12 +1074,14 @@
         observer = createMutationObserverSync({
             onBodyReady: sync,
             onMutations(mutations) {
-                if (!isPlaybackRoute()) return;
+                if (stopIfContextLost() || !isPlaybackRoute()) return;
                 if (
                     (video && !video.isConnected) ||
                     (panel && !panel.isConnected) ||
                     (settingsItem && !settingsItem.isConnected) ||
-                    mutations.some((mutation) => mutationMatchesSelector(mutation, "video, .pzp-pc, .pzp-pc__settings"))
+                    playerMutations(mutations).some((mutation) =>
+                        mutationMatchesSelector(mutation, "video, .pzp-pc, .pzp-pc__settings")
+                    )
                 )
                     sync();
             },
@@ -1087,6 +1100,7 @@
     }
 
     bindFeatureOptions((options) => {
+        if (stopIfContextLost()) return;
         enabled = options.streamInfoEnabled !== false && (!auxiliary || options.vodMultiviewEnabled === true);
         preferredQuality = options.autoQualityEnabled === true ? options.autoQualityPreferred : null;
         window.removeEventListener("pagehide", pageHide);
@@ -1097,15 +1111,15 @@
             startRuntime();
         } else stopRuntime();
     });
-    if (auxiliary) document.addEventListener(AUXILIARY, sync);
-    else {
-        const installed = new Set();
-        document.addEventListener(AUXILIARY, () => {
-            for (const { index } of CheeseSpanner.vodMultiview?.getAuxiliaries() || []) {
-                if (installed.has(index)) continue;
-                installed.add(index);
-                install(index);
-            }
-        });
+    const installed = new Set();
+    function onAuxiliaryChange() {
+        if (stopIfContextLost()) return;
+        if (auxiliary) return sync();
+        for (const { index } of CheeseSpanner.vodMultiview?.getAuxiliaries() || []) {
+            if (installed.has(index)) continue;
+            installed.add(index);
+            install(index);
+        }
     }
+    document.addEventListener(AUXILIARY, onAuxiliaryChange);
 })();

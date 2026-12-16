@@ -99,6 +99,36 @@ function fixture(
     };
 }
 
+for (const trigger of ["chat", "draft"]) {
+    test(`chat input restores the native field on context loss during ${trigger} changes and cannot restart`, async (t) => {
+        const f = fixture(t);
+        await waitForCondition(() => f.sensor());
+        const field = f.textarea();
+        const runtime = f.chrome.runtime;
+        const id = runtime.id;
+        assert.ok(id);
+        assert.equal(f.aside().getAttribute(ACTIVE_ATTR), "1");
+        delete runtime.id;
+        field.value = "작성 중";
+        if (trigger === "chat") f.aside().querySelector('[role="log"]').append(f.doc.createElement("div"));
+        else field.dispatchEvent(new f.w.Event("input", { bubbles: true }));
+        await waitForAsyncCallbacks();
+        assert.equal(f.sensor(), null);
+        assert.equal(f.doc.getElementById(STYLE_ID), null);
+        assert.equal(f.aside().hasAttribute(ACTIVE_ATTR), false);
+        assert.equal(f.textarea(), field);
+        assert.equal(field.value, "작성 중");
+        runtime.id = id;
+        f.w.dispatchEvent(new f.w.Event("pageshow"));
+        f.change({ chatInputAutoHideEnabled: false });
+        f.change({ chatInputAutoHideEnabled: true });
+        await waitForAsyncCallbacks();
+        assert.equal(f.sensor(), null);
+        assert.equal(f.doc.getElementById(STYLE_ID), null);
+        assert.equal(field.value, "작성 중");
+    });
+}
+
 test("chat input auto-hide stays off by default, skips VOD aside, and skips subframes", async (t) => {
     const off = fixture(t, { sync: {} });
     await waitForAsyncCallbacks();
@@ -534,6 +564,39 @@ test("opens for manual watch reward notice when reward auto-collect is disabled 
     await waitForCondition(() => f.aside().getAttribute(OPEN_ATTR) === "1");
     fresh.container.remove();
     await waitForCondition(() => !f.aside().hasAttribute(OPEN_ATTR), { timeoutMs: 2500 });
+});
+
+test("a hidden emoticon picker does not trigger one ancestor search per button on manual reward checks", async (t) => {
+    const f = fixture(t, {
+        sync: { chatInputAutoHideEnabled: true, rewardAutoCollectEnabled: false },
+    });
+    await waitForCondition(() => f.sensor());
+    const grid = f.doc.createElement("div");
+    grid.hidden = true;
+    let searches = 0;
+    for (let i = 0; i < 250; i++) {
+        const item = f.doc.createElement("button");
+        item.type = "button";
+        item.className = "_button_emoji";
+        item.textContent = "🙂";
+        const closest = item.closest.bind(item);
+        item.closest = (selector) => {
+            searches++;
+            return closest(selector);
+        };
+        grid.append(item);
+    }
+    f.inputArea().append(grid);
+    await Promise.resolve();
+    grid.firstElementChild.style.opacity = "0.8";
+    await Promise.resolve();
+    assert.equal(f.aside().hasAttribute(OPEN_ATTR), false);
+    const notice = createWatchRewardNotice(f.doc);
+    const icon = notice.button.lastElementChild;
+    icon.setAttribute("class", "extra icon_power_test");
+    f.inputArea().append(notice.container);
+    await waitForCondition(() => f.aside().getAttribute(OPEN_ATTR) === "1");
+    assert.equal(searches, 0);
 });
 
 test("manual reward notices follow disabled and inert state on the button and its ancestors", async (t) => {

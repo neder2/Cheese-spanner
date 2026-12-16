@@ -2,7 +2,7 @@
  * shared/followingTitleHistory.js — 팔로우한 라이브 채널의 방송별 제목 이력 저장값과 목록 조회 병합을 계산한다.
  *
  * 동작 위치: DOM·chrome 비의존 IIFE. 서비스 워커(수집·저장)와 isolated 콘텐츠(팔로잉 화면 표시)에서 각각 로드한다.
- * 하는 일: chrome.storage.local `betterchzzkFollowingLiveTitleHistory`를 상한과 함께 정규화하고,
+ * 하는 일: chrome.storage.local의 제목 목록과 방송별 이전 제목을 상한과 함께 정규화하고,
  *   `/service/v1/channels/following-lives` 응답을 채널·라이브 ID·제목 목록으로 바꾼 뒤 조회 시각의 목록을
  *   방송별 제목 이력에 병합한다. 제목은 공백만 정리한 원문으로 비교해 한 글자·기호 변경도 새 제목으로 남긴다.
  *   같은 채널의 다른 라이브 ID는 새 방송으로 보고 이전 방송의 제목을 이어 붙이지 않는다.
@@ -15,6 +15,9 @@
     const VERSION = 1;
     const MAX_ENTRIES = 100;
     const MAX_TITLES_PER_LIVE = 50;
+    // 짧은 이력은 한 번에 읽고, 긴 이력은 확인 시각이 바뀌는 마지막 줄만 목록에 둔다.
+    const INLINE_TITLES = 3;
+    const ARCHIVE_PREFIX = "cheese-spanner:following-titles:v1:";
     const MAX_TITLE_LENGTH = 300;
     const MAX_CHANNEL_NAME_LENGTH = 100;
     const MAX_LIST_ITEMS = 500;
@@ -59,13 +62,88 @@
         const liveId = normalizeId(raw.liveId);
         const titleHistory = normalizeRows(raw.titleHistory);
         if (!channelId || !liveId || !titleHistory.length) return null;
-        return {
+        const entry = {
             channelId,
             liveId,
             channelName: normalizeChannelName(raw.channelName),
             titleHistory,
             updatedAt: toTime(raw.updatedAt) || titleHistory[titleHistory.length - 1].lastSeenAt,
         };
+        const { slot, revision } = raw.archive || {};
+        if (
+            titleHistory.length === 1 &&
+            Number.isInteger(slot) &&
+            slot >= 0 &&
+            slot < MAX_ENTRIES &&
+            Number.isSafeInteger(revision) &&
+            revision > 0
+        )
+            entry.archive = { slot, revision };
+        return entry;
+    }
+
+    function archiveKey(entry) {
+        return ARCHIVE_PREFIX + entry.archive.slot;
+    }
+
+    // 목록과 별도 읽기 사이에 방송이 바뀌거나 자리가 재사용될 수 있다. 잘못된 이전 방제는 붙이지 않는다.
+    function joinArchive(entry, archive) {
+        if (!entry.archive) return entry;
+        if (
+            archive?.channelId !== entry.channelId ||
+            archive.liveId !== entry.liveId ||
+            archive.revision !== entry.archive.revision ||
+            !Array.isArray(archive.titleHistory)
+        )
+            return null;
+        const rows = normalizeRows(archive.titleHistory);
+        if (!rows.length || rows.length >= MAX_TITLES_PER_LIVE || rows.length !== archive.titleHistory.length)
+            return null;
+        const current = { ...entry, titleHistory: rows.concat(entry.titleHistory) };
+        delete current.archive;
+        return current;
+    }
+
+    // 보관 자리는 목록 순위와 무관하다. 바뀌지 않은 방송은 자리를 유지하고, 밀려난 방송의
+    // 자리는 같은 set 안에서 비우거나 재사용해 남겨 둔 이전 제목이 100벌을 넘지 않는다.
+    function storageUpdate(previous, next) {
+        const oldSlots = new Map();
+        const available = new Set(Array.from({ length: MAX_ENTRIES }, (_, i) => i));
+        const values = {};
+        for (const entry of previous.entries) {
+            if (!entry.archive) continue;
+            if (!available.delete(entry.archive.slot)) throw new Error("Duplicate title history slot");
+            oldSlots.set(entry.channelId, entry);
+        }
+        for (const entry of next.entries) {
+            const old = oldSlots.get(entry.channelId);
+            if (old?.liveId === entry.liveId) oldSlots.delete(entry.channelId);
+        }
+        for (const old of oldSlots.values()) {
+            available.add(old.archive.slot);
+            values[archiveKey(old)] = null;
+        }
+        const entries = next.entries.map((entry) => {
+            if (entry.archive || entry.titleHistory.length <= INLINE_TITLES || !next.polledAt) return entry;
+            const old = previous.entries.find(
+                (row) => row.channelId === entry.channelId && row.liveId === entry.liveId
+            );
+            const slot = old?.archive?.slot ?? available.values().next().value;
+            if (slot === undefined) throw new Error("Missing title history slot");
+            available.delete(slot);
+            const revision = (old?.archive?.revision || 0) + 1;
+            const rows = normalizeRows(entry.titleHistory);
+            const current = { ...entry, archive: { slot, revision }, titleHistory: rows.slice(-1) };
+            values[archiveKey(current)] = {
+                channelId: entry.channelId,
+                liveId: entry.liveId,
+                revision,
+                titleHistory: rows.slice(0, -1),
+            };
+            return current;
+        });
+        values[STORAGE_KEY] = { ...next, entries };
+        return values;
     }
 
     function normalizeStore(raw) {
@@ -198,6 +276,9 @@
         normalizeId,
         normalizeTitle,
         normalizeStore,
+        archiveKey,
+        joinArchive,
+        storageUpdate,
         parseFollowingLives,
         applyPoll,
         getPreviousRows,

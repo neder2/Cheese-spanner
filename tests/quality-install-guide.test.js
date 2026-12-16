@@ -42,6 +42,7 @@ function fixture(t, pathname = "/live/measured") {
         pretendToBeVisual: true,
     });
     const w = dom.window;
+    w.chrome = { runtime: { id: "test-context" } };
     w.HTMLButtonElement.prototype.getBoundingClientRect = () => ({ width: 180, height: 40 });
     const active = new Set();
     const NativeObserver = w.MutationObserver;
@@ -109,6 +110,30 @@ function fixture(t, pathname = "/live/measured") {
         state: () => JSON.parse(w.document.documentElement.getAttribute("data-cheese-spanner-auto-quality-guide")),
     };
 }
+
+test("an invalidated guide observer stops before a hidden choice appears and stays stopped", async (t) => {
+    const f = fixture(t);
+    f.options();
+    const first = f.guide();
+    first.root.hidden = true;
+    first.mount();
+    await flush();
+    assert.equal(first.calls.decline, 0);
+    assert.ok(f.active.size > 0);
+    delete f.w.chrome.runtime.id;
+    first.root.hidden = false;
+    await flush();
+    assert.deepEqual(first.calls, { install: 0, decline: 0 });
+    assert.equal(f.active.size, 0);
+    assert.equal(f.state().enabled, false);
+    f.options();
+    f.route("/live/new-channel");
+    const next = f.guide();
+    next.mount();
+    await flush();
+    assert.deepEqual(next.calls, { install: 0, decline: 0 });
+    assert.equal(f.active.size, 0);
+});
 
 test("native decline initializes the player and also closes the next quality guide", async (t) => {
     const f = fixture(t);

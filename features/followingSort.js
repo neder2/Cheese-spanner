@@ -2,9 +2,14 @@
 (() => {
     "use strict";
     const { MODE_KEY, LIVE_KEY, CACHE_KEY, TYPE, BATCH_SIZE } = globalThis.CheeseSpannerFollowingSort;
-    const { storageGet, storageSet, startStorageChangeListener, injectStyleOnce, getChannelWatchSecondsById } =
-        CheeseSpanner.utils;
-    const HISTORY_KEY = "betterChzzkLiveWatchHistory";
+    const {
+        storageGet,
+        storageSet,
+        startStorageChangeListener,
+        injectStyleOnce,
+        getChannelWatchSecondsById,
+        watchHistoryStorage,
+    } = CheeseSpanner.utils;
     const MENU = "cheese-spanner-following-sort-menu";
     const LIVE_HINT = "cheese-spanner-following-sort-live-hint";
     const TITLE = "data-bcsf-sort-title";
@@ -47,6 +52,8 @@
         let includeLive = false;
         let dates = {};
         let watchSeconds = new Map();
+        const watchIndex = new Map();
+        let watchUpdatedAt = 0;
         let watchActive = false;
         let watchRevision = 0;
         let title = null;
@@ -100,8 +107,12 @@
             syncLabel();
             onRanking();
         }
-        function updateWatchSeconds(history) {
-            const next = getChannelWatchSecondsById(history);
+        function updateWatchSeconds(history, partial = false) {
+            if (!partial) watchIndex.clear();
+            watchUpdatedAt = history?.updatedAt || 0;
+            const next = Array.isArray(history?.seconds)
+                ? new Map(history.seconds)
+                : getChannelWatchSecondsById(history, watchIndex, partial ? watchSeconds : undefined);
             if (
                 next.size === watchSeconds.size &&
                 Array.from(next).every(([id, seconds]) => watchSeconds.get(id) === seconds)
@@ -110,19 +121,25 @@
             watchSeconds = next;
             onRanking();
         }
+        function readWatchSeconds(changes) {
+            const revision = ++watchRevision;
+            watchHistoryStorage
+                .read(area, { since: watchUpdatedAt, changes, view: "ranking" })
+                .then((history) => {
+                    if (revision !== watchRevision) return;
+                    updateWatchSeconds(history, history?.partial === true);
+                })
+                .catch(() => {});
+        }
         function setWatchVisible(visible) {
             const active = visible && mode === "watched";
             if (active === watchActive) return;
             watchActive = active;
-            const revision = ++watchRevision;
+            watchRevision++;
             watchSeconds.clear();
-            if (!active) return;
-            storageGet(area, HISTORY_KEY)
-                .then((data) => {
-                    if (revision !== watchRevision) return;
-                    updateWatchSeconds(data[HISTORY_KEY]);
-                })
-                .catch(() => {});
+            watchIndex.clear();
+            watchUpdatedAt = 0;
+            if (active) readWatchSeconds();
         }
         function applyMode(value) {
             const next = typeof value === "string" && Object.hasOwn(choices, value) ? value : "native";
@@ -327,7 +344,7 @@
             title.addEventListener("keydown", toggle);
             return title;
         }
-        startStorageChangeListener((changes, areaName) => {
+        const removeStorageListener = startStorageChangeListener((changes, areaName) => {
             if (areaName !== "local") return;
             if (Object.hasOwn(changes, MODE_KEY)) {
                 modeRevision++;
@@ -342,11 +359,16 @@
                 dates = changes[CACHE_KEY].newValue || {};
                 onRanking();
             }
-            if (watchActive && Object.hasOwn(changes, HISTORY_KEY)) {
+            if (watchActive && watchHistoryStorage.changed(changes)) {
                 watchRevision++;
-                updateWatchSeconds(changes[HISTORY_KEY].newValue);
+                const recent = watchHistoryStorage.recentChange(watchUpdatedAt, changes);
+                if (recent) updateWatchSeconds(recent, true);
+                else if (watchHistoryStorage.signal(changes)) readWatchSeconds(changes);
+                else if (changes[watchHistoryStorage.key] && !changes[watchHistoryStorage.key].newValue?.recentRequired)
+                    updateWatchSeconds(changes[watchHistoryStorage.key].newValue);
+                else readWatchSeconds();
             }
-        });
+        }, "local");
         const initialModeRevision = modeRevision;
         const initialLiveRevision = liveRevision;
         storageGet(area, [MODE_KEY, LIVE_KEY])
@@ -384,6 +406,17 @@
             setWatchVisible,
             cancel: () => {
                 sampleGeneration++;
+            },
+            dispose() {
+                sampleGeneration++;
+                modeRevision++;
+                liveRevision++;
+                dateRevision++;
+                nativeListObserver?.disconnect();
+                nativeListObserver = null;
+                setWatchVisible(false);
+                syncTitle(null);
+                removeStorageListener?.();
             },
             get mode() {
                 return mode;

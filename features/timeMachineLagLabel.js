@@ -84,6 +84,7 @@
 
     const {
         bindFeatureOptions,
+        createContextLossGuard,
         createMutationObserverSync,
         createThrottledDomSync,
         getVisibleArea,
@@ -92,6 +93,7 @@
         mutationMatchesSelector,
         normalizeCompact: compact,
         onReady,
+        playerMutations,
         startPageChangeDetection,
     } = CheeseSpanner.utils;
 
@@ -120,6 +122,7 @@
     const originalTextByNode = new WeakMap();
 
     const scheduleSync = createThrottledDomSync(syncTimeMachineLagText, DOM_SYNC_THROTTLE_MS);
+    const stopIfContextLost = createContextLossGuard(teardownRuntime);
 
     function isFeatureEnabled() {
         return featureOptions.timeMachineLagLabelEnabled !== false;
@@ -603,6 +606,7 @@
     }
 
     function syncTimeMachineLagText() {
+        if (stopIfContextLost() || document.hidden || !runtimeInstalled) return;
         if (!isFeatureEnabled() || !isLiveRoute()) {
             restoreLiveText();
             detachVideoListeners();
@@ -638,6 +642,7 @@
     }
 
     function handlePageChange() {
+        if (stopIfContextLost() || document.hidden) return;
         if (location.href === lastUrl) return;
         lastUrl = location.href;
         clearFallbackButtonCandidate();
@@ -673,7 +678,7 @@
     function mutationCouldAffectText(mutation) {
         // Changes inside our label cannot change native candidates; removing it still targets its parent.
         const target = mutation.target instanceof Element ? mutation.target : mutation.target?.parentElement;
-        if (target?.closest(`#${FALLBACK_LABEL_ID}, #aside-chatting, #sidebar`)) return false;
+        if (target?.closest(`#${FALLBACK_LABEL_ID}`)) return false;
         if (mutation.type === "characterData") {
             return Boolean(mutation.target?.parentElement?.closest?.(LIVE_EDGE_TARGET_SELECTOR));
         }
@@ -690,8 +695,8 @@
         domObserver = createMutationObserverSync({
             onMutations(mutations) {
                 handlePageChange();
-                if (!isFeatureEnabled() || !isLiveRoute()) return;
-                if (!mutations.some(mutationCouldAffectText)) return;
+                if (!runtimeInstalled || !isFeatureEnabled() || !isLiveRoute()) return;
+                if (!playerMutations(mutations).some(mutationCouldAffectText)) return;
                 clearFallbackButtonCandidate();
                 scheduleSync();
             },
@@ -740,11 +745,23 @@
         domObserverMode = nextMode;
     }
 
+    function stopRendering() {
+        scheduleSync.cancel();
+        clearRuntimeTimers();
+        stopFallbackInterval();
+        stopDomObserver();
+        detachVideoListeners();
+        restoreLiveText();
+    }
+
     function handleVisibilityChange() {
+        if (stopIfContextLost() || !runtimeInstalled) return;
         if (document.hidden) {
-            stopFallbackInterval();
+            stopRendering();
             return;
         }
+        lastUrl = location.href;
+        startDomObserver();
         startFallbackInterval();
         syncTimeMachineLagText();
     }
@@ -764,19 +781,21 @@
     }
 
     function handleViewportChange() {
+        if (stopIfContextLost() || document.hidden) return;
         clearFallbackButtonCandidate();
         scheduleSync();
     }
 
     function installRuntime() {
-        if (runtimeInstalled) return;
+        if (runtimeInstalled || stopIfContextLost()) return;
         runtimeInstalled = true;
         injectPatchStyleOnce();
         if (!removePageChangeDetection) {
             removePageChangeDetection = startPageChangeDetection(handlePageChange);
         }
-        startDomObserver();
         installLifecycleListeners();
+        if (document.hidden) return;
+        startDomObserver();
         startFallbackInterval();
         scheduleSync();
         if (!startupSyncTimer) {
@@ -789,12 +808,7 @@
 
     function teardownRuntime() {
         runtimeInstalled = false;
-        scheduleSync.cancel();
-        clearRuntimeTimers();
-        stopFallbackInterval();
-        restoreLiveText();
-        detachVideoListeners();
-        stopDomObserver();
+        stopRendering();
         uninstallLifecycleListeners();
         if (removePageChangeDetection) {
             removePageChangeDetection();
@@ -803,6 +817,7 @@
     }
 
     function applyOptions(options) {
+        if (stopIfContextLost()) return;
         featureOptions = options;
         if (runtimeInstalled === isFeatureEnabled()) return;
         if (!isFeatureEnabled()) {
@@ -811,9 +826,6 @@
         }
 
         installRuntime();
-        refreshDomObserverConfig();
-        startFallbackInterval();
-        scheduleSync();
     }
 
     bindFeatureOptions(applyOptions);

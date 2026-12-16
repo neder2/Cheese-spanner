@@ -8,8 +8,11 @@
 (() => {
     const {
         bindFeatureOptions,
+        createContextLossGuard,
         createMutationObserverSync,
         fetchJson,
+        mutationMatchesSelector,
+        playerMutations,
         startPageChangeDetection,
         startStorageChangeListener,
         storageGet,
@@ -20,6 +23,7 @@
     const POLL_MS = 30000;
     const FAST_POLL_MS = 5000;
     const FAST_RETRY_MIN_MS = 60000;
+    let unbindOptions = null;
     let enabled = false;
     let suspended = false;
     let observer = null;
@@ -79,8 +83,35 @@
         session = null;
     }
 
+    function detach() {
+        observer?.disconnectAll();
+        observer = null;
+        removeRouteListener?.();
+        removeRouteListener = null;
+        removeStorageListener?.();
+        removeStorageListener = null;
+        fastWaitVersion++;
+        fastWait = null;
+        window.removeEventListener("pagehide", onPageHide);
+        window.removeEventListener("pageshow", onPageShow);
+        stopSession();
+    }
+
+    const stopIfContextLost = createContextLossGuard(() => {
+        enabled = false;
+        detach();
+        unbindOptions?.();
+    });
+
     function isCurrent(state) {
-        return enabled && !suspended && session === state && currentChannel() === state.channelId && hasEndedScreen();
+        return (
+            enabled &&
+            !suspended &&
+            session === state &&
+            !stopIfContextLost() &&
+            currentChannel() === state.channelId &&
+            hasEndedScreen()
+        );
     }
 
     function scheduleNext(state, delay) {
@@ -179,6 +210,7 @@
     }
 
     function sync() {
+        if (stopIfContextLost()) return;
         const channelId = enabled && !suspended ? currentChannel() : "";
         if (!channelId || !hasEndedScreen()) {
             stopSession();
@@ -198,9 +230,19 @@
         void checkStatus(session);
     }
 
-    function touchesPlayer(node) {
-        const element = node instanceof Element ? node : node.parentElement;
-        return element && (element.closest(PLAYER_SELECTOR) || element.querySelector(PLAYER_SELECTOR));
+    function touchesPlayer(mutations) {
+        if (stopIfContextLost()) return;
+        if (!session && !currentChannel()) return false;
+        let lastTarget;
+        for (const mutation of playerMutations(mutations)) {
+            const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
+            // 기존 채팅 목록 같은 부모는 내부를 다시 훑지 않는다. 새로 붙거나 떨어진
+            // 하위 트리만 검색하고 플레이어 안쪽의 문구 변경은 조상으로 판별한다.
+            if (target !== lastTarget && target?.closest(PLAYER_SELECTOR)) return true;
+            lastTarget = target;
+            if (mutationMatchesSelector(mutation, PLAYER_SELECTOR)) return true;
+        }
+        return false;
     }
 
     function onPageHide() {
@@ -211,23 +253,20 @@
     }
 
     function onPageShow() {
+        if (stopIfContextLost()) return;
         suspended = false;
         readFastWait();
         sync();
     }
 
-    bindFeatureOptions((options) => {
+    unbindOptions = bindFeatureOptions((options) => {
+        if (stopIfContextLost()) return;
         enabled = options.offlineLiveReloadEnabled;
         if (enabled && !observer) {
             observer = createMutationObserverSync({
                 target: () => document.getElementById("layout-body"),
                 options: { childList: true, subtree: true, characterData: true },
-                shouldSchedule: (mutations) =>
-                    mutations.some(
-                        (mutation) =>
-                            touchesPlayer(mutation.target) ||
-                            [...mutation.addedNodes, ...mutation.removedNodes].some(touchesPlayer)
-                    ),
+                shouldSchedule: touchesPlayer,
                 schedule: sync,
                 onObserved: sync,
                 onBodyReady: sync,
@@ -236,23 +275,11 @@
                 if (session?.channelId !== currentChannel()) stopSession();
                 sync();
             });
-            removeStorageListener = startStorageChangeListener?.(onStorageChange) || null;
+            removeStorageListener = startStorageChangeListener?.(onStorageChange, "local") || null;
             window.addEventListener("pagehide", onPageHide);
             window.addEventListener("pageshow", onPageShow);
             readFastWait();
-        } else if (!enabled) {
-            observer?.disconnectAll();
-            observer = null;
-            removeRouteListener?.();
-            removeRouteListener = null;
-            removeStorageListener?.();
-            removeStorageListener = null;
-            fastWaitVersion++;
-            fastWait = null;
-            window.removeEventListener("pagehide", onPageHide);
-            window.removeEventListener("pageshow", onPageShow);
-            stopSession();
-        }
+        } else if (!enabled) detach();
         sync();
     });
 })();

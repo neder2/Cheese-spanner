@@ -5,16 +5,17 @@
 (() => {
     "use strict";
 
-    const STORAGE_KEY = "betterChzzkLiveWatchHistory";
     const MESSAGE_TYPE = "cheese-spanner:watch-history-mutation";
     const MESSAGE_VERSION = 1;
     const HISTORY_VERSION = 3;
     const HISTORY_MAX_ENTRIES = 2000;
+    const RECENT_MIN_RECORDS = 128;
+    const RECENT_MAX_LENGTH = 128 * 1024;
+    const EVICTION_BATCH = 16;
     const HISTORY_MAX_SESSION_DETAILS_PER_ENTRY = 300;
     const HISTORY_MAX_RETIRED_SESSION_CHECKPOINTS_PER_ENTRY = 1000;
     const HISTORY_MAX_TOMBSTONES = 2000;
     const HISTORY_MAX_RECORD_ALIASES = 2000;
-    const HISTORY_MAX_WATCHED_RANGES_PER_SESSION = 200;
     const TITLE_HISTORY_MAX = 20;
     const MAX_ENTRY_IDS_PER_MUTATION = 2000;
     const MAX_STRING_LENGTH = 2000;
@@ -23,7 +24,9 @@
     const MAX_ACTIVITIES_TOTAL = 3000;
     const DAY_SECONDS = 86400;
     const KST_OFFSET_MS = 9 * 60 * 60 * 1000;
-    const utils = globalThis.CheeseSpanner?.utils || {};
+    const utils = globalThis.CheeseSpanner.utils;
+    const STORAGE_KEY = utils.watchHistoryStorage.key;
+    const { maxSnapshotRanges, maxSessionRanges } = utils.watchHistoryStorage;
 
     function compactString(value, maxLength = MAX_STRING_LENGTH) {
         return String(value ?? "")
@@ -48,7 +51,7 @@
 
     function normalizeRecordId(value) {
         const id = String(value ?? "").trim();
-        if (id.length > 240 || !/^(?:live|channel):[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*$/.test(id)) {
+        if (!utils.watchHistoryStorage.validRecordId(id)) {
             throw new Error("invalid watch history record id");
         }
         return id;
@@ -102,11 +105,9 @@
         return merged;
     }
 
-    function mergeRanges(value) {
+    function mergeRanges(value, limit = maxSessionRanges) {
         const merge = typeof utils.mergeWatchRanges === "function" ? utils.mergeWatchRanges : fallbackMergeWatchRanges;
-        return merge((Array.isArray(value) ? value : []).slice(-2 * HISTORY_MAX_WATCHED_RANGES_PER_SESSION)).slice(
-            -HISTORY_MAX_WATCHED_RANGES_PER_SESSION
-        );
+        return merge((Array.isArray(value) ? value : []).slice(-2 * maxSessionRanges)).slice(-limit);
     }
 
     function normalizeSessionRanges(source, now = Date.now()) {
@@ -243,7 +244,17 @@
             leftAt,
             watchedSeconds: seconds.watchedSeconds,
             dailySeconds: seconds.dailySeconds,
-            watchedRanges: normalizeSessionRanges({ ...source, enteredAt, leftAt }, now),
+            // 탭의 한 번 전송량은 병합 전에 제한한다. 이전에 수신한 구간은 여기서 자르지 않는다.
+            watchedRanges: normalizeSessionRanges(
+                {
+                    enteredAt,
+                    leftAt,
+                    watchedRanges: Array.isArray(source.watchedRanges)
+                        ? source.watchedRanges.slice(-maxSnapshotRanges)
+                        : [],
+                },
+                now
+            ),
             closed: source.closed === true,
         };
     }
@@ -330,22 +341,27 @@
         entry.activityDaily = daily;
     }
 
-    function pruneActivityTranscripts(entries) {
+    function pruneActivityTranscripts(entries, limit = MAX_ACTIVITIES_TOTAL) {
         const rows = Object.values(entries).flatMap((entry) =>
             (entry.activities || []).map((activity) => ({ entry, activity }))
         );
-        if (rows.length <= MAX_ACTIVITIES_TOTAL) return;
+        if (rows.length <= limit) return;
         rows.sort((a, b) => b.activity.at - a.activity.at || a.activity.id.localeCompare(b.activity.id));
         const retiredByEntry = new Map();
-        for (const { entry, activity } of rows.slice(MAX_ACTIVITIES_TOTAL)) {
-            if (!retiredByEntry.has(entry)) retiredByEntry.set(entry, new Set());
+        for (const { entry, activity } of rows.slice(limit)) {
+            if (!retiredByEntry.has(entry)) {
+                // 다른 방송에서도 채팅이 밀려날 수 있다. 저장이 실패해도 이전 스냅샷은 그대로 둔다.
+                entries[entry.id] = { ...entry };
+                retiredByEntry.set(entry, new Set());
+            }
             retiredByEntry.get(entry).add(activity.id);
-            retireActivity(entry, activity);
+            retireActivity(entries[entry.id], activity);
         }
-        for (const [entry, ids] of retiredByEntry)
+        for (const [previous, ids] of retiredByEntry) {
+            const entry = entries[previous.id];
             entry.activities = entry.activities.filter((row) => !ids.has(row.id));
-        for (const entry of retiredByEntry.keys())
             globalThis.CheeseSpannerWatchHistoryBackupMerge?.compactRestoreScope(entry);
+        }
     }
 
     function normalizeMutation(value, now = Date.now()) {
@@ -358,13 +374,23 @@
                 throw new Error("activity requires a verified live record id");
             }
             if (kind === "appendActivities" && !activities.length) throw new Error("activity is required");
-            return {
+            const session = normalizeSessionSnapshot(value.session, now);
+            const operation = {
                 kind,
                 recordId: normalizeRecordId(value.recordId),
                 entry: normalizeEntryPatch(value.entry, now),
-                session: normalizeSessionSnapshot(value.session, now),
+                session,
                 activities,
             };
+            // 정상적인 전송은 항상 최근 200개뿐이다. 보충 구간도 동일한 세션 시각과
+            // 보관 한도로 검사한다. 단독으로 시간을 늘리거나 별도 세션을 만들지 않는다.
+            if (kind === "upsertSessionSnapshot" && Array.isArray(value.earlierRanges)) {
+                operation.earlierRanges = normalizeSessionRanges(
+                    { ...session, watchedRanges: value.earlierRanges.slice(-(maxSessionRanges - maxSnapshotRanges)) },
+                    now
+                );
+            }
+            return operation;
         }
         if (kind === "migrateRecordId") {
             const sourceRecordId = normalizeRecordId(value.sourceRecordId);
@@ -670,28 +696,40 @@
         );
     }
 
-    function setTombstone(history, recordId, deletedAt) {
-        const before = JSON.stringify(history.tombstones || {});
-        const beforeBarrier = finiteNumber(history.compactedSessionBarrierAt);
-        const tombstones = createRecordMap(Object.entries(history.tombstones || {}));
-        tombstones[recordId] = Math.max(finiteNumber(history.tombstones?.[recordId]), deletedAt);
-        const rows = Object.entries(tombstones).sort(([, a], [, b]) => finiteNumber(b) - finiteNumber(a));
-        history.tombstones = createRecordMap(rows.slice(0, HISTORY_MAX_TOMBSTONES));
-        for (const [, cutoffAt] of rows.slice(HISTORY_MAX_TOMBSTONES)) {
-            history.compactedSessionBarrierAt = Math.max(
-                finiteNumber(history.compactedSessionBarrierAt),
-                finiteNumber(cutoffAt)
-            );
+    function setTombstones(history, recordIds, deletedAt) {
+        // 정규화한 삭제 시각은 이미 내림차순이다. 같은 시각의 삭제 요청은 순서대로
+        // 붙이고, 더 오래된 장벽은 뒤에서 밀어내며 단건 삭제와 같은 상한을 지킨다.
+        const newer = new Map();
+        const older = new Map();
+        for (const [id, at] of Object.entries(history.tombstones)) {
+            (at >= deletedAt ? newer : older).set(id, at);
         }
-        return (
-            before !== JSON.stringify(history.tombstones) ||
-            beforeBarrier !== finiteNumber(history.compactedSessionBarrierAt)
-        );
+        const oldest = Array.from(older.keys());
+        const barrier = history.compactedSessionBarrierAt;
+        let changed = false;
+        for (const id of recordIds) {
+            if (newer.has(id)) continue;
+            if (newer.size === HISTORY_MAX_TOMBSTONES) {
+                history.compactedSessionBarrierAt = Math.max(history.compactedSessionBarrierAt, deletedAt);
+                break;
+            }
+            changed = true;
+            older.delete(id);
+            newer.set(id, deletedAt);
+            if (newer.size + older.size <= HISTORY_MAX_TOMBSTONES) continue;
+            // 앞에서 밀린 ID가 같은 요청 뒤쪽에서 다시 삭제되어도 이미 세운 장벽은 유지한다.
+            let evicted = oldest.pop();
+            while (oldest.length && !older.has(evicted)) evicted = oldest.pop();
+            history.compactedSessionBarrierAt = Math.max(history.compactedSessionBarrierAt, older.get(evicted));
+            older.delete(evicted);
+        }
+        if (changed) history.tombstones = createRecordMap([...newer, ...older]);
+        return changed || barrier !== history.compactedSessionBarrierAt;
     }
 
     function applyRecordDeletionBarrier(history, recordId, cutoffAt) {
         if (cutoffAt <= 0) return false;
-        let changed = setTombstone(history, recordId, cutoffAt);
+        let changed = setTombstones(history, [recordId], cutoffAt);
         const entry = history.entries[recordId];
         if (!entry || getEntryStartedAt(entry) > cutoffAt) return changed;
         const retainedEntry = retainEntryForMigration(entry, cutoffAt);
@@ -806,15 +844,19 @@
             : retained;
     }
 
+    // 최초 시각이 없던 옛 누적 기록도 마지막 시각까지는 이미 존재했다.
+    // 새 세션의 시각으로 덮으면 그 사이에 요청된 삭제에서 옛 누적분까지 남는다.
+    function earliestKnownWatch(entry) {
+        return finiteNumber(entry?.firstWatchedAt) || finiteNumber(entry?.lastWatchedAt);
+    }
+
     function mergeEntryMetadata(entry, patch) {
         for (const key of ["channelId", "liveId", "title", "channelName", "thumbnailUrl", "liveOpenDate", "liveUrl"]) {
             if (patch[key]) entry[key] = patch[key];
         }
-        if (patch.firstWatchedAt > 0) {
-            entry.firstWatchedAt = entry.firstWatchedAt
-                ? Math.min(finiteNumber(entry.firstWatchedAt), patch.firstWatchedAt)
-                : patch.firstWatchedAt;
-        }
+        const first = earliestKnownWatch(entry);
+        if (first > 0) entry.firstWatchedAt = patch.firstWatchedAt > 0 ? Math.min(first, patch.firstWatchedAt) : first;
+        else if (patch.firstWatchedAt > 0) entry.firstWatchedAt = patch.firstWatchedAt;
         if (patch.lastWatchedAt > 0) {
             entry.lastWatchedAt = Math.max(finiteNumber(entry.lastWatchedAt), patch.lastWatchedAt);
         }
@@ -958,9 +1000,7 @@
         const targetLastWatchedAt = finiteNumber(targetEntry?.lastWatchedAt);
         const newer = targetLastWatchedAt >= sourceLastWatchedAt ? targetEntry || {} : sourceEntry;
         const older = newer === sourceEntry ? targetEntry || {} : sourceEntry;
-        const firstWatchedValues = [sourceEntry.firstWatchedAt, targetEntry?.firstWatchedAt]
-            .map((value) => finiteNumber(value))
-            .filter((value) => value > 0);
+        const firstWatchedValues = [sourceEntry, targetEntry].map(earliestKnownWatch).filter((value) => value > 0);
         const entry = {
             ...older,
             ...newer,
@@ -1007,7 +1047,21 @@
         return createRecordMap(rows.slice(0, HISTORY_MAX_ENTRIES).map((entry) => [entry.id, entry]));
     }
 
-    function applySessionSnapshot(history, operation, now) {
+    function sessionEntryChanged(previous, entry) {
+        if (!previous) return true;
+        const { sessionDetails: oldSessions, ...before } = previous;
+        const { sessionDetails: sessions, ...after } = entry;
+        if (oldSessions?.length !== sessions?.length) return true;
+        if (JSON.stringify(before) !== JSON.stringify(after)) return true;
+        return Boolean(
+            sessions?.some((session, index) => {
+                const old = oldSessions[index];
+                return session !== old && JSON.stringify(session) !== JSON.stringify(old);
+            })
+        );
+    }
+
+    function applySessionSnapshot(history, operation, now, extraRanges) {
         const requestedRecordId = operation.recordId;
         const resolvedRecordId = resolveRecordId(history, operation.recordId);
         if (resolvedRecordId !== operation.recordId) operation = { ...operation, recordId: resolvedRecordId };
@@ -1038,14 +1092,12 @@
         ) {
             return { changed: false, result: { status: "ignored", reason: "channel-mismatch" } };
         }
-        const before = JSON.stringify(previousEntry);
         const entry = previousEntry
             ? {
                   ...previousEntry,
                   dailySeconds: normalizeDailySeconds(previousEntry.dailySeconds),
-                  sessionDetails: (Array.isArray(previousEntry.sessionDetails) ? previousEntry.sessionDetails : []).map(
-                      cloneSession
-                  ),
+                  // 이미 정규화된 세션은 읽기 전용이다. 새 배열에서 순서를 정하고 대상만 교체한다.
+                  sessionDetails: previousEntry.sessionDetails?.slice() || [],
                   retiredSessionCheckpoints: normalizeRetiredSessionCheckpoints(
                       previousEntry.retiredSessionCheckpoints
                   ),
@@ -1102,7 +1154,7 @@
             history.entries[operation.recordId] = entry;
             history.entries = pruneEntries(history.entries);
             return {
-                changed: before !== JSON.stringify(entry),
+                changed: sessionEntryChanged(previousEntry, entry),
                 result: { status: "applied", recordId: operation.recordId },
             };
         }
@@ -1114,6 +1166,21 @@
                   ? cloneRetiredSessionCheckpoint(entry.retiredSessionCheckpoints[retiredSessionIndex])
                   : null;
         const isNewSession = !previousSession;
+        // 상세 여유가 떨어져도 이미 배정된 개수만큼은 유지하며 최근 구간을 갱신한다.
+        const retained = Math.max(maxSnapshotRanges, previousSession?.watchedRanges?.length || 0);
+        const capacity = Math.min(maxSessionRanges, retained + extraRanges);
+        const earlier = capacity > maxSnapshotRanges ? operation.earlierRanges : null;
+        const watchedRanges =
+            previousSession || earlier?.length
+                ? mergeRanges(
+                      [
+                          ...(previousSession?.watchedRanges || []),
+                          ...(earlier || []),
+                          ...operation.session.watchedRanges,
+                      ],
+                      capacity
+                  )
+                : operation.session.watchedRanges;
         const nextSession = previousSession
             ? {
                   ...previousSession,
@@ -1128,13 +1195,10 @@
                       operation.session.watchedSeconds
                   ),
                   dailySeconds: mergeDailyMax(previousSession.dailySeconds, operation.session.dailySeconds),
-                  watchedRanges: mergeRanges([
-                      ...(previousSession.watchedRanges || []),
-                      ...operation.session.watchedRanges,
-                  ]),
+                  watchedRanges,
                   closed: previousSession.closed === true || operation.session.closed === true,
               }
-            : { ...operation.session };
+            : { ...operation.session, watchedRanges };
 
         const previousSeconds = finiteNumber(previousSession?.watchedSeconds);
         const secondsDelta = Math.max(0, nextSession.watchedSeconds - previousSeconds);
@@ -1188,7 +1252,7 @@
         history.entries = pruneEntries(history.entries);
 
         return {
-            changed: before !== JSON.stringify(entry),
+            changed: sessionEntryChanged(previousEntry, entry),
             result: { status: "applied", recordId: operation.recordId },
         };
     }
@@ -1218,12 +1282,98 @@
     }
 
     function applyMutation(value, rawOperation, now = Date.now()) {
-        const history = normalizeStoredHistory(value);
+        return applyToHistory(normalizeStoredHistory(value), rawOperation, now);
+    }
+
+    // 배열이나 ID 키가 다른 구형 기록은 기존 경로에서 먼저 정규화한다. 작은 기록은 계속 한 덩어리로 쓴다.
+    function prepareWatchHistoryBase(base) {
+        if (!Number.isSafeInteger(base?.updatedAt) || !base.entries || Array.isArray(base.entries)) return null;
+        const ids = Object.keys(base.entries);
+        if (!base.recentRequired && ids.length < RECENT_MIN_RECORDS && JSON.stringify(base).length < RECENT_MAX_LENGTH)
+            return null;
+        if (ids.some((id) => base.entries[id]?.id !== id || !utils.watchHistoryStorage.validRecordId(id))) return null;
+        return normalizeStoredHistory(base);
+    }
+
+    // 정규화한 원본을 재사용하는 세션 저장만 허용한다. 세션 병합과 활동 정리는 변경한 행을
+    // 교체하므로, 전역 장벽과 나머지 행은 건드리지 않고 쓰기가 필요한 방송만 구분할 수 있다.
+    function applySessionUpdate(previous, operation, now = Date.now(), extraRanges = 0) {
+        if (operation.kind !== "upsertSessionSnapshot" && operation.kind !== "appendActivities")
+            throw new Error("Expected a session update");
+        const entries = Object.assign(createRecordMap(), previous.entries);
+        const outcome = applyToHistory({ ...previous, entries }, operation, now, extraRanges);
+        if (!outcome.changed) return outcome;
+        const retained = outcome.history.entries;
+        const updated = createRecordMap();
+        for (const id of Object.keys(retained)) {
+            if (retained[id] !== previous.entries[id]) updated[id] = retained[id];
+        }
+        const evicted = retained === entries ? [] : Object.keys(previous.entries).filter((id) => !retained[id]);
+        return { ...outcome, updated, evicted };
+    }
+
+    // 원본에서 정리된 활동 본문을 남기지 않는다. 다음 정리 대상도 작은 키에 분리해 두면
+    // 2,000건에 도달한 뒤에도 매번 전체를 교체하지 않고 한 방송씩 밀어낼 수 있다.
+    function splitWatchHistory(history, movedIds) {
+        const rows = Object.values(history.entries);
+        if (rows.length === HISTORY_MAX_ENTRIES) {
+            rows.sort((a, b) => finiteNumber(a.lastWatchedAt) - finiteNumber(b.lastWatchedAt));
+            for (const row of rows.slice(0, EVICTION_BATCH)) movedIds.add(row.id);
+        }
+        if (!movedIds.size) return { base: history };
+        const base = { ...history, recentRequired: true, entries: { ...history.entries } };
+        const recent = { baseUpdatedAt: history.updatedAt, updatedAt: history.updatedAt, entries: createRecordMap() };
+        // 다음에 들어올 방송을 위해 크기 예산의 절반을 남긴다.
+        let remaining = RECENT_MAX_LENGTH / 2;
+        let count = 0;
+        for (const id of movedIds) {
+            const row = history.entries[id];
+            const size = JSON.stringify(row).length + id.length + 4;
+            if (count >= utils.watchHistoryStorage.maxRecentEntries || (count && size > remaining)) break;
+            recent.entries[id] = row;
+            delete base.entries[id];
+            remaining -= size;
+            count++;
+        }
+        return { base, recent };
+    }
+
+    function getSessionStoragePlan(state, { history, updated, evicted }, { compact = false } = {}) {
+        const movedIds = new Set();
+        for (const [id, after] of Object.entries(updated)) {
+            const before = state.base.entries[id];
+            if (compact && before) movedIds.add(id);
+            if (!before?.activities?.length) continue;
+            const retained = new Set((after.activities || []).map((row) => row.id));
+            if (before.activities.some((row) => !retained.has(row.id))) movedIds.add(id);
+        }
+        if (compact || movedIds.size || evicted.some((id) => state.base.entries[id]))
+            return splitWatchHistory(history, movedIds);
+
+        const recent = {
+            baseUpdatedAt: state.base.updatedAt,
+            updatedAt: history.updatedAt,
+            entries: { ...state.entries, ...updated },
+        };
+        for (const id of evicted) delete recent.entries[id];
+        const count = Object.keys(recent.entries).length;
+        // 한 방송 자체가 큰 경우에도 갱신할 때마다 전체 기록까지 함께 쓰지 않는다.
+        if (
+            count === 1 ||
+            (count > 0 &&
+                count <= utils.watchHistoryStorage.maxRecentEntries &&
+                JSON.stringify(recent).length <= RECENT_MAX_LENGTH)
+        )
+            return { recent };
+        return splitWatchHistory(history, movedIds);
+    }
+
+    function applyToHistory(history, rawOperation, now, extraRanges = 0) {
         const operation = normalizeMutation(rawOperation, getAcceptedSessionClock(history, rawOperation, now));
         let outcome;
 
         if (operation.kind === "upsertSessionSnapshot" || operation.kind === "appendActivities") {
-            outcome = applySessionSnapshot(history, operation, now);
+            outcome = applySessionSnapshot(history, operation, now, extraRanges);
         } else if (operation.kind === "replaceDonationMonths") {
             if (
                 operation.snapshot.startedAt <=
@@ -1354,9 +1504,9 @@
                 outcome = { changed: true, result: { status: "applied", recordId } };
             }
         } else if (operation.kind === "deleteEntries") {
-            let changed = false;
-            for (const rawId of operation.entryIds) {
-                const id = resolveRecordId(history, rawId);
+            const ids = new Set(operation.entryIds.map((rawId) => resolveRecordId(history, rawId)));
+            let changed = setTombstones(history, ids, operation.cutoffAt);
+            for (const id of ids) {
                 const entry = history.entries[id];
                 if (entry && getEntryStartedAt(entry) <= operation.cutoffAt) {
                     const retainedEntry = retainEntrySessionsAfter(entry, operation.cutoffAt);
@@ -1364,7 +1514,6 @@
                     else delete history.entries[id];
                     changed = true;
                 }
-                changed = setTombstone(history, id, operation.cutoffAt) || changed;
             }
             outcome = { changed, result: { status: changed ? "applied" : "unchanged" } };
         } else {
@@ -1418,6 +1567,8 @@
     }
 
     globalThis.CheeseSpannerWatchHistoryStore = {
+        HISTORY_MAX_ENTRIES,
+        MAX_ACTIVITIES_TOTAL,
         HISTORY_MAX_RECORD_ALIASES,
         HISTORY_MAX_TOMBSTONES,
         HISTORY_VERSION,
@@ -1425,6 +1576,11 @@
         MESSAGE_VERSION,
         STORAGE_KEY,
         applyMutation,
+        applySessionUpdate,
+        pruneActivityTranscripts,
+        resolveRecordId,
+        getSessionStoragePlan,
+        prepareWatchHistoryBase,
         normalizeMutation,
         normalizeMutationEnvelope,
         normalizeStoredHistory,

@@ -3,6 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
+const { countRetainedReferences } = require("./helpers/extension-page-fixture.js");
 const source = fs.readFileSync(path.join(__dirname, "../features/autoQualityPage.js"), "utf8");
 const flush = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -680,6 +681,57 @@ test("a saved quality, a replaced player, re-enabling and a route change still a
     await drain(f);
     assert.deepEqual(next.selections, ["muxed-720", "muxed-720", "muxed-720"], "a new route is a new entry");
     assert.equal(selectedHeight(next), 720);
+});
+
+test("waiting for the next stream releases a discarded video and its detached layout without a load event", async (t) => {
+    const f = fixture(t);
+    f.initial.host.remove();
+    async function leavePreviousStream() {
+        const previous = f.mount();
+        const layout = f.w.document.createElement("main");
+        const chat = f.w.document.createElement("aside");
+        f.w.document.body.append(layout);
+        layout.append(previous.host, chat);
+        previous.playback.src = "blob:measured-a";
+        await drain(f);
+        assert.deepEqual(previous.selections, ["muxed-1080"]);
+        f.w.history.pushState({}, "", "/live/measured-b");
+        f.w.dispatchEvent(new f.w.Event("cheese-spanner:routechange"));
+        layout.remove();
+        return [previous.video, layout, chat].map((node) => new WeakRef(node));
+    }
+    const refs = await leavePreviousStream();
+    const next = f.mount();
+    assert.equal(f.request().status, "pending");
+    await drain(f);
+    assert.equal(await countRetainedReferences(refs), 0);
+    assert.deepEqual(next.selections, ["muxed-1080"]);
+    f.state(false);
+    assert.equal(next.pane.$dispatch, next.original, "cleanup also works after the previous video was collected");
+});
+
+test("a temporarily detached player still waits for the new load when its video and URL are reused", async (t) => {
+    const f = fixture(t);
+    const p = f.initial;
+    p.playback.src = "blob:reused";
+    await drain(f);
+    f.w.history.pushState({}, "", "/live/measured-b");
+    f.w.dispatchEvent(new f.w.Event("cheese-spanner:routechange"));
+    p.host.remove();
+    await flush();
+    f.w.document.body.append(p.host);
+    assert.equal(f.request().status, "already");
+    await drain(f);
+    chooseInNativeMenu(p, 480);
+    p.video.dispatchEvent(new f.w.Event("loadedmetadata"));
+    await addPlayerMenuNode(f, p);
+    await drain(f);
+    assert.deepEqual(p.selections, ["muxed-1080", "muxed-1080"]);
+    chooseInNativeMenu(p, 720);
+    await addPlayerMenuNode(f, p);
+    await drain(f);
+    assert.equal(selectedHeight(p), 720);
+    assert.equal(p.selections.length, 2);
 });
 
 test("the previous stream left in the same player is not recorded as the next route's entry", async (t) => {

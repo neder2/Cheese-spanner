@@ -52,15 +52,19 @@
     const ROLE_POPUP_SELECTOR = '[role="dialog"], [role="alertdialog"], [role="menu"], [popover], [class*="popover"]';
 
     const ROLE_SCORE_THRESHOLD = 80;
+    const ROLE_DATA_SELECTOR = "[data-role],[data-badge],[data-author-type],[data-user-role],[alt]";
+    const ROLE_SOURCE_SELECTOR = "[class],[id],[data-testid]," + ROLE_DATA_SELECTOR;
 
     const MESSAGE_ID_ATTRS = ["data-chat-id", "data-message-id", "data-id"];
 
     const ROW_REUSE_SIGNAL_ATTR_RE = /^(?:data-(?:(?:virtual|row|item|list)-)?(?:key|index|position)|aria-posinset)$/i;
 
+    const MESSAGE_DATA_SELECTOR = "[data-message-text],[data-chat-text],[data-content]";
+    const AUTHOR_DATA_SELECTOR = "[data-author-name]";
+    const TEXT_DATA_SELECTOR = AUTHOR_DATA_SELECTOR + "," + MESSAGE_DATA_SELECTOR;
+
     const MESSAGE_TEXT_SELECTORS = [
-        "[data-message-text]",
-        "[data-chat-text]",
-        "[data-content]",
+        MESSAGE_DATA_SELECTOR,
         "[class*='message']",
         "[class*='content']",
         "[class*='text']",
@@ -68,20 +72,20 @@
     ].join(",");
 
     const AUTHOR_SELECTORS = [
-        "[data-author-name]",
+        AUTHOR_DATA_SELECTOR,
         "[class*='nickname']",
         "[class*='nick']",
         "[class*='author']",
         "[class*='name']",
     ].join(",");
 
+    const OWN_UI_SELECTOR = `[${MODERATOR_BOX_ATTR}], [${MODERATOR_TRIGGER_ATTR}], [${MODERATOR_ACTION_GROUP_ATTR}], #cheese-spanner-multiview-chat-settings, .bcct-blind-reveal`;
     const EXCLUDED_TEXT_SELECTOR = [
         "script",
         "style",
         "noscript",
         "svg",
-        `[${MODERATOR_BOX_ATTR}]`,
-        ".bcct-blind-reveal",
+        OWN_UI_SELECTOR,
         // 치지직(네이버)의 sr-only 클래스. clip/absolute 로 화면에 보이지 않는
         // 뱃지 설명 텍스트("명예훈장" 등)라 닉네임/본문에 섞이면 안 된다.
         // display:none 이 아니어서 isElementHidden 으로는 걸러지지 않는다.
@@ -140,11 +144,12 @@
 
     function isOwnUi(node) {
         const el = node instanceof Element ? node : node?.parentElement;
-        return Boolean(
-            el?.closest(
-                `[${MODERATOR_BOX_ATTR}], [${MODERATOR_TRIGGER_ATTR}], [${MODERATOR_ACTION_GROUP_ATTR}], #cheese-spanner-multiview-chat-settings, .bcct-blind-reveal`
-            )
-        );
+        return Boolean(el?.closest(OWN_UI_SELECTOR));
+    }
+
+    // 부모를 이미 확인하며 내려오는 탐색에서만 사용한다.
+    function matchesOwnUi(el) {
+        return el.hasAttributes() && el.matches(OWN_UI_SELECTOR);
     }
 
     function getAttr(el, name) {
@@ -155,21 +160,29 @@
         return getAttr(el, "class");
     }
 
+    const SIGNAL_ATTRIBUTES = new Set([
+        "class",
+        "id",
+        "role",
+        "aria-label",
+        "title",
+        "data-role",
+        "data-badge",
+        "data-author-type",
+        "data-user-role",
+        "data-message-type",
+        "alt",
+    ]);
+
     function getElementAttrText(el) {
         if (!(el instanceof Element)) return "";
-        return [
-            getAttr(el, "class"),
-            getAttr(el, "id"),
-            getAttr(el, "role"),
-            getAttr(el, "aria-label"),
-            getAttr(el, "title"),
-            getAttr(el, "data-role"),
-            getAttr(el, "data-badge"),
-            getAttr(el, "data-author-type"),
-            getAttr(el, "data-user-role"),
-            getAttr(el, "data-message-type"),
-            getAttr(el, "alt"),
-        ].join(" ");
+        if (el.attributes.length === 1) {
+            const name = el.getAttributeNames()[0];
+            return SIGNAL_ATTRIBUTES.has(name) ? el.getAttribute(name) : "";
+        }
+        const values = [];
+        for (const name of SIGNAL_ATTRIBUTES) values.push(el.getAttribute(name));
+        return values.join(" ");
     }
 
     function isExplicitHiddenOriginalElement(el) {
@@ -185,7 +198,7 @@
         return Array.from(el.attributes).some((attr) => /original/i.test(attr.name));
     }
 
-    function isHiddenNonMessageUi(el, row) {
+    function isHiddenNonMessageUi(el, row, context = null) {
         if (!(el instanceof Element)) return false;
         const explicitOriginal = isExplicitHiddenOriginalElement(el);
         const interactive = el.closest(HIDDEN_NON_MESSAGE_UI_SELECTOR);
@@ -194,7 +207,9 @@
         for (let current = el; current instanceof Element && current !== row; current = current.parentElement) {
             if (
                 HIDDEN_NON_MESSAGE_UI_RE.test(getElementAttrText(current)) ||
-                (!explicitOriginal && isElementHidden(current) && current.querySelector(HIDDEN_NON_MESSAGE_UI_SELECTOR))
+                (!explicitOriginal &&
+                    isElementHidden(current, context) &&
+                    current.querySelector(HIDDEN_NON_MESSAGE_UI_SELECTOR))
             ) {
                 return true;
             }
@@ -202,102 +217,75 @@
         return false;
     }
 
-    function createRowParseContext(row) {
-        const elements = row instanceof Element ? [row, ...Array.from(row.querySelectorAll("*")).slice(0, 160)] : [];
+    function createRowParseContext(row, { identityOnly = false } = {}) {
+        const elements = [];
+        if (row instanceof Element) {
+            elements.push(row);
+            const walker = row.ownerDocument.createTreeWalker(row, NodeFilter.SHOW_ELEMENT);
+            while (elements.length <= 160 && walker.nextNode()) elements.push(walker.currentNode);
+        }
         return {
             row,
+            identityOnly,
             elements,
             hiddenCache: new WeakMap(),
+            hiddenWithinRow: new WeakMap(),
             visibleTextCache: new WeakMap(),
             rawTextCache: new WeakMap(),
             messageTextCache: new WeakMap(),
-            treeAttrText: "",
-            attributeTextCandidates: null,
-            hiddenElements: null,
-            authorElements: null,
-            firstMessageEl: undefined,
-            roleSignalElements: null,
-            rowSignalsScanned: false,
         };
     }
 
+    // 작성자·본문·역할 후보는 같은 행에서 한 번에 찾는다. MAIN 요청 전후에는 서로 다른
+    // 컨텍스트로 다시 읽어, 동기 이벤트 중 행이 바뀌거나 숨겨진 경우도 검증한다.
     function scanRowSignals(row, context) {
-        if (context?.row !== row || context.rowSignalsScanned) return;
-
-        const attrCandidates = [];
-        const hiddenElements = [];
         const authorElements = [];
+        const messageElements = [];
         const roleCandidates = [];
         const attrChunks = [];
         let firstMessageEl = null;
+        let excluded = null;
 
         for (const el of context.elements) {
-            if (!(el instanceof Element)) continue;
-            if (isOwnUi(el)) continue;
-
-            attrChunks.push(getElementAttrText(el));
-
-            const roleDecoration = isRoleDecoration(el, context);
-            const hidden = el !== row && !roleDecoration && isHiddenWithin(el, row, context);
-            const hiddenNonMessageUi = hidden && isHiddenNonMessageUi(el, row);
-
-            if (!roleDecoration && !hiddenNonMessageUi) {
-                for (const attr of Array.from(el.attributes)) {
-                    const name = attr.name.toLowerCase();
-                    if (!isClientTextAttrName(name) && name !== "aria-label" && name !== "title") continue;
-                    if ((name === "aria-label" || name === "title") && !hidden && !BLIND_SIGNAL_RE.test(attr.value)) {
-                        continue;
-                    }
-                    parseClientTextValue(attr.value, attrCandidates);
-                }
+            // TreeWalker는 부모부터 방문한다. 확장 UI의 하위 요소는 후보에 넣지 않는다.
+            if (excluded?.contains(el)) continue;
+            excluded = null;
+            if (el !== row && !el.hasAttributes()) continue;
+            if (el === row ? isOwnUi(el) : el.matches(OWN_UI_SELECTOR)) {
+                excluded = el;
+                continue;
+            }
+            // class도 역할 속성도 없으면 전용 data 속성만 작성자·본문 후보가 된다.
+            // title 등 블라인드 단서는 첫 판독에서 계속 수집한다.
+            if (el.matches(ROLE_SOURCE_SELECTOR)) roleCandidates.push(el);
+            else if (!el.matches(TEXT_DATA_SELECTOR)) {
+                if (!context.identityOnly) attrChunks.push(getElementAttrText(el));
+                continue;
             }
 
-            if (hidden && !roleDecoration && !hiddenNonMessageUi) hiddenElements.push(el);
-            if (el !== row && el.matches(AUTHOR_SELECTORS) && !hidden && !roleDecoration) authorElements.push(el);
-            if (!firstMessageEl && isMessageTextElement(el, row)) firstMessageEl = el;
-            roleCandidates.push(el);
+            const author = el !== row && el.matches(AUTHOR_SELECTORS);
+            const message = !author && isMessageTextCandidate(el, row);
+            if (!firstMessageEl && message && !ROLE_ATTR_RE.test(getRoleDataText(el))) firstMessageEl = el;
+            if (context.identityOnly && !author && !message) continue;
+            const marker = getElementAttrText(el);
+            if (!context.identityOnly) attrChunks.push(marker);
+            if ((!author && !message) || isRoleDecoration(el, context, marker) || isHiddenWithin(el, row, context))
+                continue;
+            if (author) authorElements.push(el);
+            else messageElements.push(el);
         }
 
-        context.treeAttrText = attrChunks.join(" ");
-        context.attributeTextCandidates = attrCandidates;
-        context.hiddenElements = hiddenElements;
-        context.authorElements = authorElements;
-        context.firstMessageEl = firstMessageEl;
-        context.roleSignalElements = roleCandidates.filter((el) =>
+        const roleElements = roleCandidates.filter((el) =>
             isRoleSignalElement(el, row, authorElements, firstMessageEl, context)
         );
-        context.rowSignalsScanned = true;
+        return { authorElements, messageElements, roleElements, treeAttrText: attrChunks.join(" ") };
     }
 
-    function getContextElements(context, rootEl, limit = 160) {
-        if (context?.row === rootEl && Array.isArray(context.elements)) {
-            return context.elements.slice(0, limit + 1);
-        }
-        if (!(rootEl instanceof Element)) return [];
-        return [rootEl, ...Array.from(rootEl.querySelectorAll("*")).slice(0, limit)];
-    }
-
-    function getTreeAttrText(rootEl, limit = 120, context = null) {
-        if (!(rootEl instanceof Element)) return "";
-        if (context?.row === rootEl) {
-            scanRowSignals(rootEl, context);
-            return context.treeAttrText;
-        }
-
-        const chunks = [];
-        for (const el of getContextElements(context, rootEl, limit)) {
-            if (isOwnUi(el)) continue;
-            chunks.push(getElementAttrText(el));
-        }
-
-        const text = chunks.join(" ");
-        if (context?.row === rootEl) context.treeAttrText = text;
-        return text;
-    }
-
+    const VISIBLE_OPTIONS = { checkOpacity: true, checkVisibilityCSS: true };
     function isElementHidden(el, context = null) {
         if (!(el instanceof HTMLElement)) return false;
-        if (context?.hiddenCache?.has(el)) return context.hiddenCache.get(el);
+        const cached = context?.hiddenCache?.get(el);
+        if (cached !== undefined) return cached;
         // 우리가 가린 블라인드 문구는 파싱 관점에서는 계속 보이는 것으로 취급해야
         // 재파싱 때 블라인드 판정과 본문 선택이 흔들리지 않는다.
         if (el.hasAttribute(BLIND_MASKED_ATTR)) {
@@ -313,6 +301,12 @@
         if (filtered !== null) el.removeAttribute(KEYWORD_FILTERED_ATTR);
         let hidden;
         try {
+            // 보이는 경우만 바로 확정한다. display:contents, 분리된 행, 숨은 조상 때문에
+            // false여도 이 요소 자체가 숨겨진 것은 아니므로 아래에서 다시 판단한다.
+            if (el.checkVisibility?.(VISIBLE_OPTIONS)) {
+                context?.hiddenCache?.set(el, false);
+                return false;
+            }
             const style = getComputedStyle(el);
             const opacity = style.opacity;
             hidden =
@@ -328,13 +322,17 @@
     }
 
     function isHiddenWithin(el, boundary, context = null) {
+        const cache = context?.row === boundary ? context?.hiddenWithinRow : null;
         let current = el;
+        let hidden = false;
         while (current && current instanceof Element && current !== boundary.parentElement) {
-            if (isElementHidden(current, context)) return true;
-            if (current === boundary) break;
+            const known = cache?.get(current);
+            hidden = known ?? isElementHidden(current, context);
+            if (known !== undefined || hidden || current === boundary) break;
             current = current.parentElement;
         }
-        return false;
+        cache?.set(el, hidden);
+        return hidden;
     }
 
     function getBodyImageSrcStem(src) {
@@ -353,12 +351,17 @@
 
     // 본문 요소 안 이미지 하나를 토큰으로 바꾼다. 역할 배지로 보이는 이미지는 본문으로 쓰지 않는다.
     // key는 표시 토큰에 원래 alt·title·src를 붙인 정체성 값이고, pending은 이름도 src도 아직 없는 이미지다.
+    function bodyImageName(alt, title) {
+        const name = normSpace(alt) || normSpace(title);
+        return ROLE_ATTR_RE.test(name) ? null : name;
+    }
+
     function getBodyImageToken(img) {
         const alt = getAttr(img, "alt");
         const title = getAttr(img, "title");
         const src = getAttr(img, "src");
-        const name = normSpace(alt) || normSpace(title);
-        if (name && ROLE_ATTR_RE.test(name)) return null;
+        const name = bodyImageName(alt, title);
+        if (name === null) return null;
         const label = (
             name.replace(/[[\]]/g, "").slice(0, BODY_IMAGE_LABEL_MAX_LENGTH) || getBodyImageSrcStem(src)
         ).trim();
@@ -472,47 +475,58 @@
         return true;
     }
 
-    function collectText(
-        node,
-        out,
-        { includeHidden = false, boundary = null, context = null, images = false, imageSink = null } = {}
-    ) {
+    function collectText(node, out, options) {
+        const { includeHidden, boundary, context, imageSink, firstOnly } = options;
         if (node.nodeType === Node.TEXT_NODE) {
             const value = node.nodeValue || "";
+            if (firstOnly && !/\S/.test(value)) return;
             out.push(value);
-            if (imageSink) {
+            if (imageSink?.keys) {
                 imageSink.keys.push(value);
-                imageSink.parts.push({ type: "text", value });
+                if (context?.identityOnly) appendNativeBodyPart(imageSink.parts, "text", value);
+                else imageSink.parts.push({ type: "text", value });
             }
             return;
         }
         if (node.nodeType !== Node.ELEMENT_NODE) return;
 
         const el = /** @type {Element} */ (node);
-        if (isOwnUi(el) || el.matches(EXCLUDED_TEXT_SELECTOR)) return;
-        if (!includeHidden && boundary && isHiddenWithin(el, boundary, context)) return;
-        if (images && el.tagName === "IMG") {
+        if ((el === boundary && isOwnUi(el)) || el.matches(EXCLUDED_TEXT_SELECTOR)) return;
+        if (!includeHidden && isElementHidden(el, context)) return;
+        if (imageSink && el.tagName === "IMG") {
             const token = getBodyImageToken(el);
             if (token) {
+                // 첫 이미지까지는 out 자체가 원문 조각이다. 글자만 있는 행에는 이미지용
+                // 키·표시 조각을 만들거나 나중에 버릴 조각의 공백을 다시 정리하지 않는다.
+                if (!imageSink.keys) {
+                    imageSink.keys = out.slice();
+                    imageSink.parts = context?.identityOnly
+                        ? [{ type: "text", value: out.join("") }]
+                        : out.map((value) => ({ type: "text", value }));
+                }
                 out.push(` ${token.text} `);
-                if (imageSink) {
-                    imageSink.keys.push(` ${token.key} `);
-                    if (token.pending) imageSink.pending = true;
-                    const src =
-                        imageSink.imageCount < BODY_IMAGE_MAX_COUNT ? getNativeEmojiUrl(getAttr(el, "src")) : "";
-                    if (src) {
-                        imageSink.parts.push({ type: "image", src, alt: token.text });
-                        imageSink.imageCount += 1;
-                    } else {
-                        imageSink.parts.push({ type: "text", value: ` ${token.text} ` });
-                    }
+                imageSink.keys.push(` ${token.key} `);
+                if (context?.identityOnly) {
+                    // 정체성 검사는 표시 개수 제한 밖의 이미지와 허용되지 않은 URL 자리도 대조한다.
+                    appendNativeBodyPart(imageSink.parts, "image", getNativeEmojiUrl(getAttr(el, "src")));
+                    return;
+                }
+                if (token.pending) imageSink.pending = true;
+                const src = imageSink.imageCount < BODY_IMAGE_MAX_COUNT ? getNativeEmojiUrl(getAttr(el, "src")) : "";
+                if (src) {
+                    imageSink.parts.push({ type: "image", src, alt: token.text });
+                    imageSink.imageCount += 1;
+                } else {
+                    imageSink.parts.push({ type: "text", value: ` ${token.text} ` });
                 }
             }
             return;
         }
 
-        for (const child of el.childNodes)
-            collectText(child, out, { includeHidden, boundary, context, images, imageSink });
+        for (let child = el.firstChild; child; child = child.nextSibling) {
+            collectText(child, out, options);
+            if (firstOnly && out.length) return;
+        }
     }
 
     // 본문 후보 전용: 보이는 텍스트와 본문 이미지 토큰을 DOM 순서대로 합친다.
@@ -522,23 +536,37 @@
         if (!(el instanceof Element)) return { text: "", key: "", pendingImage: false, bodyParts: [] };
         if (context?.messageTextCache?.has(el)) return context.messageTextCache.get(el);
         const chunks = [];
-        const imageSink = { keys: [], parts: [], imageCount: 0, pending: false };
-        collectText(el, chunks, { boundary: el, context, images: true, imageSink });
+        // MAIN 응답 직후에는 본문과 이미지의 정체성만 대조한다. 표시용 조각은 처음에만 만든다.
+        const imageSink = { keys: null, parts: null, imageCount: 0, pending: false };
+        collectText(el, chunks, { boundary: el, context, imageSink });
+        const text = normSpace(chunks.join(" "));
         const result = {
-            text: normSpace(chunks.join(" ")),
-            key: normSpace(imageSink.keys.join(" ")),
+            text,
+            key: imageSink.keys ? normSpace(imageSink.keys.join(" ")) : text,
+            nativeText: context?.identityOnly && !imageSink.keys ? chunks.join("") : null,
+            nativeParts: context?.identityOnly ? imageSink.parts : null,
             pendingImage: imageSink.pending,
-            bodyParts: normalizeBodyParts(imageSink.parts),
+            bodyParts: imageSink.imageCount ? normalizeBodyParts(imageSink.parts) : [],
         };
         context?.messageTextCache?.set(el, result);
+        // src를 읽지 못한 이미지도 본문에는 대체 문자가 붙는다. 일반 텍스트 캐시에 섞지 않는다.
+        if (!imageSink.keys) context?.visibleTextCache?.set(el, result.text);
         return result;
+    }
+
+    // 행 탐색에는 표시 문자의 유무만 필요하다. 본문 파싱용 텍스트와 구별한다.
+    function hasVisibleText(el, context) {
+        if (!(el instanceof Element)) return false;
+        if (context?.presenceCache?.has(el)) return context.presenceCache.get(el);
+        const chunks = [];
+        collectText(el, chunks, { boundary: el, context, firstOnly: true });
+        const found = chunks.length > 0;
+        context?.presenceCache?.set(el, found);
+        return found;
     }
 
     function getVisibleText(el, context = null) {
         if (!(el instanceof Element)) return "";
-        // Standalone discovery reads also revisit ancestors for each descendant. Share visibility only
-        // within this synchronous read; the next call must see current native styles and row reuse.
-        context ||= { hiddenCache: new WeakMap() };
         if (context?.visibleTextCache?.has(el)) return context.visibleTextCache.get(el);
         const chunks = [];
         collectText(el, chunks, { boundary: el, context });
@@ -557,23 +585,15 @@
         return text;
     }
 
-    function isRoleDecoration(el, context = null) {
+    function isRoleDecoration(el, context = null, marker = getElementAttrText(el)) {
         if (!(el instanceof Element)) return false;
-        const marker = getElementAttrText(el);
         if (!/badge|role|manager|moderator|owner|streamer|broadcaster|닉네임|nickname|author|name/i.test(marker))
             return false;
         if (ROLE_ATTR_RE.test(marker)) return true;
         return ROLE_LABEL_EXACT_RE.test(getVisibleText(el, context));
     }
 
-    function pickMessageTextTarget(row, context = null) {
-        const candidates = getContextElements(context, row).filter((el) => {
-            if (el === row || !(el instanceof Element) || !el.matches(MESSAGE_TEXT_SELECTORS)) return false;
-            if (isOwnUi(el) || isRoleDecoration(el, context)) return false;
-            if (isAuthorCandidateElement(el) || hasAuthorAncestor(el, row)) return false;
-            if (el.querySelector(AUTHOR_SELECTORS)) return false;
-            return !isHiddenWithin(el, row, context);
-        });
+    function pickMessageTextTarget(candidates, context) {
         let bestEl = null;
         let best = { text: "", key: "", pendingImage: false, bodyParts: [] };
 
@@ -594,15 +614,11 @@
         };
     }
 
-    function pickAuthorTarget(row, context = null) {
+    function pickAuthorTarget(row, context = createRowParseContext(row), candidates) {
         const attrAuthor = normSpace(getAttr(row, "data-author-name"));
         if (attrAuthor) return { el: null, text: attrAuthor };
 
-        const candidates = getContextElements(context, row).filter(
-            (el) => el !== row && el.matches?.(AUTHOR_SELECTORS)
-        );
-        for (const el of candidates) {
-            if (isOwnUi(el) || isRoleDecoration(el, context) || isHiddenWithin(el, row, context)) continue;
+        for (const el of candidates ?? scanRowSignals(row, context).authorElements) {
             const dataAuthor = normSpace(getAttr(el, "data-author-name"));
             if (dataAuthor) return { el, text: dataAuthor };
             const text = getVisibleText(el, context);
@@ -699,40 +715,6 @@
         }
     }
 
-    function collectAttributeTextCandidates(row, out, context = null) {
-        if (context?.row === row) {
-            scanRowSignals(row, context);
-            out.push(...context.attributeTextCandidates);
-            return;
-        }
-
-        const candidates = [];
-        for (const el of getContextElements(context, row, 160)) {
-            if (
-                !(el instanceof Element) ||
-                isOwnUi(el) ||
-                isRoleDecoration(el, context) ||
-                isHiddenNonMessageUi(el, row)
-            ) {
-                continue;
-            }
-            for (const attr of Array.from(el.attributes)) {
-                const name = attr.name.toLowerCase();
-                if (!isClientTextAttrName(name) && name !== "aria-label" && name !== "title") continue;
-                if (
-                    (name === "aria-label" || name === "title") &&
-                    !isHiddenWithin(el, row, context) &&
-                    !BLIND_SIGNAL_RE.test(attr.value)
-                ) {
-                    continue;
-                }
-                parseClientTextValue(attr.value, candidates);
-            }
-        }
-        if (context?.row === row) context.attributeTextCandidates = candidates;
-        out.push(...candidates);
-    }
-
     function isBlindNoticeText(text) {
         const normalized = normSpace(text);
         if (!normalized) return false;
@@ -746,18 +728,15 @@
     }
 
     function isRoleOnlyText(text) {
-        return ROLE_LABEL_EXACT_RE.test(normSpace(text));
+        return Boolean(text) && ROLE_LABEL_EXACT_RE.test(normSpace(text));
     }
 
     function isAuthorCandidateElement(el) {
-        return (
-            el instanceof Element &&
-            (Boolean(normSpace(getAttr(el, "data-author-name"))) || el.matches(AUTHOR_SELECTORS))
-        );
+        return el instanceof Element && el.matches(AUTHOR_SELECTORS);
     }
 
     function getRoleDataText(el) {
-        if (!(el instanceof Element)) return "";
+        if (!(el instanceof Element) || !el.matches(ROLE_DATA_SELECTOR)) return "";
         return [
             getAttr(el, "data-role"),
             getAttr(el, "data-badge"),
@@ -788,43 +767,19 @@
         return false;
     }
 
-    function isMessageTextElement(el, row) {
-        if (!(el instanceof Element) || el === row || isAuthorCandidateElement(el)) return false;
-        if (hasAuthorAncestor(el, row) || el.querySelector(AUTHOR_SELECTORS)) return false;
-        if (ROLE_ATTR_RE.test(getRoleDataText(el))) return false;
-        return el.matches(MESSAGE_TEXT_SELECTORS);
-    }
-
-    function getAuthorCandidateElements(row, context = null) {
-        if (context?.row === row) {
-            scanRowSignals(row, context);
-            return context.authorElements;
-        }
-        const elements = getContextElements(context, row).filter(
-            (el) =>
-                el !== row &&
-                el instanceof Element &&
-                el.matches(AUTHOR_SELECTORS) &&
-                !isOwnUi(el) &&
-                !isHiddenWithin(el, row, context)
-        );
-        if (context?.row === row) context.authorElements = elements;
-        return elements;
-    }
-
-    function getFirstMessageTextElement(row, context = null) {
-        if (context?.row === row) {
-            scanRowSignals(row, context);
-            return context.firstMessageEl;
-        }
-        const first = getContextElements(context, row).find((el) => isMessageTextElement(el, row)) || null;
-        if (context?.row === row) context.firstMessageEl = first;
-        return first;
+    function isMessageTextCandidate(el, row) {
+        if (el === row || !el.matches(MESSAGE_TEXT_SELECTORS)) return false;
+        return !hasAuthorAncestor(el, row) && !el.querySelector(AUTHOR_SELECTORS);
     }
 
     function isInsideMessageTextElement(el, row) {
         const messageEl = el instanceof Element ? el.closest(MESSAGE_TEXT_SELECTORS) : null;
-        return Boolean(messageEl && isMessageTextElement(messageEl, row));
+        return Boolean(
+            messageEl &&
+            !isAuthorCandidateElement(messageEl) &&
+            isMessageTextCandidate(messageEl, row) &&
+            !ROLE_ATTR_RE.test(getRoleDataText(messageEl))
+        );
     }
 
     function isBeforeElement(el, target) {
@@ -837,7 +792,6 @@
     }
 
     function isAuthorRoleAreaElement(el, authorElements, firstMessageEl) {
-        if (!(el instanceof Element) || isOwnUi(el)) return false;
         if (authorElements.some((authorEl) => el === authorEl || el.contains(authorEl) || authorEl.contains(el))) {
             return true;
         }
@@ -845,33 +799,34 @@
     }
 
     function isRoleSignalElement(el, row, authorElements, firstMessageEl, context = null) {
-        if (!(el instanceof Element) || isOwnUi(el)) return false;
+        const directRole = ROLE_CLASS_RE.test(getClassText(el)) || ROLE_ATTR_RE.test(getRoleDataText(el));
+        if (!directRole && !ROLE_SIGNAL_ELEMENT_RE.test(getRoleSignalAttrText(el))) return false;
         if (el.closest(ROLE_POPUP_SELECTOR) || isHiddenWithin(el, row, context)) return false;
         if (isInsideMessageTextElement(el, row)) return false;
         if (el !== row && !isAuthorRoleAreaElement(el, authorElements, firstMessageEl)) return false;
 
-        const roleDataText = getRoleDataText(el);
-        if (ROLE_ATTR_RE.test(roleDataText)) return true;
-        if (ROLE_CLASS_RE.test(getClassText(el))) return true;
-
-        const roleSignalAttrText = getRoleSignalAttrText(el);
-        if (!ROLE_SIGNAL_ELEMENT_RE.test(roleSignalAttrText)) return false;
+        if (directRole) return true;
         if (ROLE_ATTR_RE.test(getRoleLabelText(el))) return true;
         return isRoleOnlyText(getVisibleText(el, context));
     }
 
     function pickHiddenOriginalText(row, visibleText, author, context = null) {
         const candidates = [];
-        collectAttributeTextCandidates(row, candidates, context);
-
-        let hiddenElements = context?.row === row ? context.hiddenElements : null;
-        if (!hiddenElements) {
-            hiddenElements = getContextElements(context, row).filter((el) => {
-                if (el === row || !(el instanceof Element) || isOwnUi(el) || isRoleDecoration(el, context))
-                    return false;
-                return isHiddenWithin(el, row, context);
-            });
-            if (context?.row === row) context.hiddenElements = hiddenElements;
+        const hiddenElements = [];
+        for (const el of context.elements) {
+            if (isOwnUi(el) || (el.hasAttributes() && isRoleDecoration(el, context))) continue;
+            const hidden = el !== row && isHiddenWithin(el, row, context);
+            if (hidden && isHiddenNonMessageUi(el, row, context)) continue;
+            if (hidden) hiddenElements.push(el);
+            if (!el.hasAttributes()) continue;
+            for (const attr of Array.from(el.attributes)) {
+                const name = attr.name.toLowerCase();
+                if (!isClientTextAttrName(name) && name !== "aria-label" && name !== "title") continue;
+                if ((name === "aria-label" || name === "title") && !hidden && !BLIND_SIGNAL_RE.test(attr.value)) {
+                    continue;
+                }
+                parseClientTextValue(attr.value, candidates);
+            }
         }
 
         for (const el of hiddenElements) {
@@ -959,7 +914,14 @@
         return Boolean(nickname && body && isBeforeElement(nickname, body));
     }
 
-    function readPageMessage(row, parsed, keepOriginal = false, verifyLiveChannel = false) {
+    function readPageMessage(
+        row,
+        parsed,
+        keepOriginal = false,
+        verifyLiveChannel = false,
+        before = null,
+        check = null
+    ) {
         const textEl = parsed?.textEl;
         if (!(row instanceof Element) || !(textEl instanceof Element) || !row.contains(textEl)) return null;
         const byClass = textEl.closest(MESSAGE_CONTAINER_SELECTOR);
@@ -973,7 +935,7 @@
         const path = location.pathname;
         const identity = getCacheMessageIdentity(row, textEl);
         const reuseSignal = getCacheRowReuseSignal(row);
-        const visibleText = getVisibleText(textEl);
+        const visibleText = getVisibleText(textEl, before);
         const roomRole = Object.hasOwn(parsed, "domRoomRole") ? parsed.domRoomRole : parsed.roomRole;
         const verifiedMarkType = Object.hasOwn(parsed, "domVerifiedMarkType")
             ? parsed.domVerifiedMarkType
@@ -989,8 +951,16 @@
                           : [parsed.author, visibleText, keepOriginal === true]
                   )
                 : null;
-            container.dispatchEvent(new CustomEvent(PAGE_ORIGINAL_REQUEST_EVENT, { bubbles: true, detail }));
-            const raw = container.getAttribute(PAGE_MESSAGE_ATTR);
+            // 임시 속성 정리도 DOM·스타일을 바꿀 수 있어, 정리가 끝난 뒤의 행으로 검증한다.
+            let raw, original;
+            try {
+                container.dispatchEvent(new CustomEvent(PAGE_ORIGINAL_REQUEST_EVENT, { bubbles: true, detail }));
+                raw = container.getAttribute(PAGE_MESSAGE_ATTR);
+                original = normSpace((container.getAttribute(PAGE_ORIGINAL_ATTR) || "").slice(0, 2000));
+            } finally {
+                container.removeAttribute(PAGE_ORIGINAL_ATTR);
+                container.removeAttribute(PAGE_MESSAGE_ATTR);
+            }
             if (raw === null)
                 return document.documentElement.hasAttribute("data-cheese-spanner-chat-timestamp-page-ready")
                     ? { message: null }
@@ -1015,7 +985,10 @@
                 !isValidPageMetadata(message)
             )
                 return { message: null };
-            const current = parseChatRow(row);
+            // MAIN 요청은 동기여도 네이티브 핸들러가 행을 교체하거나 숨길 수 있다.
+            // 요청 전후 읽기를 분리하고, 각각의 한 번의 읽기 안에서만 가시성을 공유한다.
+            const after = createRowParseContext(row, { identityOnly: true });
+            const current = parseChatRow(row, after);
             if (
                 !row.isConnected ||
                 !row.contains(container) ||
@@ -1030,10 +1003,10 @@
                 current.textKey !== parsed.textKey ||
                 getCacheMessageIdentity(row, textEl) !== identity ||
                 getCacheRowReuseSignal(row) !== reuseSignal ||
-                getVisibleText(textEl) !== visibleText
+                getVisibleText(textEl, after) !== visibleText
             )
                 return { message: null };
-            const original = normSpace((container.getAttribute(PAGE_ORIGINAL_ATTR) || "").slice(0, 2000));
+            if (check) check.after = after;
             const cleanOriginal = isBlindNoticeText(original) ? "" : original;
             return {
                 message,
@@ -1042,9 +1015,6 @@
             };
         } catch (_) {
             return { message: null };
-        } finally {
-            container.removeAttribute(PAGE_ORIGINAL_ATTR);
-            container.removeAttribute(PAGE_MESSAGE_ATTR);
         }
     }
 
@@ -1054,29 +1024,8 @@
         return readPageMessage(row, parsed, true)?.original || "";
     }
 
-    function hasBlindSignal(row, messageText, hiddenText, context = null) {
-        if (isBlindNoticeText(messageText)) return true;
-        const attrText = getTreeAttrText(row, 120, context);
-        return Boolean(hiddenText && BLIND_SIGNAL_RE.test(attrText));
-    }
-
-    function getRoleSignalElements(row, context = null) {
-        if (context?.row === row) {
-            scanRowSignals(row, context);
-            return context.roleSignalElements;
-        }
-        const authorElements = getAuthorCandidateElements(row, context);
-        const firstMessageEl = getFirstMessageTextElement(row, context);
-        const elements = getContextElements(context, row, 120);
-        const roleElements = elements.filter((el) =>
-            isRoleSignalElement(el, row, authorElements, firstMessageEl, context)
-        );
-        if (context?.row === row) context.roleSignalElements = roleElements;
-        return roleElements;
-    }
-
-    function getRoleBadgeSrc(row, context = null) {
-        for (const el of getRoleSignalElements(row, context)) {
+    function getRoleBadgeSrc(roleElements) {
+        for (const el of roleElements) {
             if (el.tagName !== "IMG" || !isRoleOnlyText(getAttr(el, "alt"))) continue;
             const src = root.utils.normalizeChzzkImageUrl(getAttr(el, "src"));
             if (src && src.length <= 500) return src;
@@ -1084,11 +1033,11 @@
         return "";
     }
 
-    function detectDomRoomRole(row, context = null) {
+    function detectDomRoomRole(roleElements, context) {
         let managerScore = 0;
         let broadcasterScore = 0;
 
-        for (const el of getRoleSignalElements(row, context)) {
+        for (const el of roleElements) {
             const roleDataText = getRoleDataText(el);
             const roleSignalAttrText = getRoleSignalAttrText(el);
             const canUseLabelText = ROLE_SIGNAL_ELEMENT_RE.test(roleSignalAttrText);
@@ -1182,18 +1131,32 @@
             return;
         }
         if (node.nodeType !== Node.ELEMENT_NODE) return;
-        if (isOwnUi(node) || node.matches(EXCLUDED_TEXT_SELECTOR) || isHiddenWithin(node, boundary, context)) return;
+        if (
+            (node === boundary && isOwnUi(node)) ||
+            node.matches(EXCLUDED_TEXT_SELECTOR) ||
+            isElementHidden(node, context)
+        )
+            return;
         if (node.tagName === "IMG") {
-            if (getBodyImageToken(node)) appendNativeBodyPart(parts, "image", getNativeEmojiUrl(getAttr(node, "src")));
+            if (bodyImageName(getAttr(node, "alt"), getAttr(node, "title")) !== null)
+                appendNativeBodyPart(parts, "image", getNativeEmojiUrl(getAttr(node, "src")));
             return;
         }
-        for (const child of node.childNodes) getNativeBodyParts(child, boundary, parts, context);
+        for (let child = node.firstChild; child; child = child.nextSibling) {
+            getNativeBodyParts(child, boundary, parts, context);
+        }
     }
 
-    function nativeTextMatches(parsed, message) {
+    function nativeTextMatches(parsed, message, context) {
         if ((message.status !== "NORMAL" && message.status !== "CBOTBLIND") || typeof message.normalText !== "string")
             return null;
         if (!(parsed.textEl instanceof Element)) return false;
+        // MAIN 응답 직후 읽은 조각만 재사용한다. 화면 표시와 달리 원문은 조각 사이에
+        // 공백을 넣지 않는다. 코드나 이미지가 있으면 아래에서 순서와 URL까지 대조한다.
+        const confirmed = context?.messageTextCache?.get(parsed.textEl);
+        const raw = confirmed?.nativeText;
+        if (raw != null && !/\{:\w+:\}/.test(message.normalText))
+            return normSpace(raw) === normSpace(message.normalText);
         const expected = [];
         let start = 0;
         // 원문 코드와 파일 이름은 서로 다를 수 있다. MAIN이 검증한 현재 메시지의 URL만 대응시킨다.
@@ -1207,8 +1170,10 @@
             start = match.index + match[0].length;
         }
         appendNativeBodyPart(expected, "text", message.normalText.slice(start));
-        const visible = [];
-        getNativeBodyParts(parsed.textEl, parsed.textEl, visible, { hiddenCache: new WeakMap() });
+        const visible = confirmed?.nativeParts ?? [];
+        if (raw != null) appendNativeBodyPart(visible, "text", raw);
+        else if (!confirmed?.nativeParts)
+            getNativeBodyParts(parsed.textEl, parsed.textEl, visible, context ?? { hiddenCache: new WeakMap() });
         const expectedParts = normalizedNativeBodyParts(expected);
         const visibleParts = normalizedNativeBodyParts(visible);
         return (
@@ -1222,7 +1187,7 @@
     // source=null은 브리지 대상이 아닌 기존 DOM 행, {message:null}은 현재 네이티브 행 판독 실패다.
     // 방 역할과 인증 종류는 각각 missing일 때만 DOM을 보완한다. 알려진 일반 사용자·미지원 값은
     // 이전 행에 남은 배지로 승격하지 않으며, NORMAL 본문 불일치·블라인드 안내 미도착은 함께 보류한다.
-    function enrichChatRole(parsed, source) {
+    function enrichChatRole(parsed, source, checkedContext) {
         const domRoomRole = Object.hasOwn(parsed, "domRoomRole")
             ? parsed.domRoomRole
             : parsed.roomRole || (parsed.role === "broadcaster" || parsed.role === "manager" ? parsed.role : "unknown");
@@ -1245,7 +1210,7 @@
             const message = source.message;
             const nativeRole = message ? readNativeRoomRole(message) : null;
             const nativeMark = message ? readNativeVerifiedMark(message) : null;
-            const matches = message ? nativeTextMatches(parsed, message) : null;
+            const matches = message ? nativeTextMatches(parsed, message, checkedContext) : null;
             const metadataMissing = nativeRole?.state === "missing" && nativeMark?.state === "missing";
             result.nativeTextMatches = matches;
             result.nativeCoherent = !message
@@ -1284,7 +1249,9 @@
         let current = textEl instanceof Element && row.contains(textEl) ? textEl : row;
         while (current instanceof Element) {
             for (const attr of MESSAGE_ID_ATTRS) {
-                const value = normSpace(getAttr(current, attr));
+                const raw = getAttr(current, attr);
+                if (!raw) continue;
+                const value = normSpace(raw);
                 if (value) return `${attr}:${value}`;
             }
             if (current === row) break;
@@ -1330,24 +1297,30 @@
         });
     }
 
-    function parseChatRow(row) {
-        const context = createRowParseContext(row);
-        const authorTarget = pickAuthorTarget(row, context);
+    function parseChatRow(row, context = createRowParseContext(row)) {
+        const { authorElements, messageElements, roleElements, treeAttrText } = scanRowSignals(row, context);
+        const authorTarget = pickAuthorTarget(row, context, authorElements);
         const author = authorTarget.text;
-        const textTarget = pickMessageTextTarget(row, context);
+        const textTarget = pickMessageTextTarget(messageElements, context);
         let text = textTarget.text || getVisibleText(row, context);
         if (!textTarget.text && author && text === author) text = "";
         // 정체성 비교 전용 본문 값이에요. 본문 이미지가 없으면 text와 같아요.
         const textKey = textTarget.text ? textTarget.textKey : text;
-        const hiddenText = pickHiddenOriginalText(row, text, author, context);
-        const isBlind = hasBlindSignal(row, text, hiddenText, context);
-        const roomRole = detectDomRoomRole(row, context);
+        const roomRole = detectDomRoomRole(roleElements, context);
         const verifiedMarkType = detectDomVerifiedMarkType(row, authorTarget.el, context);
+        if (context.identityOnly)
+            return { author, authorEl: authorTarget.el, textKey, textEl: textTarget.el, roomRole, verifiedMarkType };
+        // 안내 문구나 블라인드 속성이 있어야 숨겨진 본문 후보를 사용할 수 있다.
+        // 일반 행에서는 관계없는 하위 요소의 스타일을 읽거나 속성 JSON을 해석하지 않는다.
+        const notice = isBlindNoticeText(text);
+        const possibleBlind = notice || BLIND_SIGNAL_RE.test(treeAttrText);
+        const hiddenText = possibleBlind ? pickHiddenOriginalText(row, text, author, context) : "";
+        const isBlind = notice || Boolean(hiddenText);
         const role = collectionRole(roomRole, verifiedMarkType);
         let badges = role ? getAuthorBadges(authorTarget.el, row, context) : [];
         if (role && !badges.length) {
             // 역할 뱃지가 닉네임 영역 밖에 있는 마크업 폴백.
-            const roleBadgeSrc = getRoleBadgeSrc(row, context);
+            const roleBadgeSrc = getRoleBadgeSrc(roleElements);
             if (roleBadgeSrc) badges = [{ src: roleBadgeSrc, alt: roleLabel(role) }];
         }
         const authorColor = role ? getAuthorColor(authorTarget.el) : "";
@@ -1387,10 +1360,13 @@
         BLIND_SIGNAL_RE,
         CHAT_TIMESTAMP_ATTR,
         isOwnUi,
+        matchesOwnUi,
         getAttr,
         getClassText,
         getElementAttrText,
+        hasVisibleText,
         getVisibleText,
+        createRowParseContext,
         hasNativeMessageStructure,
         isBlindNoticeText,
         readPageOriginalText,

@@ -36,6 +36,7 @@ function fixture(t, fetcher = async () => response()) {
         }
     );
     const w = dom.window;
+    w.chrome = { runtime: { id: "test-extension" } };
     const doc = w.document;
     let apply, route, mutations;
     let videoReads = 0;
@@ -104,6 +105,8 @@ function fixture(t, fetcher = async () => response()) {
     w.CheeseSpanner = {
         utils: {
             isLiveAdBreakActive: w.CheeseSpanner.utils.isLiveAdBreakActive,
+            playerMutations: w.CheeseSpanner.utils.playerMutations,
+            createContextLossGuard: w.CheeseSpanner.utils.createContextLossGuard,
             removeClonedPlayerControls: w.CheeseSpanner.utils.removeClonedPlayerControls,
             bindFeatureOptions(fn) {
                 apply = fn;
@@ -245,6 +248,22 @@ function fixture(t, fetcher = async () => response()) {
         },
     };
 }
+
+test("context loss during an open stream panel cancels its pending request, samples and menu", (t) => {
+    const f = fixture(t, () => new Promise(() => {}));
+    f.open();
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.timers.size, 1);
+    delete f.w.chrome.runtime.id;
+    f.tick();
+    assert.equal(f.timers.size, 0);
+    assert.equal(f.requests[0].signal.aborted, true);
+    assert.equal(settingsItem(f), null);
+    assert.equal(f.text(), undefined);
+    f.apply(true);
+    f.w.dispatchEvent(new f.w.Event("pageshow"));
+    assert.equal(settingsItem(f), null);
+});
 
 test("native settings open and close stream information without changing existing menu items or background sampling", (t) => {
     const f = fixture(t);

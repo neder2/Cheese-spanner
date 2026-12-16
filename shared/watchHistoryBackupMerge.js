@@ -331,11 +331,12 @@
         return out;
     }
 
-    function capacity(history, maxStorageBytes) {
+    function capacity(history, maxStorageBytes, extendedRangeBudget) {
         const entries = Object.values(history.entries);
         if (entries.length > LIMITS.records || Object.keys(history.recordAliases || {}).length > LIMITS.recordAliases)
             fail("LIMIT_EXCEEDED");
         let activities = 0;
+        let extended = 0;
         for (const entry of entries) {
             for (const [key, max] of [
                 ["sessionDetails", LIMITS.sessionDetails],
@@ -351,9 +352,11 @@
             )
                 fail("LIMIT_EXCEEDED");
             activities += entry.activities?.length || 0;
+            if (extendedRangeBudget)
+                extended += globalThis.CheeseSpanner.utils.watchHistoryStorage.extendedRangeBytes(entry);
         }
-        if (activities > LIMITS.messagesTotal || backup.byteLength(JSON.stringify(history)) > maxStorageBytes)
-            fail("LIMIT_EXCEEDED");
+        const bytes = backup.byteLength(JSON.stringify(history)) - Math.min(extended, extendedRangeBudget);
+        if (activities > LIMITS.messagesTotal || bytes > maxStorageBytes) fail("LIMIT_EXCEEDED");
     }
 
     function deletionBarrier(history, relatedIds) {
@@ -634,7 +637,7 @@
     function mergeBackup(
         rawHistory,
         rawBackup,
-        { now = Date.now(), maxStorageBytes = DEFAULT_MAX_STORAGE_BYTES } = {}
+        { now = Date.now(), maxStorageBytes = DEFAULT_MAX_STORAGE_BYTES, extendedRangeBudget = 0 } = {}
     ) {
         const file = backup.validateBackup(rawBackup, { now });
         if (rawHistory !== undefined && (!rawHistory || typeof rawHistory !== "object" || Array.isArray(rawHistory)))
@@ -754,7 +757,7 @@
         if (changed) {
             history.version = Math.max(number(history.version), 3);
             history.updatedAt = Math.max(now, number(history.updatedAt) + 1);
-            capacity(history, maxStorageBytes);
+            capacity(history, maxStorageBytes, extendedRangeBudget);
         }
         const summary = {
             ...backup.summarizeBackup(file),

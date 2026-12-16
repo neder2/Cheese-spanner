@@ -213,8 +213,9 @@
     function clearRouteMediaGate() {
         const gate = routeMediaGate;
         routeMediaGate = null;
-        if (!gate) return;
-        for (const type of ROUTE_MEDIA_LOAD_EVENTS) gate.video.removeEventListener(type, gate.onLoad, true);
+        const video = gate?.videoRef.deref();
+        if (!video) return;
+        for (const type of ROUTE_MEDIA_LOAD_EVENTS) video.removeEventListener(type, gate.onLoad, true);
     }
 
     // URL이 먼저 바뀌면 같은 video에 이전 방송·영상이 남아 있다. 새 매체가 실제로 로드되기 전(소스 변경이나
@@ -231,11 +232,13 @@
         if (!(video instanceof HTMLVideoElement)) return;
         const source = readLooseProp(video, "currentSrc");
         // 아직 이전 경로의 스트림으로 막혀 있던 매체는 그 경로의 것으로 남기고, 아니면 떠나는 경로의 매체로 기억한다.
-        const stillGated = previousGate?.video === video && previousGate.source === source;
+        const stillGated = previousGate?.videoRef.deref() === video && previousGate.source === source;
         if (!stillGated) rememberRouteMediaOwner(video, previousRouteKey);
         const owner = routeMediaOwners.get(video);
         if (owner?.source === source && owner.route === nextRouteKey) return;
-        const gate = { video, source, onLoad: null, withheldSelection: false };
+        // 영상이 일시적으로 분리됐다가 돌아오면 같은 매체인지 계속 확인한다.
+        // 로드 이벤트 없이 버린 영상과 그 부모의 채팅 목록까지 붙잡지는 않는다.
+        const gate = { videoRef: new WeakRef(video), source, onLoad: null, withheldSelection: false };
         gate.onLoad = () => {
             if (routeMediaGate !== gate) return;
             releaseRouteMediaGate(gate);
@@ -251,12 +254,12 @@
     function releaseRouteMediaGate(gate) {
         if (routeMediaGate !== gate) return;
         clearRouteMediaGate();
-        if (vodGuardVideo === gate.video) restartVodStartupWait(gate.video);
+        if (vodGuardVideo && vodGuardVideo === gate.videoRef.deref()) restartVodStartupWait(vodGuardVideo);
     }
 
     function isStaleRouteMedia(video) {
         const gate = routeMediaGate;
-        if (!gate || gate.video !== video) return false;
+        if (!video || gate?.videoRef.deref() !== video) return false;
         if (readLooseProp(video, "currentSrc") === gate.source) return true;
         releaseRouteMediaGate(gate);
         return false;
@@ -1543,7 +1546,7 @@
     }
 
     function readVodStreamQualities(video) {
-        if (routeMediaGate?.video === video) return null;
+        if (routeMediaGate?.videoRef.deref() === video) return null;
         const native = window.CheeseSpannerVodNative;
         const host = getNativeVodHost(video);
         const player = host && native?.find(host, video);
@@ -2697,6 +2700,7 @@
 
     function mutationCouldAffectPlayer(mutation) {
         if (mutation.type !== "childList") return false;
+        if (mutation.target?.closest?.("#aside-chatting, #vod-aside, #sidebar")) return false;
         for (const node of mutation.addedNodes || []) {
             if (!(node instanceof Element)) continue;
             if (node.closest(EXTENSION_PREVIEW_VIDEO_SELECTOR)) continue;

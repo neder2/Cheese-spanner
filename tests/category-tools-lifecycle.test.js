@@ -11,6 +11,7 @@ function createFixture(t) {
     );
     t.after(() => dom.window.close());
     const { window } = dom;
+    window.chrome = { runtime: { id: "test-extension" } };
     function rect(element, left, top, width, height) {
         element.getBoundingClientRect = () => ({
             x: left,
@@ -43,6 +44,7 @@ function createFixture(t) {
     const load = (file) => window.eval(fs.readFileSync(path.join(__dirname, "..", file), "utf8"));
     load("shared/settings.js");
     load("shared/data.js");
+    load("content.js");
     load("shared/categoryExclusions.js");
     window.setTimeout = (callback) => {
         const id = ++timerId;
@@ -343,6 +345,46 @@ test("count-only never starts on category, video, clip or player routes", async 
     }
     assert.equal(requests.length, 0);
     hooks.disable();
+});
+
+test("category context loss cancels pending list work and keeps the old page retired", async (t) => {
+    const { dom, hooks, mutation, disconnected, requests } = createFixture(t);
+    dom.reconfigure({ url: "https://chzzk.naver.com/lives" });
+    hooks.options(countOnly);
+    const applying = hooks.apply();
+    assert.equal(requests.length, 1);
+    delete dom.window.chrome.runtime.id;
+    const target = dom.window.document.getElementById("grid");
+    mutation({ type: "childList", target, addedNodes: [], removedNodes: [] });
+    assert.equal(disconnected(), true);
+    assert.equal(requests[0].signal.aborted, true);
+    requests[0].resolve(globalPage([globalRow(1, 30)]));
+    await applying;
+    await settle();
+    hooks.options(countOnly);
+    hooks.pageChange();
+    assert.equal(disconnected(), true);
+    assert.equal(dom.window.document.querySelector(".bcgt-live-count"), null);
+    assert.equal(requests.length, 1);
+});
+
+test("the listing observer skips chat rows after leaving a category for a live broadcast", (t) => {
+    const { dom, hooks, mutation, scheduledApplies } = createFixture(t);
+    hooks.options({ categoryToolsEnabled: true });
+    dom.reconfigure({ url: "https://chzzk.naver.com/live/" + "a".repeat(32) });
+    hooks.pageChange();
+    const log = dom.window.document.createElement("aside");
+    dom.window.document.body.append(log);
+    const closest = t.mock.method(log, "closest");
+    const before = scheduledApplies();
+    mutation({
+        type: "childList",
+        target: log,
+        addedNodes: [dom.window.document.createElement("div")],
+        removedNodes: [],
+    });
+    assert.equal(closest.mock.callCount(), 0);
+    assert.equal(scheduledApplies(), before);
 });
 
 test("observer restores a removed count bar once without restarting its request", async (t) => {

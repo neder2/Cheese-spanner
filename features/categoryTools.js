@@ -154,6 +154,7 @@
     let categoryStoreLoading = false;
     let categoryStoreError = null;
     let categorySubscription = null;
+    let removeCategoryListener = null;
     let categoryStateRestored = false;
     const CATEGORY_ADD_ID = "cheese-spanner-category-add-panel";
     const CATEGORY_SUMMARY_ID = "cheese-spanner-category-exclusions";
@@ -189,6 +190,7 @@
     const loadingReasons = new Set();
     const {
         bindFeatureOptions,
+        createContextLossGuard,
         createMutationObserverSync,
         createThrottledDomSync,
         fetchJson,
@@ -312,6 +314,7 @@
         hasScrollRoom: hasPendingScrollRoom,
     });
     const scheduleThrottledApply = createThrottledDomSync(runScheduledApply, 160);
+    const stopIfContextLost = createContextLossGuard(() => handleDocumentEnd({ persisted: false }));
 
     function isFeatureEnabled() {
         return featureOptionsReady && featureOptions.categoryToolsEnabled;
@@ -524,13 +527,14 @@
         };
         categorySubscription = subscription;
         categoryStateRestored = false;
-        globalThis.chrome?.storage?.onChanged?.addListener?.(subscription);
+        removeCategoryListener = CheeseSpanner.utils.startStorageChangeListener(subscription, "local");
         readCategoryState(0);
     }
 
     function stopCategoryExclusionRuntime() {
         cancelCategoryReadRetry();
-        if (categorySubscription) globalThis.chrome?.storage?.onChanged?.removeListener?.(categorySubscription);
+        removeCategoryListener?.();
+        removeCategoryListener = null;
         categorySubscription = null;
         categoryStateRestored = false;
         categoryPending.clear();
@@ -3711,6 +3715,7 @@
     }
 
     function updateLiveElapsedBadgesNow(root = document) {
+        if (stopIfContextLost()) return;
         if (!root.querySelector(`[${LIVE_ELAPSED_BADGE_ATTR}="1"]`)) {
             clearLiveElapsedTimer();
             return;
@@ -3737,6 +3742,7 @@
     }
 
     function handleVisibilityChange() {
+        if (stopIfContextLost()) return;
         if (document.hidden) {
             clearLiveElapsedTimer();
             return;
@@ -5779,6 +5785,7 @@
     }
 
     function scheduleApply() {
+        if (documentEnded || stopIfContextLost()) return;
         if (!isRuntimeEnabled()) {
             removeToolsIfMounted();
             return;
@@ -5791,6 +5798,7 @@
     }
 
     async function runApply() {
+        if (documentEnded || stopIfContextLost()) return;
         if (applying) {
             applyQueued = true;
             return;
@@ -5950,6 +5958,7 @@
                 ],
             },
             onMutations: () => {
+                if (stopIfContextLost()) return;
                 if (categoryAddView && (!categoryAddView.menu.isConnected || !categorySummaryView?.root.isConnected)) {
                     closeCategoryAdd();
                     categoryAddView.menu.remove();
@@ -5964,6 +5973,8 @@
                 }
             },
             shouldIgnoreMutations: (mutations) => {
+                // 경로 전환 정리는 위에서 수행한다. 라이브 채팅을 방송 카드로 검사하지 않는다.
+                if (!shouldApplyTools()) return true;
                 const sidebar = document.getElementById("sidebar");
                 let shouldIgnore = true;
                 for (const mutation of mutations) {
@@ -6033,6 +6044,7 @@
     }
 
     function handlePageChange() {
+        if (documentEnded || stopIfContextLost()) return;
         if (location.href !== lastUrl) {
             if (!["/lives", "/videos"].includes(location.pathname)) liveListRefreshedAt = 0;
             scheduleThrottledApply.cancel?.();
@@ -6044,6 +6056,7 @@
     }
 
     function handlePageShow(event) {
+        if (stopIfContextLost()) return;
         if (!document.hidden && categoryStoreError?.retryOnShow) readCategoryState();
         // 뒤로-앞으로 캐시에서 복귀하면 문서에 남아 있는 검색 조건을 '이어서 적용 중'으로 알린다.
         if (!event?.persisted || !isFeatureEnabled() || !hasAppliedConditions()) return;
@@ -6052,6 +6065,7 @@
     }
 
     function handleDocumentEnd(event) {
+        if (documentEnded) return;
         liveListRefreshedAt = 0;
         if (event.persisted) {
             closeMenu();
@@ -6084,7 +6098,7 @@
     }
 
     function installRuntime() {
-        if (documentEnded) return;
+        if (documentEnded || stopIfContextLost()) return;
         syncCategoryExclusionRuntime();
         if (runtimeInstalled) return;
         runtimeInstalled = true;
@@ -6110,6 +6124,7 @@
     }
 
     function applyOptions(options) {
+        if (documentEnded || stopIfContextLost()) return;
         const prev = featureOptions;
         featureOptions = options;
         syncCategoryExclusionRuntime();

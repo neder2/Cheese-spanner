@@ -48,6 +48,8 @@
     ];
     const {
         bindFeatureOptions,
+        createContextLossGuard,
+        outsideMessageLogs,
         createMutationObserverSync,
         normalizeCompact,
         startPageChangeDetection,
@@ -60,6 +62,11 @@
     let running = false;
     let route = location.pathname;
     let attempts = 0;
+    const stopIfContextLost = createContextLossGuard(() => {
+        removeRouteListener?.();
+        removeRouteListener = null;
+        stop();
+    });
 
     function requested() {
         return Boolean(options?.adblockPopupEnabled);
@@ -207,7 +214,7 @@
     }
 
     function inspect(entry) {
-        if (!running || !enabled() || route !== location.pathname) return;
+        if (!running || stopIfContextLost() || !enabled() || route !== location.pathname) return;
         const { root, parent } = entry;
         if (!root.isConnected || root.parentElement !== parent) {
             drop(root);
@@ -320,17 +327,20 @@
     }
 
     function onMutations(mutations) {
+        if (stopIfContextLost()) return;
         if (route !== location.pathname) {
             onRoute();
             return;
         }
         if (!running || !enabled()) return;
-        for (const mutation of mutations) {
-            for (const node of mutation.removedNodes || []) {
-                for (const root of entries.keys()) if (node === root || node.contains?.(root)) drop(root);
+        if (entries.size) {
+            for (const mutation of mutations) {
+                for (const node of mutation.removedNodes || []) {
+                    for (const root of entries.keys()) if (node === root || node.contains?.(root)) drop(root);
+                }
             }
         }
-        for (const mutation of mutations) {
+        for (const mutation of outsideMessageLogs(mutations)) {
             const target = mutation.target instanceof Element ? mutation.target : mutation.target.parentElement;
             const root = target?.closest(BACKDROP);
             if (root) consider(root);
@@ -348,6 +358,7 @@
     }
 
     function sync() {
+        if (stopIfContextLost()) return;
         if (requested() && !removeRouteListener) removeRouteListener = startPageChangeDetection(onRoute);
         if (!requested() && removeRouteListener) {
             removeRouteListener();

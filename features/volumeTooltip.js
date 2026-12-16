@@ -29,7 +29,7 @@
  *     - resumeContext/installResumeHandlers: 오디오 상태 변화·탭 복귀·사용자 조작 시 중단 상태 복구.
  *     - createButton/ensureButton/syncButtonState: 토글 버튼 DOM 삽입과 위치/라벨 동기화.
  *     - syncState: 옵션/라우트/비디오 변경에 따른 전체 상태 재계산 진입점.
- *     - installRuntime: MutationObserver + 페이지 변경 감지 설치(1회).
+ *     - installRuntime: 옵션이 켜지면 플레이어 교체를 관찰한다. 기존 오디오 연결은 꺼도 유지한다.
  */
 (() => {
     const TOOLTIP_ID = "cheese-spanner-volume-tooltip";
@@ -44,7 +44,13 @@
         "#cheese-spanner-skip-pill, #cheese-spanner-live-fast-forward, [data-bcfp-player-mount], [data-bcfp-tooltip], .bcfp-player, .bcmv-cell";
 
     const { normalizeOptions } = CheeseSpannerSettings;
-    const { bindFeatureOptions, getVideoViewportRect, injectStyleOnce, startPageChangeDetection } = CheeseSpanner.utils;
+    const {
+        bindFeatureOptions,
+        createContextLossGuard,
+        getVideoViewportRect,
+        injectStyleOnce,
+        startPageChangeDetection,
+    } = CheeseSpanner.utils;
 
     let featureOptions = normalizeOptions();
     let tooltipEl = null;
@@ -55,9 +61,13 @@
     let hoverObserver = null;
     let expansionObserver = null;
     let expansionPointer = null;
+    const stopIfContextLost = createContextLossGuard(() => {
+        uninstallHandlers();
+        hideTooltip();
+    });
 
     function isEnabled() {
-        return featureOptions.volumeTooltipEnabled;
+        return featureOptions.volumeTooltipEnabled && !stopIfContextLost();
     }
 
     function injectStyle() {
@@ -166,6 +176,7 @@
     }
 
     function onVolumeChange() {
+        if (stopIfContextLost()) return;
         updateTooltipText();
     }
 
@@ -192,6 +203,7 @@
         const visible = () => player?.classList.contains("pzp-pc--controls");
         let controlsShown = visible();
         hoverObserver = new MutationObserver((records) => {
+            if (stopIfContextLost()) return;
             const moved = records.some(({ removedNodes }) =>
                 Array.from(removedNodes).some((node) => node.contains(control) || node.contains(video))
             );
@@ -287,7 +299,7 @@
     }
 
     function handleMouseOut(event) {
-        if (!hoverControl) return;
+        if (!hoverControl || stopIfContextLost()) return;
         const pointer = { target: event.relatedTarget, clientX: event.clientX, clientY: event.clientY };
         const controls = getVolumeControlCandidates(pointer, watchedVideo?.closest("[data-bcvm-video-no]"));
         const next = getTooltipSlider(pointer, watchedVideo, controls);
@@ -380,11 +392,18 @@
     ].join(", ");
     const BUTTON_LABEL = "오디오 컴프레서";
     const EXTERNAL_COMPRESSOR_SELECTOR = ".knife-comp";
+    const MEDIA_CONTROL_SELECTOR = [
+        "video",
+        VOLUME_CONTROL_SELECTOR,
+        VOLUME_BUTTON_SELECTOR,
+        EXTERNAL_COMPRESSOR_SELECTOR,
+    ].join(", ");
     const SMOOTHING_SECONDS = 0.01;
 
     const { normalizeOptions } = CheeseSpannerSettings;
     const {
         bindFeatureOptions,
+        createContextLossGuard,
         createMutationObserverSync,
         createThrottledDomSync,
         getMainVideoElement,
@@ -393,6 +412,7 @@
         isPlaybackRoute,
         isVisible,
         mutationMatchesSelector,
+        playerMutations,
         isVideoInPictureInPicture,
         onReady,
         runtimeSendMessage,
@@ -416,10 +436,16 @@
     let buttonEl = null;
     let controlEl = null;
     let volumeSlider = null;
-    let runtimeInstalled = false;
+    let domObserver = null;
     let removePageChangeDetection = null;
     const auxiliaryViews = new Map();
     const scheduleSync = createThrottledDomSync(syncState, 240);
+    const stopIfContextLost = createContextLossGuard(() => {
+        stopPlayerWatch();
+        endOutputHold(true);
+        syncDisabledState();
+        document.removeEventListener(AUXILIARY, onAuxiliaryChange);
+    });
     const auxiliaryTarget = () =>
         CheeseSpanner.vodMultiview?.getAuxiliaries().find(({ index }) => index === auxiliaryIndex);
     function targetVideo() {
@@ -437,7 +463,7 @@
     }
 
     function saveCompressorState() {
-        if (auxiliary) return;
+        if (auxiliary || stopIfContextLost()) return;
         void runtimeSendMessage({
             type: STATE_MESSAGE,
             kind: "set",
@@ -446,6 +472,7 @@
     }
 
     function setCompressorActive(active) {
+        if (stopIfContextLost()) return;
         compressorActive = Boolean(active);
         saveCompressorState();
         syncState();
@@ -482,7 +509,7 @@
     }
 
     function setCompressorVolume(value) {
-        if (!Number.isFinite(value)) return;
+        if (!Number.isFinite(value) || stopIfContextLost()) return;
         endOutputHold(true);
         compressorVolume = normalizeCompressorVolume(value);
         saveCompressorState();
@@ -562,6 +589,7 @@
         const graph = video && graphs.get(video);
         return Boolean(
             !audioRecoveryStopped &&
+            !stopIfContextLost() &&
             usableVideo(video) &&
             activeVideo === video &&
             targetVideo() === video &&
@@ -1109,7 +1137,8 @@
     }
 
     function syncState() {
-        if (!optionsReady || audioRecoveryStopped) return;
+        if (!optionsReady || audioRecoveryStopped || stopIfContextLost()) return;
+        if (!featureEnabled() && !audioContext) return;
         const target = auxiliary ? auxiliaryTarget() : null;
         const video = auxiliary ? target?.video : targetVideo();
         if (activeVideo && activeVideo !== video) releaseActiveGraph();
@@ -1180,11 +1209,25 @@
         return mutation.target === controlEl || controlEl.contains(mutation.target);
     }
 
+    function stopPlayerWatch() {
+        scheduleSync.cancel();
+        domObserver?.disconnectAll();
+        domObserver = null;
+        removePageChangeDetection?.();
+        removePageChangeDetection = null;
+        // MediaElementSource를 이미 만든 영상은 원래 출력으로 되돌릴 수 없다.
+        // 우회 출력과 복귀 시 오디오 재개, 최종 문서 종료 때의 정리는 계속 유지한다.
+        if (!audioContext) {
+            window.removeEventListener("pagehide", handlePageHide, true);
+            window.removeEventListener("pageshow", handlePageShow, true);
+        }
+    }
+
     function installRuntime() {
-        if (runtimeInstalled) return;
-        runtimeInstalled = true;
+        if (domObserver || !optionsReady || !featureEnabled() || audioRecoveryStopped || stopIfContextLost()) return;
         if (!removePageChangeDetection) {
             removePageChangeDetection = startPageChangeDetection(() => {
+                if (stopIfContextLost()) return;
                 if (isPlaybackRoute()) syncState();
                 else {
                     removeButton();
@@ -1195,7 +1238,7 @@
         }
         window.addEventListener("pagehide", handlePageHide, true);
         window.addEventListener("pageshow", handlePageShow, true);
-        createMutationObserverSync({
+        domObserver = createMutationObserverSync({
             // childList만으로는 플레이어 지연 로드를 놓친다: 컨트롤이 DOM에 들어온 뒤
             // 상태 변화가 class 토글로만 일어나면 재동기화 기회가 없어 버튼이 영영 안 생긴다.
             options: {
@@ -1205,6 +1248,7 @@
                 attributeFilter: ["class", "style", "hidden", "aria-hidden"],
             },
             onMutations(mutations) {
+                if (stopIfContextLost()) return;
                 const auxiliaryPlayer = auxiliary ? auxiliaryTarget()?.player : null;
                 if (auxiliary && !auxiliaryPlayer) return;
                 if (
@@ -1217,23 +1261,20 @@
                     return;
                 }
                 if (
-                    mutations.some(
+                    playerMutations(mutations).some(
                         (mutation) =>
                             (!auxiliary || auxiliaryPlayer.contains(mutation.target)) &&
                             (auxiliary ||
                                 !(mutation.target instanceof Element) ||
                                 !mutation.target.closest("[data-bcvm-video-no]")) &&
                             !isOwnButtonMutation(mutation) &&
-                            (mutationMatchesSelector(mutation, "video") ||
+                            (mutationMatchesSelector(mutation, MEDIA_CONTROL_SELECTOR) ||
                                 (mutation.target instanceof Element &&
                                     mutation.target.closest(VOLUME_CONTROL_SELECTOR) &&
                                     mutationMatchesSelector(
                                         mutation,
                                         ".pzp-ui-slider__handler-wrap, .pzp-ui-progress"
-                                    )) ||
-                                mutationMatchesSelector(mutation, VOLUME_CONTROL_SELECTOR) ||
-                                mutationMatchesSelector(mutation, VOLUME_BUTTON_SELECTOR) ||
-                                mutationMatchesSelector(mutation, EXTERNAL_COMPRESSOR_SELECTOR))
+                                    )))
                     )
                 ) {
                     scheduleSync();
@@ -1244,6 +1285,7 @@
     }
 
     bindFeatureOptions((options) => {
+        if (stopIfContextLost()) return;
         if (featureOptions.audioCompressorEnabled !== options.audioCompressorEnabled) endOutputHold(true);
         featureOptions = options;
         optionsReady = true;
@@ -1251,6 +1293,11 @@
         if (clamped !== compressorVolume) {
             compressorVolume = clamped;
             if (stateReady && !auxiliary) saveCompressorState();
+        }
+        if (!featureEnabled() && !audioContext) {
+            stopPlayerWatch();
+            removeButton();
+            return;
         }
         installRuntime();
         syncState();
@@ -1260,15 +1307,15 @@
         installRuntime();
         syncState();
     });
-    if (auxiliary) {
-        document.addEventListener(AUXILIARY, syncState);
-        return output;
-    }
     const readSelection = () => (stateReady ? { active: compressorActive, volume: compressorVolume } : null);
-    document.addEventListener(AUXILIARY, () => {
+    function onAuxiliaryChange() {
+        if (stopIfContextLost()) return;
+        if (auxiliary) return syncState();
         for (const { index } of CheeseSpanner.vodMultiview?.getAuxiliaries() || []) {
             if (!auxiliaryViews.has(index))
                 auxiliaryViews.set(index, installCompressor(index, readSelection, outputChanges));
         }
-    });
+    }
+    document.addEventListener(AUXILIARY, onAuxiliaryChange);
+    if (auxiliary) return output;
 })();

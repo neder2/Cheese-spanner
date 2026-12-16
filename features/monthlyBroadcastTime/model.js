@@ -7,7 +7,7 @@
         pickVideoStartDateText,
         pickVideoEndDateText,
         parseChzzkDate,
-        normSpace,
+        normSpace = root.utils.compactSpaces,
         getKstParts,
         getKstDateKey,
         formatKstTime: formatKstClock,

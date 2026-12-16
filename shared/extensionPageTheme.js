@@ -11,11 +11,16 @@
     }
     // The options editor owns live previews and merges saved changes with unsaved edits.
     if (!preview) {
-        storage.onChanged.addListener((changes, area) => {
-            if (area !== "sync" || !Object.hasOwn(changes, "optionsTheme")) return;
+        const onChange = (changes) => {
+            if (!Object.hasOwn(changes, "optionsTheme")) return;
             changed = true;
             apply(changes.optionsTheme.newValue);
-        });
+        };
+        if (storage.sync.onChanged?.addListener) storage.sync.onChanged.addListener(onChange);
+        else
+            storage.onChanged?.addListener((changes, area) => {
+                if (area === "sync") onChange(changes);
+            });
     }
     storage.sync.get("optionsTheme", (values) => {
         if (chrome.runtime.lastError || changed || (preview && document.readyState !== "loading")) return;

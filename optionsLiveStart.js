@@ -6,7 +6,7 @@
         globalThis.CheeseSpannerLiveStart;
     const API_ACCESS_MESSAGE =
         "확장 사이트 액세스에서 치지직 API 접근이 꺼져 채널 확인 불가. 아래 ‘치지직 API 접근 허용’ 선택.";
-    const { storageGet, fetchJson } = CheeseSpanner.utils;
+    const { storageGet, fetchJson, startStorageChangeListener } = CheeseSpanner.utils;
     const input = document.getElementById("liveStartChannelInput");
     const add = document.getElementById("liveStartChannelAdd");
     const list = document.getElementById("liveStartChannelList");
@@ -277,16 +277,16 @@
             void updateHostAccess();
         });
     });
-    function onStorageChange(changes, area) {
-        if (area === "local" && Object.hasOwn(changes, CHANNELS_KEY)) void load();
-        else if (area === "local" && Object.hasOwn(changes, STATUS_KEY)) renderStatus(changes[STATUS_KEY].newValue);
+    function onStorageChange(changes) {
+        if (Object.hasOwn(changes, CHANNELS_KEY)) void load();
+        else if (Object.hasOwn(changes, STATUS_KEY)) renderStatus(changes[STATUS_KEY].newValue);
     }
     // Site access can also change on the browser's extension page while this page stays open.
     function onPermissionChange() {
         void updatePermission();
         void updateHostAccess();
     }
-    chrome?.storage?.onChanged?.addListener(onStorageChange);
+    const removeStorageListener = startStorageChangeListener(onStorageChange, "local");
     chrome?.permissions?.onAdded?.addListener(onPermissionChange);
     chrome?.permissions?.onRemoved?.addListener(onPermissionChange);
     window.addEventListener(
@@ -294,7 +294,7 @@
         () => {
             disposed = true;
             controller?.abort();
-            chrome?.storage?.onChanged?.removeListener(onStorageChange);
+            removeStorageListener?.();
             chrome?.permissions?.onAdded?.removeListener?.(onPermissionChange);
             chrome?.permissions?.onRemoved?.removeListener?.(onPermissionChange);
         },

@@ -15,6 +15,7 @@ function lateBodyFixture(t, { adblockPopupEnabled = false } = {}) {
         pretendToBeVisual: true,
     });
     const w = dom.window;
+    w.chrome = { runtime: { id: "test-extension" } };
     const timers = new Map();
     let now = 1;
     let nextTimer = 1;
@@ -76,6 +77,20 @@ function lateBodyFixture(t, { adblockPopupEnabled = false } = {}) {
 
     return { w, applyRequests, advance, attachBody, timers, now: () => now };
 }
+
+test("context loss cancels entry retries and releases the MAIN quality controller", async (t) => {
+    const f = lateBodyFixture(t);
+    await f.attachBody();
+    const state = () => JSON.parse(f.w.document.documentElement.getAttribute("data-cheese-spanner-auto-quality-state"));
+    assert.equal(state().enabled, true);
+    const count = f.applyRequests.length;
+    delete f.w.chrome.runtime.id;
+    f.w.document.body.append(f.w.document.createElement("video"));
+    await f.advance(10000);
+    assert.equal(state().enabled, false);
+    assert.equal(f.applyRequests.length, count);
+    assert.equal(f.timers.size, 0);
+});
 
 test("a late body does not turn the entry retry window into an endless request loop", async (t) => {
     const f = lateBodyFixture(t);

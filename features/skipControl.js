@@ -102,6 +102,7 @@
     const {
         PLAYER_SHORTCUT_PANEL_SELECTOR,
         bindFeatureOptions,
+        createContextLossGuard,
         createMutationObserverSync,
         createThrottledDomSync,
         // 공용 본영상 선택은 확장 미리보기와 네이티브 광고 영상(라이브 프리롤·미드롤 더미 포함)을 함께 뺀다.
@@ -119,6 +120,7 @@
         isVisible,
         isVodMultiviewInput,
         mutationMatchesSelector,
+        playerMutations,
         normalizeCompact: compact,
         onReady,
         pickLargestVisible,
@@ -163,9 +165,14 @@
     let keyboardHandlerInstalled = false;
     let liveResumeHandlersInstalled = false;
     const scheduleDomSync = createThrottledDomSync(syncPlaybackControls);
+    const stopIfContextLost = createContextLossGuard(() => {
+        if (persistTimer) clearTimeout(persistTimer);
+        persistTimer = null;
+        teardownRuntime();
+    });
 
     function isSkipEnabled() {
-        return featureOptions.skipControlEnabled;
+        return !stopIfContextLost() && featureOptions.skipControlEnabled;
     }
 
     function isKeyboardEnabled() {
@@ -248,6 +255,7 @@
         if (persistTimer) clearTimeout(persistTimer);
         persistTimer = setTimeout(() => {
             persistTimer = null;
+            if (stopIfContextLost()) return;
             persistInFlight += 1;
             // Saved through the worker's settings lock; a failure keeps the value in this document only.
             settingsStoreSet("sync", { skipSeconds })
@@ -432,7 +440,7 @@
     function startLiveTimeShiftSync(video = attachedVideo) {
         if (!(video instanceof HTMLVideoElement) || liveTimeShiftSyncTimer) return;
         liveTimeShiftSyncTimer = setInterval(() => {
-            if (attachedVideo) syncLiveTimeShiftGuard(attachedVideo);
+            if (!stopIfContextLost() && attachedVideo) syncLiveTimeShiftGuard(attachedVideo);
         }, LIVE_TIMESHIFT_SYNC_INTERVAL_MS);
     }
 
@@ -1526,7 +1534,7 @@
     }
 
     function handleSkipPillClick(event) {
-        if (!skipPillEl?.contains(event.target)) return;
+        if (stopIfContextLost() || !skipPillEl?.contains(event.target)) return;
 
         event.preventDefault();
         event.stopPropagation();
@@ -1546,7 +1554,7 @@
     }
 
     function handleSkipPillWheel(event) {
-        if (!skipPillEl?.contains(event.target)) return;
+        if (stopIfContextLost() || !skipPillEl?.contains(event.target)) return;
         // Ctrl+wheel and trackpad pinch stay with the browser zoom.
         if (event.ctrlKey) return;
 
@@ -1611,7 +1619,7 @@
     }
 
     function syncPlaybackControls() {
-        if (!runtimeInstalled || !isPlaybackRoute()) return;
+        if (!runtimeInstalled || stopIfContextLost() || !isPlaybackRoute()) return;
         const video = getMainVideoElement();
         ensureLiveResumeGuardAttached(video);
         const container = isLiveRoute() || isPillEnabled() ? findLeftButtonsContainer(video) : null;
@@ -1691,6 +1699,7 @@
     }
 
     function handlePageChange() {
+        if (stopIfContextLost()) return;
         if (location.href === lastUrl) return;
         lastUrl = location.href;
         clearRuntimeTimers();
@@ -1751,7 +1760,7 @@
             onMutations(mutations) {
                 handlePageChange();
                 if (!isSkipEnabled() || !isPlaybackRoute()) return;
-                if (mutations.some(mutationCouldAffectExtension)) scheduleDomSync();
+                if (playerMutations(mutations).some(mutationCouldAffectExtension)) scheduleDomSync();
             },
             onBodyReady() {
                 refreshDomObserverConfig();

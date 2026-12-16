@@ -11,10 +11,14 @@
  * 삭제 barrier 응답을 받으면 기존 세션을 버리고 현재 시각부터 새 세션으로 다시 추적한다.
  */
 (() => {
+    // 시크릿 탭의 기록은 워커에서도 거절한다. 이 문서에서는 활동 수집과 계정 조회도 시작하지 않는다.
+    if (globalThis.chrome?.extension?.inIncognitoContext) return;
+
     const WATCH_HISTORY_MESSAGE_TYPE = "cheese-spanner:watch-history-mutation";
     const WATCH_HISTORY_MESSAGE_VERSION = 1;
     const LIVE_DETAIL_API_BASE = "https://api.chzzk.naver.com/service/v2/channels";
     const TRACK_TICK_MS = 5000;
+    const LATE_TICK_MS = TRACK_TICK_MS * 1.5;
     const FLUSH_MS = 15000;
     const FLUSH_RETRY_BASE_MS = 5000;
     const FLUSH_RETRY_MAX_ATTEMPTS = 5;
@@ -25,12 +29,13 @@
     const LIVE_CONFIRMATION_STALE_MS = METADATA_REFRESH_MS * 1.5;
     const FETCH_TIMEOUT_MS = 10000;
     const MAX_TICK_SECONDS = 10;
-    const HISTORY_MAX_WATCHED_RANGES_PER_SESSION = 200;
+    const { maxSnapshotRanges, maxSessionRanges } = CheeseSpanner.utils.watchHistoryStorage;
+    const MAX_EARLIER_RANGES = maxSessionRanges - maxSnapshotRanges;
 
-    const { normalizeOptions } = CheeseSpannerSettings;
     const {
         addTitleHistory,
         bindFeatureOptions,
+        createContextLossGuard,
         cleanEntryTitle,
         compactSpaces,
         createMutationObserverSync,
@@ -42,13 +47,16 @@
         getNextKstDayStartMs,
         mergeWatchRanges,
         mutationMatchesSelector,
+        playerMutations,
         onReady,
         pickString,
         runtimeSendMessage,
         startPageChangeDetection,
     } = CheeseSpanner.utils;
 
-    let featureOptions = normalizeOptions();
+    let trackingStopped = false;
+    // 설정을 읽기 전에는 기록 허용 여부와 최소 시청 시간을 알 수 없다.
+    let featureOptions = null;
     let lastPath = location.pathname;
     let attachedVideo = null;
     let session = null;
@@ -96,7 +104,26 @@
     const scheduleDomSync = createThrottledDomSync(syncTrackingState, 250);
 
     function isFeatureEnabled() {
-        return Boolean(featureOptions.liveWatchHistoryEnabled);
+        return !trackingStopped && Boolean(featureOptions?.liveWatchHistoryEnabled);
+    }
+
+    const contextLost = createContextLossGuard(stopTracking);
+
+    function stopIfContextLost() {
+        return trackingStopped || contextLost();
+    }
+
+    function stopTracking() {
+        if (trackingStopped) return;
+        trackingStopped = true;
+        if (session) {
+            finalizeClosedSession(session);
+            session = null;
+        }
+        for (const current of pendingClosedSessions) finalizeClosedSession(current);
+        activityCollector?.stop();
+        teardownRuntime();
+        unbindOptions?.();
     }
 
     function getMinSessionSeconds() {
@@ -163,19 +190,26 @@
 
     function addPendingRange(current, startAt, endAt) {
         if (!current || endAt <= startAt) return;
-        current.pendingRanges = mergeWatchRanges([...(current.pendingRanges || []), { startAt, endAt }]);
-        current.watchedRanges = mergeWatchRanges([...(current.watchedRanges || []), { startAt, endAt }]).slice(
-            -HISTORY_MAX_WATCHED_RANGES_PER_SESSION
-        );
+        // 최소 시간 전이나 긴 저장 실패 중에만, 최근 200개에서 밀려난 미확인 구간이
+        // 생긴다. 이 구간은 매 표본마다 다시 정렬하지 않고 다음 성공 때 한 번 보충한다.
+        const ranges = mergeWatchRanges([...current.watchedRanges, { startAt, endAt }]);
+        if (ranges.length > maxSnapshotRanges) {
+            const first = ranges.shift();
+            if (!current.confirmedRanges.some((r) => r.startAt <= first.startAt && r.endAt >= first.endAt)) {
+                current.earlierRanges.push(first);
+                if (current.earlierRanges.length > MAX_EARLIER_RANGES) current.earlierRanges.shift();
+            }
+        }
+        current.watchedRanges = ranges;
 
         let cursor = startAt;
         while (cursor < endAt) {
             const dateKey = getKstDateKey(cursor);
             const next = Math.min(endAt, getNextKstDayStartMs(cursor));
-            const seconds = Math.max(0, (next - cursor) / 1000);
-            if (seconds > 0) {
-                current.pendingByDate[dateKey] = (Number(current.pendingByDate[dateKey]) || 0) + seconds;
-                current.dailySeconds[dateKey] = (Number(current.dailySeconds[dateKey]) || 0) + seconds;
+            const elapsedMs = next - cursor;
+            if (elapsedMs > 0) {
+                current.pendingByDate[dateKey] = (Number(current.pendingByDate[dateKey]) || 0) + elapsedMs / 1000;
+                current.dailyMs[dateKey] = (current.dailyMs[dateKey] || 0) + elapsedMs;
             }
             cursor = next;
         }
@@ -305,6 +339,7 @@
 
     async function refreshMetadata() {
         metadataTimer = 0;
+        if (stopIfContextLost()) return;
         const current = session;
         if (!current || !isEnabledForCurrentPage()) return;
 
@@ -380,13 +415,6 @@
             if (value > 0) snapshot[dateKey] = value;
         }
         current.pendingByDate = {};
-        current.pendingSeconds = 0;
-        return snapshot;
-    }
-
-    function takePendingRangeSnapshot(current) {
-        const snapshot = mergeWatchRanges(current.pendingRanges);
-        current.pendingRanges = [];
         return snapshot;
     }
 
@@ -394,13 +422,7 @@
         if (!current || !snapshot) return;
         for (const [dateKey, seconds] of Object.entries(snapshot)) {
             current.pendingByDate[dateKey] = (Number(current.pendingByDate[dateKey]) || 0) + seconds;
-            current.pendingSeconds += seconds;
         }
-    }
-
-    function restorePendingRangeSnapshot(current, snapshot) {
-        if (!current || !snapshot?.length) return;
-        current.pendingRanges = mergeWatchRanges([...(snapshot || []), ...(current.pendingRanges || [])]);
     }
 
     function pendingTotal(snapshot) {
@@ -423,8 +445,10 @@
 
     function buildSessionSnapshot(current) {
         const dailySeconds = {};
-        for (const [dateKey, seconds] of Object.entries(current.dailySeconds || {})) {
-            const value = Math.max(0, Math.round(Number(seconds) || 0));
+        // 초 단위 누적값은 전체와 같이 버림한다. 올림한 소수점은 자정을 넘긴
+        // 동시 시청에서 상세 구간에 없는 시간으로 다시 더해질 수 있다.
+        for (const [dateKey, ms] of Object.entries(current.dailyMs)) {
+            const value = Math.floor(ms / 1000);
             if (value > 0) dailySeconds[dateKey] = value;
         }
         const storedTitle = current.titleVerified ? current.title || "" : "";
@@ -451,7 +475,7 @@
                 leftAt: current.lastSeenAt || current.lastWatchedAt || Date.now(),
                 watchedSeconds: Math.max(0, Math.floor(current.watchedSeconds)),
                 dailySeconds,
-                watchedRanges: mergeWatchRanges(current.watchedRanges).slice(-HISTORY_MAX_WATCHED_RANGES_PER_SESSION),
+                watchedRanges: current.watchedRanges.slice(),
                 closed: current.closed === true,
             },
         };
@@ -530,11 +554,12 @@
         current.lastWatchedAt = now;
         current.lastSeenAt = now;
         current.watchedSeconds = 0;
-        current.dailySeconds = {};
+        current.dailyMs = {};
         current.watchedRanges = [];
-        current.pendingSeconds = 0;
+        current.confirmedRanges = [];
+        current.earlierRanges = [];
+        current.retryRecentOnly = false;
         current.pendingByDate = {};
-        current.pendingRanges = [];
         current.activities = [];
         current.seenActivityIds = new Set();
         current.storageSessionRecorded = false;
@@ -542,6 +567,7 @@
         current.storageLeftAt = 0;
         current.closed = false;
         current.lastTickAt = performance.now();
+        current.lastTickWallAt = now;
         current.lastMediaTime = getVideoMediaTime(attachedVideo);
         markMediaSample(current, attachedVideo);
         current.titleHistory = [];
@@ -581,7 +607,7 @@
         current.flushRetryTimer = setTimeout(() => {
             current.flushRetryTimer = 0;
             if (!current.flushFinalized) {
-                if (burstExhausted) current.flushRetryAttempts = 0;
+                // 장기 장애 중에는 첫 재시도 묶음을 반복하지 않는다. 성공하거나 다시 켜면 초기화한다.
                 void flushSession({
                     force: retryForce || current.closed === true,
                     retryAttempt: true,
@@ -591,9 +617,21 @@
         }, delayMs);
     }
 
+    function acknowledgeRanges(current, operation) {
+        if (!current.closed) current.confirmedRanges = operation.session.watchedRanges;
+        // 대기 중 새 구간이 들어오거나 가장 오래된 구간이 한도로 빠질 수 있다.
+        // 보낸 마지막 객체까지만 제거하고, 복구 확인 직후 남은 구간을 이어 보낸다.
+        if (operation.earlierRanges) {
+            const last = current.earlierRanges.indexOf(operation.earlierRanges.at(-1));
+            if (last >= 0) current.earlierRanges.splice(0, last + 1);
+        }
+        if (current.retryRecentOnly && current.earlierRanges.length) current.flushAgainRequested = true;
+        current.retryRecentOnly = false;
+    }
+
     async function flushSession({ force = false, retryAttempt = false, target = session } = {}) {
         const current = target;
-        if (!current || current.flushFinalized) return;
+        if (!current || current.flushFinalized || stopIfContextLost()) return;
         if (current.flushInProgress) {
             current.flushAgainRequested = true;
             current.flushAgainForce = current.flushAgainForce || force || current.closed === true;
@@ -614,10 +652,16 @@
         }
 
         const snapshot = takePendingSnapshot(current);
-        const rangeSnapshot = takePendingRangeSnapshot(current);
         const deltaSeconds = pendingTotal(snapshot);
         const shouldUpdateSession = (force || current.closed === true) && hasStoredSessionStateChange(current);
-        if (deltaSeconds <= 0 && !shouldUpdateSession && !current.pendingRecordMigrationSource && !hasActivities) {
+        const includeEarlier = !activityOnly && current.earlierRanges.length > 0 && (!current.retryRecentOnly || force);
+        if (
+            deltaSeconds <= 0 &&
+            !includeEarlier &&
+            !shouldUpdateSession &&
+            !current.pendingRecordMigrationSource &&
+            !hasActivities
+        ) {
             if (current.closed === true && current.storageSessionRecorded && current.storageClosed === true) {
                 finalizeClosedSession(current);
             }
@@ -632,16 +676,21 @@
         if (current.pendingRecordMigrationSource) await promoteSessionRecordId(current);
         const operation = buildSessionSnapshot(current);
         if (activityOnly) operation.kind = "appendActivities";
+        else if (includeEarlier) operation.earlierRanges = current.earlierRanges.slice();
 
         try {
             const result = await sendWatchHistoryMutation(operation);
+            // 탭의 시크릿 표시를 읽을 수 없는 환경에서도 거절된 요청을 계속 확대·재전송하지 않는다.
+            if (result.status === "ignored" && result.reason === "incognito") {
+                stopTracking();
+                return;
+            }
             discardedByBarrier =
                 result.status === "ignored" && (result.reason === "deleted" || result.reason === "retired");
             if (discardedByBarrier && operation.recordId === getRecordId(current)) {
                 resetSessionAfterBarrier(current, result.barrier);
             } else if (discardedByBarrier) {
                 restorePendingSnapshot(current, snapshot);
-                restorePendingRangeSnapshot(current, rangeSnapshot);
                 current.flushAgainRequested = true;
                 current.flushAgainForce = current.flushAgainForce || force;
             } else {
@@ -649,6 +698,8 @@
                     current.storageSessionRecorded = true;
                     current.storageLeftAt = operation.session.leftAt;
                     current.storageClosed = operation.session.closed;
+                    if (result.status === "applied") acknowledgeRanges(current, operation);
+                    else if (result.status === "ignored") current.retryRecentOnly = true;
                 }
                 const savedActivityIds = new Set(operation.activities.map((activity) => activity.id));
                 current.activities = current.activities.filter((activity) => !savedActivityIds.has(activity.id));
@@ -656,8 +707,9 @@
             }
         } catch (_) {
             flushFailed = true;
+            // 장애 중에는 기존 크기의 요청만 반복한다. 마감 시에는 남은 구간도 보낸다.
+            if (!activityOnly) current.retryRecentOnly = true;
             restorePendingSnapshot(current, snapshot);
-            restorePendingRangeSnapshot(current, rangeSnapshot);
         } finally {
             current.flushInProgress = false;
             const needsFollowUp = current.flushAgainRequested;
@@ -668,7 +720,10 @@
                 if (needsFollowUp && followUpForce) {
                     void flushSession({ force: true, target: current });
                 } else if (force || current.closed === true) {
-                    current.flushRetryAttempts = (Number(current.flushRetryAttempts) || 0) + 1;
+                    current.flushRetryAttempts = Math.min(
+                        FLUSH_RETRY_MAX_ATTEMPTS,
+                        (Number(current.flushRetryAttempts) || 0) + 1
+                    );
                     scheduleFlushRetry(current, force);
                 } else {
                     resetFlushRetryState(current);
@@ -689,8 +744,12 @@
         if (!current || current.closed === true) return;
 
         const now = performance.now();
-        const elapsedSeconds = Math.min(Math.max(0, (now - current.lastTickAt) / 1000), MAX_TICK_SECONDS);
+        const watchedAt = Date.now();
+        const previousWallAt = current.lastTickWallAt;
+        const elapsedMs = now - current.lastTickAt;
+        const elapsedSeconds = Math.min(Math.max(0, elapsedMs / 1000), MAX_TICK_SECONDS);
         current.lastTickAt = now;
+        current.lastTickWallAt = watchedAt;
 
         const deltaSeconds = getCountableWatchSeconds(attachedVideo, current, elapsedSeconds, {
             finalTick,
@@ -698,10 +757,15 @@
         });
         if (deltaSeconds <= 0) return;
 
-        const watchedAt = Date.now();
-        const rangeStartAt = Math.max(0, Math.round(watchedAt - deltaSeconds * 1000));
+        // 영상이 표본 사이 시간만큼 계속 진행했고 두 시계의 차이가 1ms 미만일 때만
+        // 같은 경계를 재사용한다. 실제 정지·탐색이나 늦은 타이머의 빈틈은 합치지 않는다.
+        const continuous =
+            previousWallAt === current.lastWatchedAt &&
+            elapsedMs <= MAX_TICK_SECONDS * 1000 &&
+            deltaSeconds === elapsedSeconds &&
+            Math.abs(watchedAt - previousWallAt - elapsedMs) < 1;
+        const rangeStartAt = continuous ? previousWallAt : Math.max(0, Math.round(watchedAt - deltaSeconds * 1000));
         current.watchedSeconds += deltaSeconds;
-        current.pendingSeconds += deltaSeconds;
         addPendingRange(current, rangeStartAt, watchedAt);
         current.lastWatchedAt = watchedAt;
         current.lastSeenAt = current.lastWatchedAt;
@@ -726,15 +790,17 @@
             lastSeenAt: now,
             liveConfirmedAt: now,
             watchedSeconds: 0,
-            dailySeconds: {},
+            dailyMs: {},
             watchedRanges: [],
-            pendingSeconds: 0,
+            confirmedRanges: [],
+            earlierRanges: [],
+            retryRecentOnly: false,
             pendingByDate: {},
-            pendingRanges: [],
             activities: [],
             seenActivityIds: new Set(),
             storageSessionRecorded: false,
             lastTickAt: performance.now(),
+            lastTickWallAt: now,
             lastMediaTime: getVideoMediaTime(attachedVideo),
             titleHistory: [],
         };
@@ -756,6 +822,11 @@
         accrueWatchTime({ finalTick: true });
         current.closed = true;
         current.lastSeenAt = Date.now();
+        // 저장 재시도에는 마지막 시청 값과 미전송 활동만 필요하다. 이전 채널의 영상과
+        // 그 DOM 트리, 수집 중복 확인용 ID는 응답을 기다리는 동안에도 붙잡지 않는다.
+        current.lastSampleVideo = null;
+        current.confirmedRanges = [];
+        current.seenActivityIds.clear();
         session = null;
         activityCollector?.stop();
         pendingClosedSessions.add(current);
@@ -810,6 +881,7 @@
         const current = session;
         if (!current || current.closed === true) return;
         current.lastTickAt = performance.now();
+        current.lastTickWallAt = 0;
         current.lastMediaTime = null;
         current.lastSampleActive = false;
         current.lastSampleVideo = attachedVideo;
@@ -819,12 +891,23 @@
     function resetSeekSample() {
         if (!session) return;
         session.lastTickAt = performance.now();
+        session.lastTickWallAt = 0;
         session.lastMediaTime = getVideoMediaTime(attachedVideo);
         markMediaSample(session, attachedVideo);
     }
 
     function onRateChange() {
         accrueWatchTime({ finalTick: true });
+    }
+
+    // 숨긴 탭에서 타이머만 수십 초 늦어질 수 있다. 영상이 계속 보내는 진행 신호로
+    // 다음 표본을 보완한다. 한 번의 집계 상한과 별도의 저장 주기는 유지한다.
+    function onVideoTimeUpdate(event) {
+        if (document.visibilityState !== "hidden" || !session || event.target !== attachedVideo) return;
+        if (performance.now() - session.lastTickAt < LATE_TICK_MS) return;
+        if (!isVideoActive(attachedVideo) || attachedVideo.seeking || session.channelId !== getLiveChannelIdFromUrl())
+            return;
+        accrueWatchTime();
     }
 
     function detachVideo() {
@@ -838,6 +921,7 @@
         attachedVideo.removeEventListener("seeking", resetSeekSample, true);
         attachedVideo.removeEventListener("seeked", resetSeekSample, true);
         attachedVideo.removeEventListener("ratechange", onRateChange, true);
+        attachedVideo.removeEventListener("timeupdate", onVideoTimeUpdate, true);
         attachedVideo = null;
     }
 
@@ -856,6 +940,7 @@
         attachedVideo.addEventListener("seeking", resetSeekSample, true);
         attachedVideo.addEventListener("seeked", resetSeekSample, true);
         attachedVideo.addEventListener("ratechange", onRateChange, true);
+        attachedVideo.addEventListener("timeupdate", onVideoTimeUpdate, true);
 
         if (session) scheduleMetadataRefresh(0);
         if (isVideoActive(video)) startSession();
@@ -887,6 +972,7 @@
     }
 
     function runTrackingTick() {
+        if (stopIfContextLost()) return;
         if (!isEnabledForCurrentPage()) {
             endSession();
             detachVideo();
@@ -925,7 +1011,8 @@
             options: { childList: true, subtree: true },
             onMutations: handlePageChange,
             shouldSchedule: (mutations) =>
-                isFeatureEnabled() && mutations.some((mutation) => mutationMatchesSelector(mutation, "video")),
+                isFeatureEnabled() &&
+                playerMutations(mutations).some((mutation) => mutationMatchesSelector(mutation, "video")),
             schedule: scheduleDomSync,
             onBodyReady: syncTrackingState,
         });
@@ -993,15 +1080,17 @@
             return;
         }
 
+        const enabling = !runtimeInstalled;
         installRuntime();
-        for (const current of pendingClosedSessions) {
-            void flushSession({ force: true, target: current });
+        // 관계없는 옵션을 바꿀 때마다 모든 종료 세션의 대기 시간을 초기화하지 않는다.
+        if (enabling) {
+            for (const current of pendingClosedSessions) void flushSession({ force: true, target: current });
         }
         syncTrackingState();
         syncActivityCollector();
     }
 
-    bindFeatureOptions(applyOptions);
+    const unbindOptions = bindFeatureOptions(applyOptions);
 
     onReady(() => {
         if (isFeatureEnabled()) {

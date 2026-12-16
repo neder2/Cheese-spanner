@@ -119,6 +119,10 @@ function loadChatTools(dom, { onParse, onVisibleText } = {}) {
         const parser = namespace.parser;
         namespace.parser = {
             ...parser,
+            hasVisibleText(element, context) {
+                onVisibleText?.(element);
+                return parser.hasVisibleText(element, context);
+            },
             getVisibleText(element, context) {
                 onVisibleText?.(element);
                 return parser.getVisibleText(element, context);
@@ -706,6 +710,104 @@ function collectedTexts(document) {
     return moderatorRows(document).map((row) => row.querySelector(".bcct-moderator-row__text")?.textContent);
 }
 
+test("immediate chat reads discover a newly added row once and reconsider the same node on later mutations", async (t) => {
+    const { dom } = createPageDom("", { chatKeywordFilterEnabled: true, chatKeywordFilterWords: "보류" });
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    const list = document.querySelector(".chat-list");
+    loadChatTools(dom);
+    await waitForCondition(() => document.querySelector(".bcct-moderator-trigger"));
+    // 초기화 때 이미 예약된 작업까지 마친 뒤 새 행의 예약만 포착한다.
+    await new Promise((resolve) => dom.window.requestAnimationFrame(() => dom.window.requestAnimationFrame(resolve)));
+    // 즉시 판정만 확인한다. 프레임 때는 직전 행의 데이터를 다시 신뢰할 수 없다.
+    const frames = [];
+    dom.window.requestAnimationFrame = (fn) => frames.push(fn);
+    const template = document.createElement("div");
+    template.innerHTML = realChzzkChatRow({ chatId: "first", nickname: "사용자", text: "보류" });
+    const row = template.firstElementChild;
+    const matches = row.matches.bind(row);
+    const closest = row.closest.bind(row);
+    let searches = 0;
+    let lookups = 0;
+    row.matches = (selector) => {
+        if (selector.includes("[data-chat-id]")) searches++;
+        return matches(selector);
+    };
+    row.closest = (selector) => {
+        if (selector.includes("[data-chat-id]")) lookups++;
+        return closest(selector);
+    };
+    list.append(row);
+    await Promise.resolve();
+    assert.equal(row.getAttribute("data-bcct-keyword-filtered"), "1");
+    assert.equal(searches, 1);
+    lookups = 0;
+    row.classList.add("animated");
+    row.style.opacity = "0.9";
+    row.title = "수정";
+    await Promise.resolve();
+    assert.equal(lookups, 1);
+    assert.equal(row.getAttribute("data-bcct-keyword-filtered"), "1");
+    row.dataset.chatId = "second";
+    row.querySelector('[class*="_text_"]').textContent = "두 번째 본문";
+    await Promise.resolve();
+    assert.equal(row.hasAttribute("data-bcct-keyword-filtered"), false);
+    row.querySelector('[class*="_text_"]').textContent = "보류";
+    await Promise.resolve();
+    assert.equal(row.getAttribute("data-bcct-keyword-filtered"), "1");
+    // 직전 실행 시각에 따라 제한 타이머 뒤의 프레임으로 합쳐질 수 있다.
+    await waitForCondition(() => frames.length > 0);
+    assert.equal(frames.length, 1);
+});
+
+test("a suspended animation frame retains only chat rows still in the log without losing detached notices", async (t) => {
+    const { dom } = createPageDom("");
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    const list = document.querySelector(".chat-list");
+    // Observe the controller's long-lived sets, not the temporary sets created by individual mutations.
+    const queues = [];
+    const NativeSet = dom.window.Set;
+    dom.window.Set = class extends NativeSet {
+        constructor(...args) {
+            super(...args);
+            queues.push(this);
+        }
+    };
+    loadChatTools(dom);
+    dom.window.Set = NativeSet;
+    await waitForCondition(() => document.querySelector(".bcct-moderator-trigger"));
+    const frames = [];
+    const raf = dom.window.requestAnimationFrame;
+    dom.window.requestAnimationFrame = (fn) => frames.push(fn);
+    const movable = document.createElement("section");
+    list.append(movable);
+    movable.innerHTML = managerChat("운영자", "이동한 공지", "moved");
+    await Promise.resolve();
+    const movingRow = movable.firstElementChild;
+    list.append(movingRow);
+    movable.remove();
+    for (let i = 0; i < 10; i++) {
+        const wrapper = document.createElement("div");
+        wrapper.innerHTML = realChzzkChatRow({ chatId: "viewer-" + i, nickname: "일반", text: "일반 채팅" });
+        if (i === 0) wrapper.insertAdjacentHTML("beforeend", managerChat("운영자", "사라진 공지", "removed"));
+        list.append(wrapper);
+        await Promise.resolve();
+        wrapper.remove();
+        await Promise.resolve();
+    }
+    const retainedRows = queues.flatMap((queue) => [...queue]).filter((node) => node instanceof dom.window.Element);
+    assert.equal(
+        retainedRows.some((node) => !list.contains(node)),
+        false
+    );
+    assert.ok(retainedRows.some((node) => movingRow.contains(node)));
+    dom.window.requestAnimationFrame = raf;
+    for (const frame of frames) raf(frame);
+    await waitForCondition(() => collectedTexts(document).length === 2);
+    assert.deepEqual(collectedTexts(document).sort(), ["사라진 공지", "이동한 공지"]);
+});
+
 test("a live entry waits for its chat list while the previous channel's community cards are still mounted", async (t) => {
     const { dom } = createPageDom(managerChat("현재 운영자", "현재 방송 안내", "live-message"));
     t.after(() => closeChatToolsDom(dom));
@@ -1023,6 +1125,23 @@ test("an emptied id-less chat list refilled with the same backlog keeps one reco
     await new Promise((resolve) => setTimeout(resolve, 200));
     assert.deepEqual(collectedTexts(document), ["같은 공지", "같은 공지", "같은 공지"]);
     assert.equal(unreadCount(document), 3);
+});
+
+test("collection updates a late timestamp on an already collected row without duplicating it", async (t) => {
+    const { dom } = createPageDom(managerChat("관리자", "시작 안내", "late-time"), {
+        chatTimestampEnabled: true,
+        chatToolsShowBlindEnabled: false,
+    });
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    loadChatTools(dom);
+    await waitForCondition(() => moderatorRows(document).length === 1);
+    const time = () => moderatorRows(document)[0]?.querySelector(".bcct-moderator-row__time")?.textContent;
+    assert.equal(time(), undefined);
+    document.querySelector('.chat-list [class*="_chatting_message_"]').setAttribute("data-bcmt-time", "10:23");
+    await waitForCondition(() => time() === "10:23");
+    assert.deepEqual(collectedTexts(document), ["시작 안내"]);
+    assert.equal(unreadCount(document), 1);
 });
 
 test("an emptied id-less chat list does not merge a repeated notice whose message time differs", async (t) => {
@@ -2288,6 +2407,38 @@ test("a detached live aside releases its collection UI before the next same-chan
     assert.deepEqual(collectedTexts(document), ["그대로인 공지", "그대로인 공지"]);
 });
 
+test("an invalidated extension document releases chat filters, timers and collection without reactivation", async (t) => {
+    const viewer = (id) =>
+        `<div class="chat-row" data-chat-id="${id}"><span class="nickname">시청자</span><span class="message">숨길단어</span></div>`;
+    const { dom, chrome } = createPageDom(viewer(1) + managerChat("운영자", "첫 공지", "first"), {
+        chatKeywordFilterEnabled: true,
+        chatKeywordFilterWords: "숨길단어",
+    });
+    t.after(() => closeChatToolsDom(dom));
+    const { document, Event } = dom.window;
+    const list = document.querySelector(".chat-list");
+    const runtimeId = "a".repeat(32);
+    chrome.runtime.id = runtimeId;
+    const reads = [];
+    loadChatTools(dom, { onParse: (row) => reads.push(row.dataset.chatId) });
+    await waitForCondition(() => moderatorRows(document).length === 1);
+    assert.ok(list.querySelector("[data-bcct-keyword-filtered]"));
+    reads.length = 0;
+    chrome.runtime.id = undefined;
+    list.insertAdjacentHTML("afterbegin", viewer(2));
+    await waitForCondition(() => !document.querySelector(".bcct-moderator-box"));
+    assert.deepEqual(reads, []);
+    assert.equal(list.querySelector("[data-bcct-keyword-filtered], [data-bcct-moderator-collected]"), null);
+    assert.equal(document.querySelector(".bcct-moderator-box, .bcct-moderator-trigger"), null);
+    chrome.runtime.id = runtimeId;
+    dom.window.dispatchEvent(new Event("pageshow"));
+    list.insertAdjacentHTML("beforeend", viewer(3) + managerChat("운영자", "둘째 공지", "second"));
+    // 역할 재확인(100ms)과 목록 동기화(120ms + 다음 프레임)가 다시 예약되지 않아야 한다.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.deepEqual(reads, []);
+    assert.equal(document.querySelector("[data-bcct-keyword-filtered], .bcct-moderator-box"), null);
+});
+
 test("added chat rows are processed without reparsing the whole list", async (t) => {
     const { dom } = createPageDom(
         [
@@ -2326,6 +2477,39 @@ test("added chat rows are processed without reparsing the whole list", async (t)
 
     assert.match(moderatorRows(dom.window.document)[0].textContent, /증분 추가 수집/);
     assert.equal(oldRowParses, 0, "existing rows are not parsed again while collecting the added row");
+});
+
+test("a new chat subtree skips extension UI, visits its next row and stops before an existing sibling", async (t) => {
+    const { dom } = createPageDom(
+        '<div class="chat-row" data-chat-id="existing"><span class="nickname">손님</span><span class="message">기존 본문</span></div>'
+    );
+    t.after(() => closeChatToolsDom(dom));
+    const { document } = dom.window;
+    let existingReads = 0;
+    loadChatTools(dom, {
+        onParse(row) {
+            if (row.dataset.chatId === "existing") existingReads++;
+        },
+    });
+    await waitForCondition(() => document.querySelector(".bcct-moderator-box") && existingReads > 0);
+    existingReads = 0;
+    const list = document.querySelector(".chat-list");
+    list.insertAdjacentHTML(
+        "afterbegin",
+        "<section><section>" +
+            managerChat("운영자", "첫 번째", "first") +
+            '<div class="bcct-blind-reveal">' +
+            managerChat("운영자", "도구 안쪽", "internal") +
+            "</div></section><section>" +
+            managerChat("운영자", "두 번째", "second") +
+            "</section></section>"
+    );
+    await waitForCondition(() => moderatorRows(document).length >= 2);
+    const seen = moderatorRows(document).map((row) => row.textContent);
+    assert.equal(seen.length, 2);
+    assert.ok(seen.some((text) => text.includes("첫 번째")));
+    assert.ok(seen.some((text) => text.includes("두 번째")));
+    assert.equal(existingReads, 0);
 });
 
 test("a unique structural row with an explicit id needs no discovery text walk on insertion or timestamp updates", async (t) => {

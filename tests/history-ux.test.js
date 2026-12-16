@@ -56,6 +56,680 @@ async function openHistory(t, amendHistory = () => {}, expectedVisibleCount = 2)
     return { dom, chrome, document, row, history };
 }
 
+test("an open history page applies recent updates without re-reading unrelated rows and honors a full deletion", async (t) => {
+    const { dom, chrome, row } = await openHistory(t, (history) => {
+        history.updatedAt = 10;
+    });
+    const { recentKey } = dom.window.CheeseSpanner.utils.watchHistoryStorage;
+    const get = chrome.storage.local.get.bind(chrome.storage.local);
+    let reads = 0;
+    chrome.storage.local.get = (keys, callback) => {
+        if ([keys].flat().includes(STORAGE_KEY)) reads++;
+        get(keys, callback);
+    };
+    const notify = (changes) => {
+        for (const listener of chrome.testState.storageChangeListeners) listener(changes, "local");
+    };
+    const recent = {
+        baseUpdatedAt: 10,
+        updatedAt: 11,
+        entries: { "live:alpha": entry("live:alpha", "새 방송 제목", "2026-09-10", 750) },
+    };
+    chrome.testState.local[recentKey] = recent;
+    notify({ [recentKey]: { newValue: recent } });
+    await waitForCondition(() => row("live:alpha")?.textContent.includes("새 방송 제목"));
+    assert.ok(row("live:beta"));
+    assert.equal(reads, 0);
+    const empty = { updatedAt: 12, entries: {} };
+    chrome.testState.local[STORAGE_KEY] = empty;
+    chrome.testState.local[recentKey] = null;
+    notify({ [STORAGE_KEY]: { newValue: empty }, [recentKey]: { oldValue: recent, newValue: null } });
+    await waitForCondition(() => !row("live:alpha") && !row("live:beta"));
+    assert.equal(reads, 1);
+});
+
+test("history checks for a missed deletion on return without rebuilding unchanged rows", async (t) => {
+    const { dom, chrome, document, row } = await openHistory(t, (history) => {
+        history.updatedAt = 10;
+    });
+    const { database, readType } = dom.window.CheeseSpanner.utils.watchHistoryStorage;
+    // The database commit succeeds but the local revision stays at 10. No onChanged event.
+    chrome.testState.local[STORAGE_KEY] = { database, updatedAt: 10 };
+    const requests = [];
+    chrome.runtime.sendMessage = (message, respond) => {
+        assert.equal(message.type, readType);
+        requests.push({ since: message.since, respond });
+    };
+    const visibility = (hidden) => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+        document.dispatchEvent(new dom.window.Event("visibilitychange"));
+    };
+    const before = row("live:alpha");
+    visibility(true);
+    await new Promise(setImmediate);
+    assert.equal(requests.length, 0);
+    visibility(false);
+    await waitForCondition(() => requests.length === 1);
+    requests[0].respond({ ok: true, history: { updatedAt: 10, partial: true, entries: {} } });
+    await new Promise(setImmediate);
+    assert.equal(row("live:alpha"), before);
+
+    dom.window.dispatchEvent(new dom.window.PageTransitionEvent("pagehide", { persisted: true }));
+    visibility(true);
+    visibility(false);
+    dom.window.dispatchEvent(new dom.window.PageTransitionEvent("pageshow", { persisted: true }));
+    await waitForCondition(() => requests.length === 2);
+    requests[1].respond({ ok: true, history: { updatedAt: 11, partial: true, entries: { "live:alpha": null } } });
+    await waitForCondition(() => !row("live:alpha"));
+    assert.ok(row("live:beta"));
+    assert.equal(dom.window.getUniqueWatchSecondsForScope(), 1200);
+    assert.deepEqual(
+        requests.map((request) => request.since),
+        [10, 10]
+    );
+});
+
+test("a reissued notice joins the return read only when it covers the requested revision", async (t) => {
+    const { dom, chrome, document, row } = await openHistory(t, (history) => {
+        history.updatedAt = 10;
+    });
+    const { database } = dom.window.CheeseSpanner.utils.watchHistoryStorage;
+    const requests = [];
+    chrome.runtime.sendMessage = (message, respond) => requests.push({ message, respond });
+    const resumeAndNotify = async (revision) => {
+        const state = chrome.testState.local;
+        state[STORAGE_KEY] = { database, updatedAt: revision - 1 };
+        const event = (name) => new dom.window.PageTransitionEvent(name, { persisted: true });
+        dom.window.dispatchEvent(event("pagehide"));
+        dom.window.dispatchEvent(event("pageshow"));
+        await waitForCondition(() => requests.length === 1);
+        const newValue = { database, updatedAt: revision };
+        state[STORAGE_KEY] = newValue;
+        for (const listener of chrome.testState.storageChangeListeners) {
+            listener({ [STORAGE_KEY]: { newValue } }, "local");
+        }
+        await new Promise(setImmediate);
+        assert.equal(requests.length, 1);
+        return requests.shift();
+    };
+    const first = await resumeAndNotify(11);
+    assert.equal(first.message.since, 10);
+    first.respond({ ok: true, history: { updatedAt: 11, partial: true, entries: { "live:alpha": null } } });
+    await waitForCondition(() => !row("live:alpha"));
+    assert.ok(row("live:beta"));
+    const second = await resumeAndNotify(12);
+    assert.equal(second.message.since, 11);
+    second.respond({ ok: true, history: { updatedAt: 11, partial: true, entries: {} } });
+    await waitForCondition(() => requests.length === 1);
+    assert.equal(requests[0].message.since, 11);
+    requests.shift().respond({ ok: true, history: { updatedAt: 12, entries: {} } });
+    await waitForCondition(() => !document.querySelector(".history-item"));
+    assert.equal(dom.window.getUniqueWatchSecondsForScope(), 0);
+});
+
+test("a hidden history page defers database notices, catches up once and discards a late read after deletion", async (t) => {
+    const { dom, chrome, document, row } = await openHistory(t, (history) => {
+        history.updatedAt = 10;
+    });
+    const { database, readType } = dom.window.CheeseSpanner.utils.watchHistoryStorage;
+    let hidden = true;
+    Object.defineProperty(document, "hidden", { get: () => hidden });
+    const notify = (updatedAt) => {
+        const marker = { database, updatedAt };
+        chrome.testState.local[STORAGE_KEY] = marker;
+        for (const listener of chrome.testState.storageChangeListeners) {
+            listener({ [STORAGE_KEY]: { newValue: marker } }, "local");
+        }
+    };
+    const requests = [];
+    chrome.runtime.sendMessage = (message, reply) => {
+        assert.equal(message.type, readType);
+        requests.push({ since: message.since, reply });
+    };
+    for (let time = 11; time <= 19; time++) notify(time);
+    await new Promise(setImmediate);
+    assert.equal(requests.length, 0);
+    assert.ok(row("live:alpha"));
+    hidden = false;
+    document.dispatchEvent(new dom.window.Event("visibilitychange"));
+    await waitForCondition(() => requests.length);
+    assert.deepEqual(
+        requests.map((r) => r.since),
+        [10]
+    );
+    const newer = entry("live:beta", "누적 반영", "2026-09-11", 400);
+    requests[0].reply({
+        ok: true,
+        history: {
+            updatedAt: 19,
+            partial: true,
+            entries: {
+                "live:alpha": null,
+                "live:beta": newer,
+            },
+        },
+    });
+    await waitForCondition(() => !row("live:alpha") && row("live:beta")?.textContent.includes("누적 반영"));
+    assert.equal(dom.window.getUniqueWatchSecondsForScope(), 1300);
+    assert.equal(dom.window.getUniqueWatchSecondsForMonth(2026, 9), 400);
+    notify(20);
+    await waitForCondition(() => requests.length === 2);
+    notify(21);
+    await waitForCondition(() => requests.length === 3);
+    requests[2].reply({ ok: true, history: { updatedAt: 21, entries: {} } });
+    await waitForCondition(() => !row("live:beta"));
+    requests[1].reply({ ok: true, history: { updatedAt: 20, partial: true, entries: { "live:beta": newer } } });
+    await new Promise(setImmediate);
+    assert.equal(dom.window.getUniqueWatchSecondsForScope(), 0);
+    assert.equal(row("live:beta"), undefined);
+    assert.equal(Object.keys(dom.window.getDayTotals(2026, 9)).length, 0);
+});
+
+for (const clearAll of [false, true]) {
+    const action = clearAll ? "clear history" : "delete selection";
+    test(`${action} keeps a session from after the cutoff when the storage notice is missed`, async (t) => {
+        const { dom, chrome, history, row } = await openHistory(t);
+        dom.window.confirm = () => true;
+        const old = history.entries["live:alpha"];
+        // The other tab started a session while the deletion was waiting for the writer.
+        const start = NOW + 1;
+        const next = {
+            id: "newer",
+            enteredAt: start,
+            leftAt: start + 125000,
+            watchedSeconds: 125,
+            dailySeconds: { "2026-09-14": 125 },
+            watchedRanges: [{ startAt: start, endAt: start + 125000 }],
+        };
+        history.entries[old.id] = {
+            ...old,
+            sessions: 2,
+            watchedSeconds: 725,
+            lastWatchedAt: next.leftAt,
+            sessionDetails: [next, { ...old, id: "older", enteredAt: old.firstWatchedAt, leftAt: old.lastWatchedAt }],
+            dailySeconds: { ...old.dailySeconds, ...next.dailySeconds },
+        };
+        if (clearAll) await dom.window.clearHistory();
+        else await dom.window.deleteEntriesByIds([old.id]);
+        const retained = chrome.testState.local[STORAGE_KEY].entries[old.id];
+        assert.equal(retained.watchedSeconds, 125);
+        assert.deepEqual(
+            Array.from(retained.sessionDetails, (s) => s.id),
+            ["newer"]
+        );
+        assert.equal(dom.window.getUniqueWatchSecondsForScope(), clearAll ? 125 : 1325);
+        assert.ok(row(old.id));
+        assert.equal(Boolean(row("live:beta")), !clearAll);
+    });
+}
+
+test("a read started before local deletion cannot restore the deleted row on a missed notice", async (t) => {
+    const { dom, chrome, row } = await openHistory(t);
+    const local = chrome.storage.local;
+    const get = local.get.bind(local);
+    let deliver;
+    local.get = (keys, reply) => {
+        local.get = get;
+        get(keys, (old) => {
+            deliver = () => reply(old);
+        });
+    };
+    const stale = dom.window.loadHistory({ silent: true });
+    await waitForCondition(() => deliver);
+    assert.ok(await dom.window.deleteEntriesByIds(["live:alpha"]));
+    assert.equal(row("live:alpha"), undefined);
+    deliver();
+    await stale;
+    assert.equal(chrome.testState.local[STORAGE_KEY].entries["live:alpha"], undefined);
+    assert.equal(row("live:alpha"), undefined);
+    assert.equal(dom.window.getUniqueWatchSecondsForScope(), 1200);
+});
+
+test("only slow normalization yields before publishing the calendar and a superseding deletion wins", async (t) => {
+    const { dom, row } = await openHistory(t);
+    const w = dom.window;
+    let clock = 0;
+    let nextCost = 1;
+    let resume;
+    let yields = 0;
+    const normalize = w.normalizeHistory;
+    w.performance.now = () => clock;
+    w.normalizeHistory = (raw) => {
+        const entries = normalize(raw);
+        clock += nextCost;
+        nextCost = 1;
+        return entries;
+    };
+    w.scheduler = {
+        yield() {
+            yields++;
+            return new Promise((resolve) => {
+                resume = resolve;
+            });
+        },
+    };
+    assert.equal(await w.loadHistory({ silent: true }), true);
+    assert.equal(yields, 0);
+    nextCost = 25;
+    const stale = w.loadHistory({ silent: true });
+    await waitForCondition(() => resume);
+    assert.equal(yields, 1);
+    assert.ok(row("live:alpha"));
+    assert.equal(w.getUniqueWatchSecondsForScope(), 1800);
+    assert.ok(await w.deleteEntriesByIds(["live:alpha"]));
+    assert.equal(row("live:alpha"), undefined);
+    resume();
+    assert.equal(await stale, false);
+    assert.equal(row("live:alpha"), undefined);
+    assert.equal(w.getUniqueWatchSecondsForScope(), 1200);
+    assert.equal(w.getUniqueWatchSecondsForMonth(2026, 9), 300);
+    assert.equal(yields, 1);
+});
+
+function denseHistory() {
+    const enteredAt = Date.parse("2026-09-10T23:00:00+09:00");
+    const watchedRanges = Array.from({ length: 4200 }, (_, i) => {
+        const startAt = enteredAt + i * 2000;
+        return { startAt, endAt: startAt + 1000 };
+    });
+    const leftAt = watchedRanges.at(-1).endAt;
+    const record = {
+        ...entry("live:dense", "자정을 넘긴 방송", "2026-09-10", 8400),
+        firstWatchedAt: enteredAt,
+        lastWatchedAt: leftAt,
+        sessions: 2,
+        dailySeconds: {},
+        sessionDetails: ["a", "b"].map((id) => ({ id, enteredAt, leftAt, watchedSeconds: 4200, watchedRanges })),
+    };
+    return { entries: { [record.id]: record }, updatedAt: 55 };
+}
+
+test("a dense broadcast lets input through before both date totals and session merging", async (t) => {
+    const { dom, row, chrome } = await openHistory(t);
+    const w = dom.window;
+    chrome.testState.local[STORAGE_KEY] = denseHistory();
+    const steps = [];
+    for (const key of ["normalizeSessionDetails", "mergeContinuousSessionDetails"]) {
+        const original = w[key];
+        w[key] = (...args) => {
+            steps.push(key);
+            return original(...args);
+        };
+    }
+    w.performance.now = () => 0;
+    w.scheduler = {
+        async yield() {
+            steps.push("input");
+            assert.ok(row("live:alpha"));
+            assert.equal(row("live:dense"), undefined);
+            assert.equal(w.getUniqueWatchSecondsForMonth(2026, 9), 900);
+        },
+    };
+    assert.ok(await w.loadHistory({ silent: true }));
+    assert.deepEqual(steps, ["input", "normalizeSessionDetails", "input", "mergeContinuousSessionDetails"]);
+    const [{ entry: current, seconds, sessionsForScope }] = w.getVisibleRows();
+    assert.equal(current.id, "live:dense");
+    assert.equal(seconds, 4200);
+    assert.equal(w.getUniqueWatchSecondsForMonth(2026, 9), 4200);
+    assert.deepEqual({ ...current.dailySeconds }, { "2026-09-10": 1800, "2026-09-11": 2400 });
+    assert.equal(sessionsForScope.length, 1);
+    assert.equal(sessionsForScope[0].scopeRanges.length, 4200);
+});
+
+test("a newer read cancels a dense broadcast at either pause without restoring its old data", async (t) => {
+    const { dom, chrome, row } = await openHistory(t);
+    const w = dom.window;
+    w.performance.now = () => 0;
+    const original = w.mergeContinuousSessionDetails;
+    let mergedOld = false;
+    w.mergeContinuousSessionDetails = (sessions) => {
+        if (sessions[0]?.watchedRanges.length === 4200) mergedOld = true;
+        return original(sessions);
+    };
+    for (const interruptAt of [1, 2]) {
+        let count = 0;
+        const next = entry("live:new" + interruptAt, "다른 방송", "2026-09-11", 330);
+        chrome.testState.local[STORAGE_KEY] = denseHistory();
+        w.scheduler = {
+            async yield() {
+                if (++count !== interruptAt) return;
+                chrome.testState.local[STORAGE_KEY] = { entries: { [next.id]: next }, updatedAt: 55 + interruptAt };
+                assert.ok(await w.loadHistory({ silent: true }));
+            },
+        };
+        assert.equal(await w.loadHistory({ silent: true }), false);
+        assert.equal(count, interruptAt);
+        assert.equal(mergedOld, false);
+        assert.ok(row(next.id));
+        assert.equal(row("live:dense"), undefined);
+        assert.equal(w.getUniqueWatchSecondsForMonth(2026, 9), 330);
+    }
+});
+
+test("a large history load handles input between batches without publishing intermediate rows or changing ties", async (t) => {
+    const { dom, row, chrome } = await openHistory(t);
+    const w = dom.window;
+    const rows = Array.from({ length: 393 }, (_, i) =>
+        entry("live:many-" + i, "기록 " + i, "2026-09-10", 110 + (i % 7))
+    );
+    const source = { updatedAt: 34, entries: Object.fromEntries(rows.map((v) => [v.id, v])) };
+    chrome.testState.local[STORAGE_KEY] = source;
+    const expected = Array.from(w.normalizeHistory(source), (v) => v.id);
+    const normalize = w.normalizeHistory;
+    const replace = w.replaceHistoryEntries;
+    const published = [];
+    const pauses = [];
+    let processed = 0;
+    w.performance.now = () => processed / 10;
+    w.normalizeHistory = (raw) => {
+        const batch = normalize(raw);
+        processed += batch.length;
+        return batch;
+    };
+    w.replaceHistoryEntries = (entries) => {
+        published.push(Array.from(entries, (v) => v.id));
+        replace(entries);
+    };
+    w.scheduler = {
+        async yield() {
+            pauses.push(processed);
+            assert.equal(published.length, 0);
+            assert.ok(row("live:alpha"));
+            assert.equal(w.getUniqueWatchSecondsForMonth(2026, 9), 900);
+        },
+    };
+    assert.equal(await w.loadHistory({ silent: true }), true);
+    assert.ok(pauses.filter((n) => n < rows.length).length >= 2);
+    assert.equal(processed, rows.length);
+    assert.deepEqual(published, [expected]);
+    assert.equal(row("live:alpha"), undefined);
+    assert.equal(w.getVisibleRows().length, rows.length);
+    assert.equal(
+        w.getUniqueWatchSecondsForMonth(2026, 9),
+        rows.reduce((total, v) => total + v.watchedSeconds, 0)
+    );
+});
+
+test("a replacement while normalizing a large response cancels the remaining work and leaves only the new rows", async (t) => {
+    const { dom, row, chrome } = await openHistory(t);
+    const w = dom.window;
+    const normalize = w.normalizeHistory;
+    const rows = Array.from({ length: 300 }, (_, i) => entry("live:old-" + i, "이전 기록", "2026-09-10", 120));
+    chrome.testState.local[STORAGE_KEY] = { entries: rows, updatedAt: 42 };
+    let resume;
+    let processed = 0;
+    w.performance.now = () => processed;
+    w.normalizeHistory = (raw) => {
+        const batch = normalize(raw);
+        if (batch[0]?.id.startsWith("live:old-")) processed += batch.length;
+        return batch;
+    };
+    w.scheduler = { yield: () => new Promise((resolve) => (resume = resolve)) };
+    const stale = w.loadHistory({ silent: true });
+    await waitForCondition(() => resume);
+    const atPause = processed;
+    assert.ok(atPause > 0 && atPause < rows.length);
+    const current = entry("live:current", "현재 기록", "2026-09-11", 330);
+    chrome.testState.local[STORAGE_KEY] = { entries: { [current.id]: current }, updatedAt: 43 };
+    assert.equal(await w.loadHistory({ silent: true }), true);
+    resume();
+    assert.equal(await stale, false);
+    assert.equal(processed, atPause);
+    assert.equal(w.getUniqueWatchSecondsForMonth(2026, 9), 330);
+    assert.ok(row(current.id));
+    assert.equal(w.getVisibleRows().length, 1);
+});
+
+test("selecting a date and a broadcast during a full reload keeps both on the updated view", async (t) => {
+    const { dom, row, chrome, document } = await openHistory(t);
+    const w = dom.window;
+    const source = chrome.testState.local[STORAGE_KEY];
+    const extra = Array.from({ length: 170 }, (_, i) => entry("live:extra-" + i, "지난달", "2026-08-10", 90));
+    const updated = entry("live:beta", "갱신한 제목", "2026-09-11", 470);
+    chrome.testState.local[STORAGE_KEY] = {
+        entries: { ...source.entries, ...Object.fromEntries(extra.map((v) => [v.id, v])), [updated.id]: updated },
+        updatedAt: 35,
+    };
+    let time = 0;
+    let changed = false;
+    w.performance.now = () => (time += 15);
+    w.scheduler = {
+        async yield() {
+            if (changed) return;
+            changed = true;
+            document.querySelector('[data-date="2026-09-11"]').click();
+            document.getElementById("historySelectionToggle").click();
+            assert.equal(row(updated.id).querySelector("input").disabled, false);
+            row(updated.id).querySelector("input").click();
+            assert.equal(row(updated.id).querySelector("input").checked, true);
+            assert.equal(row("live:alpha"), undefined);
+        },
+    };
+    assert.equal(await w.loadHistory({ silent: true }), true);
+    assert.equal(changed, true);
+    assert.equal(document.querySelector('[data-date="2026-09-11"]').getAttribute("aria-pressed"), "true");
+    assert.equal(row(updated.id).querySelector("input").checked, true);
+    assert.match(row(updated.id).textContent, /갱신한 제목/);
+    assert.equal(row("live:alpha"), undefined);
+    assert.equal(w.getUniqueWatchSecondsForMonth(2026, 9), 1070);
+    assert.equal(w.getVisibleRows().length, 1);
+});
+
+test("a failed read after an acknowledged deletion does not replay the mutation or accept older data", async (t) => {
+    const { dom, chrome, row, document } = await openHistory(t, (history) => {
+        history.updatedAt = 10;
+    });
+    const { database, readType } = dom.window.CheeseSpanner.utils.watchHistoryStorage;
+    chrome.testState.local[STORAGE_KEY] = { database, updatedAt: 11 };
+    const reads = [],
+        mutations = [];
+    chrome.runtime.sendMessage = (message, reply) => {
+        if (message.type === readType) reads.push({ since: message.since, reply });
+        else {
+            mutations.push(message.operation.kind);
+            reply({ ok: true, result: { status: "applied" } });
+        }
+    };
+    const stale = dom.window.loadHistory({ silent: true });
+    await waitForCondition(() => reads.length === 1);
+    const action = dom.window.deleteEntriesByIds(["live:alpha"]);
+    await waitForCondition(() => reads.length === 2);
+    assert.equal(reads[1].since, 10);
+    reads[1].reply({ ok: false });
+    assert.equal(await action, true);
+    reads[0].reply({
+        ok: true,
+        history: { updatedAt: 10, entries: { "live:alpha": entry("live:alpha", "지난 조회", "2026-09-10", 600) } },
+    });
+    await stale;
+    assert.equal(row("live:alpha"), undefined);
+    assert.ok(row("live:beta"));
+    assert.equal(document.getElementById("notice").dataset.state, "dirty");
+    assert.match(document.getElementById("message").textContent, /삭제.*불러오기 실패/);
+    const retry = dom.window.refreshHistory();
+    await waitForCondition(() => reads.length === 3);
+    assert.equal(reads[2].since, 0);
+    reads[2].reply({
+        ok: true,
+        history: { updatedAt: 11, entries: { "live:beta": entry("live:beta", "남은 방송", "2026-09-11", 300) } },
+    });
+    await retry;
+    assert.equal(dom.window.getUniqueWatchSecondsForScope(), 300);
+    assert.equal(document.getElementById("notice").dataset.state, "saved");
+    assert.deepEqual(mutations, ["deleteEntries"]);
+});
+
+test("a newer notice while a deletion read is pending supersedes its reply and keeps the new session", async (t) => {
+    const { dom, chrome, row } = await openHistory(t, (history) => {
+        history.updatedAt = 10;
+    });
+    const { database, readType } = dom.window.CheeseSpanner.utils.watchHistoryStorage;
+    chrome.testState.local[STORAGE_KEY] = { database, updatedAt: 11 };
+    const reads = [];
+    chrome.runtime.sendMessage = (message, reply) => {
+        if (message.type === readType) reads.push({ since: message.since, reply });
+        else reply({ ok: true, result: { status: "applied" } });
+    };
+    const action = dom.window.deleteEntriesByIds(["live:alpha"]);
+    await waitForCondition(() => reads.length === 1);
+    const marker = { database, updatedAt: 12 };
+    chrome.testState.local[STORAGE_KEY] = marker;
+    for (const notify of chrome.testState.storageChangeListeners)
+        notify({ [STORAGE_KEY]: { newValue: marker } }, "local");
+    await waitForCondition(() => reads.length === 2);
+    assert.deepEqual(
+        reads.map((r) => r.since),
+        [10, 10]
+    );
+    const next = {
+        ...entry("live:alpha", "새 세션", "2026-09-14", 125),
+        firstWatchedAt: NOW + 1,
+        lastWatchedAt: NOW + 125001,
+    };
+    reads[1].reply({ ok: true, history: { updatedAt: 12, partial: true, entries: { "live:alpha": next } } });
+    await waitForCondition(() => row("live:alpha")?.textContent.includes("새 세션"));
+    reads[0].reply({ ok: true, history: { updatedAt: 11, partial: true, entries: { "live:alpha": null } } });
+    assert.equal(await action, true);
+    assert.ok(row("live:alpha")?.textContent.includes("새 세션"));
+    assert.equal(dom.window.getUniqueWatchSecondsForScope(), 1325);
+});
+
+for (const accepted of [true, false]) {
+    test("a notice during a pending delete is read once after " + (accepted ? "success" : "rejection"), async (t) => {
+        const { dom, chrome, row, document } = await openHistory(t, (history) => {
+            history.updatedAt = 10;
+        });
+        const { database, readType } = dom.window.CheeseSpanner.utils.watchHistoryStorage;
+        const reads = [];
+        let finish;
+        chrome.runtime.sendMessage = (message, reply) => {
+            if (message.type === readType) reads.push({ since: message.since, reply });
+            else finish = reply;
+        };
+        const action = dom.window.deleteEntriesByIds(["live:alpha"]);
+        const marker = { database, updatedAt: 11 };
+        chrome.testState.local[STORAGE_KEY] = marker;
+        for (const notify of chrome.testState.storageChangeListeners)
+            notify({ [STORAGE_KEY]: { newValue: marker } }, "local");
+        await new Promise(setImmediate);
+        assert.equal(reads.length, 0);
+        finish({ ok: accepted, result: { status: accepted ? "applied" : "ignored" } });
+        await waitForCondition(() => reads.length === 1);
+        assert.equal(reads[0].since, 10);
+        const entries = { "live:beta": entry("live:beta", "다른 탭의 변경", "2026-09-11", 325) };
+        if (accepted) entries["live:alpha"] = null;
+        reads[0].reply({ ok: true, history: { partial: true, updatedAt: 11, entries } });
+        assert.equal(await action, accepted);
+        await waitForCondition(() => row("live:beta")?.textContent.includes("다른 탭의 변경"));
+        assert.equal(Boolean(row("live:alpha")), !accepted);
+        assert.equal(reads.length, 1);
+        assert.match(document.getElementById("message").textContent, accepted ? /삭제 완료/ : /삭제 실패/);
+    });
+}
+
+test("incremental calendar matches a full range union after overlapping KST month boundaries, removals and restores", async (t) => {
+    const { dom } = await openHistory(t);
+    const w = dom.window;
+    const { sumWatchRanges, getKstDateScopeBounds } = w.CheeseSpanner.utils;
+    const midnight = Date.parse("2026-09-01T00:00:00+09:00");
+    const rows = new Map();
+    const sample = (index) => {
+        const id = "live:case-" + (index % 9);
+        const start = midnight + ((index % 7) - 4) * 90_037;
+        const end = start + 120_019 + (index % 4) * 30_013;
+        const known = (end - start) / 1000;
+        const times = { "2026-08-31": index % 5 ? 200 : 50, "2026-09-01": index % 4 ? 85 : 300 };
+        const sessions = Array.from({ length: 3 }, (_, j) => ({
+            id: "session-" + j,
+            enteredAt: start + j * 53_291,
+            leftAt: end + j * 53_291,
+            watchedSeconds: known + ((index + j) % 12),
+            dailySeconds: j === 2 ? {} : times,
+            watchedRanges: index % 5 === j ? [] : [{ startAt: start + j * 53_291, endAt: end + j * 53_291 }],
+        }));
+        return {
+            id,
+            firstWatchedAt: start,
+            lastWatchedAt: end,
+            watchedSeconds: index % 2 ? 1000 : 155,
+            dailySeconds: times,
+            ...(index % 6 ? { sessionDetails: sessions } : {}),
+        };
+    };
+    function fullUnion(list, { startMs = -Infinity, endMs = Infinity } = {}) {
+        let remaining = 0;
+        const all = [];
+        for (const row of list) {
+            const ranges = w.getRecordedEntryRangesForScope(row, startMs, endMs);
+            all.push(...ranges);
+            remaining += Math.max(0, w.getStoredWatchSecondsForScope(row, startMs, endMs) - sumWatchRanges(ranges, 0));
+        }
+        return remaining + sumWatchRanges(all, 0);
+    }
+    const ms = (seconds) => Math.round(1000 * seconds);
+    for (let i = 0; i < 55; i++) {
+        const raw = sample(i);
+        if (i === 18) rows.clear();
+        else if (i % 5 === 4) rows.delete(raw.id);
+        else rows.set(raw.id, w.normalizeHistory({ entries: [raw] })[0]);
+        const list = [...rows.values()];
+        w.replaceHistoryEntries(list);
+        assert.equal(ms(w.getUniqueWatchSecondsForScope()), ms(fullUnion(list)), "overall step " + i);
+        for (const [month, date] of [
+            [8, "2026-08-31"],
+            [9, "2026-09-01"],
+        ]) {
+            assert.equal(
+                ms(w.getUniqueWatchSecondsForMonth(2026, month)),
+                ms(fullUnion(list, w.getMonthScopeBounds(2026, month))),
+                "month step " + i
+            );
+            assert.equal(
+                ms(w.getDayTotals(2026, month)[date] || 0),
+                ms(fullUnion(list, getKstDateScopeBounds(date))),
+                "date step " + i
+            );
+        }
+    }
+});
+
+test("a displayed group of consecutive sessions keeps the earliest intervals past the per-session limit", async (t) => {
+    const date = "2026-09-10";
+    const record = entry("live:joined", "긴 시청", date, 9000);
+    record.sessions = 2;
+    record.sessionDetails = [0, 1].map((index) => {
+        const enteredAt = record.firstWatchedAt + index * 4500 * 1001;
+        const watchedRanges = Array.from({ length: 4500 }, (_, i) => {
+            const startAt = enteredAt + i * 1001;
+            return { startAt, endAt: startAt + 1000 };
+        });
+        return {
+            id: String(index + 1),
+            enteredAt,
+            leftAt: watchedRanges.at(-1).endAt,
+            watchedSeconds: 4500,
+            dailySeconds: { [date]: 4500 },
+            watchedRanges,
+        };
+    });
+    record.lastWatchedAt = record.sessionDetails[1].leftAt;
+    const { dom } = await openHistory(
+        t,
+        (history) => {
+            history.entries = { [record.id]: record };
+        },
+        1
+    );
+    const { sessionsForScope } = dom.window.getVisibleRows()[0];
+    assert.equal(sessionsForScope.length, 1);
+    const [group] = sessionsForScope;
+    assert.equal(group.scopeRanges.length, 9000);
+    assert.equal(group.scopeSeconds, 9000);
+    assert.equal(group.scopeRanges[0].startAt, record.firstWatchedAt);
+    assert.equal(dom.window.getSessionLatestScopeWatchedAt(group), record.lastWatchedAt);
+    assert.match(dom.window.buildSessionWatchRangeList(group).textContent, /10:00/);
+});
+
 test("each history sort calculates a row's watched-at key once while preserving all four orders", async (t) => {
     const { dom, document } = await openHistory(
         t,
@@ -1033,6 +1707,56 @@ test("history descriptions and status messages omit polite endings", () => {
             file
         );
     }
+});
+
+test("pattern and ranking reuse unchanged sessions, with filtered overlaps split at KST midnight and 06:00", async (t) => {
+    const { dom } = await openHistory(t);
+    const w = dom.window;
+    const midnight = Date.parse("2026-09-01T00:00:00+09:00");
+    const morning = midnight + 6 * 3600_000;
+    const broadcast = (id, startAt, endAt) => {
+        const session = {
+            id: "tab-" + id,
+            enteredAt: startAt,
+            leftAt: endAt,
+            watchedSeconds: (endAt - startAt) / 1000,
+            watchedRanges: [{ startAt, endAt }],
+        };
+        return w.normalizeHistory({ entries: [{ id: "live:" + id, sessionDetails: [session] }] })[0];
+    };
+    const a = broadcast("1", midnight - 60000, midnight + 60000);
+    const b = broadcast("2", midnight, midnight + 120000);
+    const c = broadcast("3", morning - 30000, morning + 30000);
+    const rows = [a, b, c];
+    const all = { startMs: -Infinity, endMs: Infinity };
+    w.replaceHistoryEntries(rows);
+    const session = a.sessionDetails[0];
+    const ranges = session.watchedRanges;
+    let reads = 0;
+    Object.defineProperty(session, "watchedRanges", {
+        get() {
+            reads++;
+            return ranges;
+        },
+    });
+    const pattern = w.getWatchPattern(rows, all);
+    assert.equal(pattern.total, 240);
+    assert.deepEqual([...pattern.hours], [150, 30, 0, 60]);
+    assert.deepEqual([...pattern.weekdays], [0, 60, 180, 0, 0, 0, 0]);
+    assert.equal(w.getWatchPattern([a, c], all).total, 180);
+    assert.equal(w.getWatchPattern([b], all).total, 120);
+    assert.equal(w.getWatchPattern([], all).total, 0);
+    assert.equal(w.getWatchPattern(rows, w.getMonthScopeBounds(2026, 9)).total, 180);
+    assert.equal(reads, 0);
+    assert.equal(w.getRecordedEntryRangesForScope(a, -Infinity, Infinity).length, 1);
+    assert.equal(reads, 1);
+    const later = broadcast("2", midnight + 120000, midnight + 210000);
+    w.replaceHistoryEntries([a, later, c]);
+    assert.equal(w.getWatchPattern([a, later, c], all).total, 270);
+    assert.equal(w.getRecordedEntryRangesForScope(a, midnight, morning)[0].startAt, midnight);
+    assert.equal(reads, 1);
+    w.replaceHistoryEntries([c]);
+    assert.deepEqual([...w.getWatchPattern([c], all).hours], [30, 30, 0, 0]);
 });
 
 test("watch patterns split recorded KST ranges, count overlapping channels once and preserve unknown time", async (t) => {

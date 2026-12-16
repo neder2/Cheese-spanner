@@ -225,6 +225,7 @@ function createCollector({ sync = {}, local = {}, tabs = [] } = {}) {
     const changed = createEvent();
     const stores = { sync: { ...sync }, local: clone(local) };
     const writes = [];
+    const reads = [];
     const workerRequests = [];
     const tabRequests = [];
     const alarms = new Map();
@@ -237,6 +238,7 @@ function createCollector({ sync = {}, local = {}, tabs = [] } = {}) {
     function area(name) {
         return {
             get(keys, callback) {
+                if (name === "local") reads.push(...(Array.isArray(keys) ? keys : [keys]));
                 const result = {};
                 for (const key of Array.isArray(keys) ? keys : [keys]) {
                     if (Object.hasOwn(stores[name], key)) result[key] = clone(stores[name][key]);
@@ -306,6 +308,7 @@ function createCollector({ sync = {}, local = {}, tabs = [] } = {}) {
         chrome,
         stores,
         writes,
+        reads,
         alarms,
         workerRequests,
         tabRequests,
@@ -391,6 +394,149 @@ test("each alarm reads all followed lives with one request and records title cha
         c.entries.find((entry) => entry.channelId === CHANNEL).titleHistory.map((row) => row.title),
         ["첫 제목", "첫 제목!"]
     );
+});
+
+function longStore(count = 2) {
+    return {
+        version: 1,
+        polledAt: 9_000_000,
+        retryAt: 0,
+        tabRetryAt: 0,
+        entries: Array.from({ length: count }, (_, i) => ({
+            channelId: i === 0 ? CHANNEL : i === 1 ? OTHER_CHANNEL : "channel-more-" + i,
+            channelName: "테스트 채널",
+            liveId: "live-" + (i + 1),
+            updatedAt: 8_000_000 + i,
+            titleHistory: Array.from({ length: 50 }, (_, j) => ({
+                title: "방송 " + i + " 제목 " + j,
+                firstSeenAt: 1000 + j * 1000,
+                lastSeenAt: 1500 + j * 1000,
+            })),
+        })),
+    };
+}
+
+function fullStore(model, local) {
+    const header = local[STORAGE_KEY];
+    return toPlain({
+        ...header,
+        entries: header.entries.map((entry) =>
+            entry.archive ? model.joinArchive(entry, local[model.archiveKey(entry)]) : entry
+        ),
+    });
+}
+
+test("unchanged titles read and write only the list, retaining exact poll times and A to B to A across restarts", async () => {
+    const model = loadModel();
+    let reference = longStore(100);
+    let c = createCollector({ local: { [STORAGE_KEY]: reference } });
+    let at = 10_000_000;
+    const source = reference.entries.map((e) => liveItem(e.channelId, e.liveId, e.titleHistory.at(-1).title));
+    async function poll(items = source) {
+        await flush();
+        const response = listResponse(items);
+        c.setWorker(() => ({ status: 200, json: response }));
+        c.reads.length = 0;
+        const oldCount = c.writes.length;
+        await c.tick();
+        at += 60_000;
+        reference = toPlain(model.applyPoll(reference, model.parseFollowingLives(response), at).store);
+        assert.equal(c.writes.length, oldCount + 1);
+        assert.deepEqual(fullStore(model, c.stores.local), reference);
+        return Object.keys(c.writes.at(-1).values);
+    }
+    assert.equal((await poll()).length, 101);
+    const first = c.entries[0];
+    const slot = model.archiveKey(first);
+    assert.equal(first.titleHistory.length, 1);
+    c = createCollector({ local: c.stores.local });
+    c.advance(at - 10_000_000);
+    assert.deepEqual(await poll([...source].reverse()), [STORAGE_KEY]);
+    assert.deepEqual(c.reads, [STORAGE_KEY]);
+    const a = source[0].liveInfo.liveTitle;
+    source[0].liveInfo.liveTitle = "달라진 방제";
+    assert.deepEqual((await poll()).sort(), [slot, STORAGE_KEY].sort());
+    assert.deepEqual(c.reads, [STORAGE_KEY, slot]);
+    assert.equal(c.stores.local[slot].titleHistory.at(-1).lastSeenAt, at - 60_000);
+    source[0].liveInfo.liveTitle = a;
+    await poll();
+    assert.deepEqual(
+        reference.entries[0].titleHistory.slice(-3).map((row) => row.title),
+        [a, "달라진 방제", a]
+    );
+    source[0].liveInfo.liveId = "new-live";
+    await poll();
+    assert.deepEqual(c.reads, [STORAGE_KEY]);
+    assert.equal(c.stores.local[slot], null);
+    assert.equal(c.entries.find((entry) => entry.channelId === CHANNEL).titleHistory.length, 1);
+});
+
+test("title slots survive reordering, use the same eviction ties as inline rows, and reject mismatched copies", () => {
+    const model = loadModel();
+    const source = longStore(100);
+    const initial = toPlain(model.storageUpdate({ entries: [] }, source));
+    const header = initial[STORAGE_KEY];
+    const oldest = header.entries[0];
+    const slot = model.archiveKey(oldest);
+    const prior = initial[slot];
+    for (const invalid of [
+        null,
+        { ...prior, channelId: OTHER_CHANNEL },
+        { ...prior, liveId: "old" },
+        { ...prior, revision: 0 },
+        { ...prior, titleHistory: [] },
+    ]) {
+        assert.equal(model.joinArchive(oldest, invalid), null);
+    }
+    const input = model.parseFollowingLives(listResponse([liveItem("brand-new", "1001", "시작")]));
+    const next = model.applyPoll(header, input, 12_000_000).store;
+    const update = toPlain(model.storageUpdate(header, next));
+    assert.deepEqual(Object.keys(update).sort(), [STORAGE_KEY, slot].sort());
+    assert.equal(update[slot], null);
+    assert.deepEqual(
+        fullStore(model, { ...initial, ...update }),
+        toPlain(model.applyPoll(source, input, 12_000_000).store)
+    );
+    const replaced = {
+        ...header,
+        entries: header.entries.slice(1).concat({
+            ...source.entries[0],
+            channelId: "brand-new",
+            liveId: "1001",
+            updatedAt: 12_000_000,
+        }),
+    };
+    const reused = toPlain(model.storageUpdate(header, replaced));
+    assert.equal(model.archiveKey(reused[STORAGE_KEY].entries.at(-1)), slot);
+    assert.equal(reused[slot].channelId, "brand-new");
+    assert.equal(model.joinArchive(oldest, reused[slot]), null);
+    assert.equal(model.joinArchive(reused[STORAGE_KEY].entries.at(-1), prior), null);
+});
+
+test("a stale or cancelled archive read cannot overwrite an existing title history", async () => {
+    const model = loadModel();
+    const local = toPlain(model.storageUpdate({ entries: [] }, longStore()));
+    const c = createCollector({ local });
+    await flush();
+    const key = model.archiveKey(c.entries[0]);
+    c.setWorker(() => ({ status: 200, json: listResponse([liveItem(CHANNEL, "live-1", "새 방제")]) }));
+    c.stores.local[key].liveId = "unrelated-live";
+    await c.tick();
+    assert.equal(c.writes.length, 0);
+    c.stores.local[key] = clone(local[key]);
+    const originalGet = c.chrome.storage.local.get;
+    let release;
+    c.chrome.storage.local.get = (keys, callback) => {
+        if (Array.isArray(keys) && keys.includes(key)) release = () => originalGet(keys, callback);
+        else originalGet(keys, callback);
+    };
+    await c.tick();
+    assert.equal(typeof release, "function");
+    await c.setOption(false);
+    release();
+    await flush();
+    assert.equal(c.writes.length, 0);
+    assert.deepEqual(c.stores.local, local);
 });
 
 test("overlapping alarms coalesce into one request and failures keep stored history", async () => {
@@ -1287,6 +1433,74 @@ const livePanelTitles = (document) =>
         (node) => node.textContent
     );
 
+test("a live page loads only its own older titles and reuses them on clock changes", async () => {
+    const model = loadModel();
+    const store = {
+        version: 1,
+        polledAt: Date.now(),
+        entries: [
+            storedEntry(["이전", "어제 아님", "변경", "첫 번째 제목"]),
+            storedEntry(["다른 채널 A", "다른 채널 B", "다른 채널 C", "다른 채널 D"], {
+                channelId: OTHER_CHANNEL,
+                liveId: "live-2",
+            }),
+        ],
+    };
+    const local = toPlain(model.storageUpdate({ entries: [] }, store));
+    const key = model.archiveKey(local[STORAGE_KEY].entries[0]);
+    const chrome = createFakeChrome({ local });
+    const reads = [];
+    const get = chrome.storage.local.get;
+    chrome.storage.local.get = (keys, callback) => {
+        reads.push(...(Array.isArray(keys) ? keys : [keys]));
+        get(keys, callback);
+    };
+    const { document, dom, state } = createLiveDom({ chrome });
+    evalFeatureScripts(dom);
+    await waitFor(
+        () => document.querySelector("button[data-bcfth-toggle]"),
+        "missing live toggle after archive lookup"
+    );
+    document.querySelector("button[data-bcfth-toggle]").click();
+    assert.deepEqual(livePanelTitles(document), ["이전", "어제 아님", "변경"]);
+    assert.deepEqual(reads, [STORAGE_KEY, key]);
+    const latest = clone(local[STORAGE_KEY].entries);
+    latest[0].titleHistory[0].lastSeenAt += 60_000;
+    emitLocalChange(chrome, latest);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual(reads, [STORAGE_KEY, key]);
+    assert.deepEqual(state.requests, [CHANNEL]);
+    assert.deepEqual(livePanelTitles(document), ["이전", "어제 아님", "변경"]);
+    assert.deepEqual(chrome.testState.localWrites, []);
+});
+
+test("a delayed previous-title lookup cannot replace the latest live announcement", async () => {
+    const model = loadModel();
+    const local = toPlain(
+        model.storageUpdate(
+            { entries: [] },
+            { version: 1, polledAt: Date.now(), entries: [storedEntry(["예전 A", "예전 B", "예전 C", "첫 번째 제목"])] }
+        )
+    );
+    const chrome = createFakeChrome({ local });
+    const get = chrome.storage.local.get;
+    let release;
+    chrome.storage.local.get = (keys, callback) => {
+        if (Array.isArray(keys) && keys.includes(model.archiveKey(local[STORAGE_KEY].entries[0]))) {
+            release = () => get(keys, callback);
+        } else get(keys, callback);
+    };
+    const { document, dom } = createLiveDom({ chrome });
+    evalFeatureScripts(dom);
+    await waitFor(() => release, "archive read never started");
+    emitLocalChange(chrome, [storedEntry(["현재 방제 이력", "첫 번째 제목"])]);
+    await waitFor(() => document.querySelector("button[data-bcfth-toggle]"), "newer live toggle not rendered");
+    release();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    document.querySelector("button[data-bcfth-toggle]").click();
+    assert.deepEqual(livePanelTitles(document), ["현재 방제 이력"]);
+});
+
 test("the live page shows previous titles of the same live right after the broadcast title", async () => {
     const chrome = createFakeChrome({
         local: {
@@ -1411,6 +1625,63 @@ test("chat updates on the live page neither redraw the panel nor send live check
     assert.equal(panel.firstElementChild, row);
     assert.equal(panel.hidden, false);
     assert.deepEqual(state.requests, [CHANNEL]);
+});
+
+test("disconnected title checks stop on the next timer and never restart for later titles", async () => {
+    const chrome = createFakeChrome({
+        local: { [STORAGE_KEY]: { version: 1, entries: [storedEntry(["이전 제목", "첫 번째 제목"])] } },
+    });
+    chrome.runtime.id = "test-extension";
+    const { document, dom, state } = createLiveDom({ chrome });
+    const now = dom.window.Date.now.bind(dom.window.Date);
+    evalFeatureScripts(dom);
+    await waitFor(() => document.querySelector("[data-bcfth-toggle]"), "missing first title check");
+    assert.equal(state.requests.length, 1);
+    const previous = document.querySelector("[data-bcfth-toggle]");
+    const listeners = chrome.testState.storageChangeListeners.length;
+    previous.click();
+    chrome.runtime.id = undefined;
+    dom.window.Date.now = () => now() + 91_000;
+    runLongTimers(state);
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assert.equal(state.requests.length, 1);
+    assert.equal(previous.isConnected, false);
+    assert.equal(document.getElementById("cheese-spanner-following-title-history-panel"), null);
+    assert.equal(chrome.testState.storageChangeListeners.length, listeners - 1);
+    document.getElementById("liveTitle").textContent = "새 제목";
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assert.equal(state.requests.length, 1);
+    assert.equal(document.querySelector("[data-bcfth-toggle]"), null);
+});
+
+test("disconnected title checks abort an in-flight lookup and discard a delayed reply", async () => {
+    const chrome = createFakeChrome({
+        local: { [STORAGE_KEY]: { version: 1, entries: [storedEntry(["이전 제목", "첫 번째 제목"])] } },
+    });
+    chrome.runtime.id = "test-extension";
+    const { document, dom, state } = createLiveDom({ chrome });
+    const pageFetch = dom.window.fetch;
+    let release;
+    let signal;
+    dom.window.fetch = async (url, options) => {
+        signal = options.signal;
+        const response = await pageFetch(url, options);
+        await new Promise((resolve) => {
+            release = resolve;
+        });
+        return response;
+    };
+    evalFeatureScripts(dom);
+    await waitFor(() => release, "title lookup was not sent");
+    assert.equal(signal.aborted, false);
+    chrome.runtime.id = undefined;
+    document.getElementById("liveTitle").textContent = "두 번째 제목";
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    release();
+    assert.equal(signal.aborted, true);
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    assert.equal(state.requests.length, 1);
+    assert.equal(document.querySelector("[data-bcfth-toggle]"), null);
 });
 
 test("the live page refreshes its check before it expires and drops titles once a check expires", async () => {

@@ -46,6 +46,59 @@ test("offline hiding is independent of pinning and follows href reuse, routes, a
     assert.equal(requests, 0);
 });
 
+test("unrelated status changes by the following title never rescan other rows before a frame or delay link reuse", async (t) => {
+    const dom = createSidebarDom(createFakeChrome({ followingOfflineHidden: true, [STORAGE_KEY]: ["channel-b"] }));
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const section = document.getElementById("followingSection");
+    const header = section.querySelector("header");
+    const status = document.createElement("span");
+    status.textContent = "1명";
+    header.append(status);
+    evalSidebarScripts(dom);
+    const row = document.getElementById("offlineB");
+    const untouched = document.getElementById("liveA");
+    await waitForCondition(() => row.hasAttribute("data-bcsf-pinned") && row.hasAttribute("data-bcsf-offline-hidden"));
+    await new Promise((resolve) => dom.window.requestAnimationFrame(() => dom.window.requestAnimationFrame(resolve)));
+    const frames = [];
+    dom.window.requestAnimationFrame = (fn) => frames.push(fn);
+    let reads = 0;
+    const query = untouched.querySelectorAll.bind(untouched);
+    untouched.querySelectorAll = (...args) => {
+        if (args[0] === "a[href]") reads++;
+        return query(...args);
+    };
+    status.firstChild.data = "2명";
+    await Promise.resolve();
+    status.textContent = "3명";
+    await Promise.resolve();
+    status.innerHTML = "<span><b>4명</b></span>";
+    await Promise.resolve();
+    status.textContent = "5명";
+    row.querySelector("a").href = "/live/channel-c";
+    await Promise.resolve();
+    assert.equal(reads, 0);
+    assert.equal(row.hasAttribute("data-bcsf-offline-hidden"), false);
+    assert.equal(row.hasAttribute("data-bcsf-pinned"), false);
+    assert.equal(row.getAttribute("data-bcsf-channel-id"), "channel-c");
+    assert.equal(frames.length, 1);
+    frames.shift()();
+    assert.ok(reads > 0);
+    const button = document.getElementById("followingRefresh");
+    const next = button.cloneNode(true);
+    button.remove();
+    header.append(next);
+    await Promise.resolve();
+    assert.equal(next.previousElementSibling?.hasAttribute("data-bcsf-pin-mode-button"), true);
+    header.querySelector("a").href = "/video";
+    header.querySelector("strong").textContent = "추천 채널";
+    await Promise.resolve();
+    assert.equal(untouched.hasAttribute("data-bcsf-row"), false);
+    header.querySelector("strong").textContent = "팔로잉 채널";
+    await Promise.resolve();
+    assert.equal(untouched.hasAttribute("data-bcsf-row"), true);
+});
+
 test("offline rows stay hidden before the next frame during repeated native row replacement", async (t) => {
     const dom = createSidebarDom(createFakeChrome({ followingOfflineHidden: true }));
     t.after(() => dom.window.close());
@@ -565,6 +618,86 @@ test("most watched ranks offline channels by local unique time, updates on delet
     assert.ok(!reads.includes("cheese-spanner:following-close-dates"));
 });
 
+test("most watched replaces a recent record while retaining the channel's other broadcasts", async (t) => {
+    const dom = createSidebarDom(createFakeChrome({ followingPinEnabled: false }));
+    t.after(() => dom.window.close());
+    const [a, b] = ["a".repeat(32), "b".repeat(32)];
+    const list = dom.window.document.getElementById("followingList");
+    list.innerHTML = [a, b].map((id) => `<li><a href="/${id}">채널</a></li>`).join("");
+    const key = "betterChzzkLiveWatchHistory";
+    const row = (id, channelId, watchedSeconds) => ({ id, channelId, watchedSeconds });
+    const history = {
+        updatedAt: 10,
+        entries: {
+            "live:1": row("live:1", a, 100),
+            "live:2": row("live:2", a, 200),
+            "live:3": row("live:3", b, 400),
+        },
+    };
+    const { local } = installSortHarness(dom, { "cheese-spanner:following-sort": "watched", [key]: history });
+    const { recentKey } = dom.window.CheeseSpanner.utils.watchHistoryStorage;
+    const rank = (i) => list.children[i].style.getPropertyValue("--bcsf-sort-rank");
+    await waitForCondition(() => rank(1) === "0");
+    const get = local.get.bind(local);
+    let reads = 0;
+    local.get = (keys, callback) => {
+        if ([keys].flat().includes(key)) reads++;
+        get(keys, callback);
+    };
+    const recent = { baseUpdatedAt: 10, updatedAt: 11, entries: { "live:1": row("live:1", a, 250) } };
+    await new Promise((resolve) => local.set({ [recentKey]: recent }, resolve));
+    await waitForCondition(() => rank(0) === "0");
+    assert.equal(reads, 0);
+    await new Promise((resolve) => local.set({ [key]: { ...history, updatedAt: 12 }, [recentKey]: null }, resolve));
+    await waitForCondition(() => rank(1) === "0");
+    assert.equal(reads, 0);
+});
+
+test("most watched requests only channel totals and discards replies received after hiding", async (t) => {
+    const dom = createSidebarDom(createFakeChrome({ followingPinEnabled: false }));
+    t.after(() => dom.window.close());
+    const { document, chrome } = dom.window;
+    const list = document.getElementById("followingList");
+    const [a, b] = ["a".repeat(32), "b".repeat(32)];
+    list.innerHTML = [a, b].map((id) => `<li><a href="/${id}">채널</a></li>`).join("");
+    const key = "betterChzzkLiveWatchHistory";
+    const marker = (updatedAt) => ({ database: "cheese-spanner:watch-history:v1", updatedAt });
+    const { local, send } = installSortHarness(dom, { "cheese-spanner:following-sort": "watched", [key]: marker(10) });
+    const requests = [];
+    chrome.runtime.sendMessage = (message, respond) => {
+        if (message.type !== "cheese-spanner:watch-history-read") return send(message, respond);
+        requests.push({ message, respond });
+    };
+    const rank = (i) => list.children[i].style.getPropertyValue("--bcsf-sort-rank");
+    const answer = (updatedAt, seconds) => requests.shift().respond({ ok: true, history: { updatedAt, seconds } });
+    const notify = (updatedAt) => new Promise((resolve) => local.set({ [key]: marker(updatedAt) }, resolve));
+    const show = (visible) => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: !visible });
+        document.dispatchEvent(new dom.window.Event("visibilitychange"));
+    };
+    await waitForCondition(() => requests.length === 1);
+    assert.equal(requests[0].message.view, "ranking");
+    answer(10, [
+        [a, 60],
+        [b, 120],
+    ]);
+    await waitForCondition(() => rank(1) === "0");
+    await notify(11);
+    assert.equal(requests[0].message.since, 10);
+    show(false);
+    await notify(12);
+    assert.equal(requests.length, 1);
+    show(true);
+    await waitForCondition(() => requests.length === 2);
+    const late = requests.shift();
+    assert.equal(requests[0].message.view, "ranking");
+    answer(12, [[a, 120]]);
+    await waitForCondition(() => rank(0) === "0");
+    late.respond({ ok: true, history: { updatedAt: 11, seconds: [[b, 800]] } });
+    await new Promise((resolve) => dom.window.requestAnimationFrame(() => dom.window.requestAnimationFrame(resolve)));
+    assert.equal(rank(0), "0");
+});
+
 test("restoring most watched ignores an older history read that completes after a newer record change", async (t) => {
     const dom = createSidebarDom(createFakeChrome({ followingPinEnabled: false }));
     t.after(() => dom.window.close());
@@ -576,7 +709,7 @@ test("restoring most watched ignores an older history read that completes after 
     let finishOldRead;
     const get = local.get.bind(local);
     local.get = (keys, callback) => {
-        if (keys === key)
+        if ([keys].flat().includes(key))
             finishOldRead = () =>
                 callback({ [key]: { entries: [{ id: "live:old", channelId: ids[1], watchedSeconds: 1000 }] } });
         else get(keys, callback);
@@ -696,6 +829,60 @@ test("closed-date cache coalesces tabs, revalidates live transitions and session
         false
     );
     assert.equal(reads.length, 5);
+});
+
+for (const mode of ["native", "recent"]) {
+    test(`disconnected sidebar stops supplemental requests and sorting in ${mode} mode`, async (t) => {
+        const chrome = createFakeChrome({ [STORAGE_KEY]: mode === "native" ? ["f".repeat(32)] : [] });
+        const dom = createSidebarDom(chrome);
+        t.after(() => dom.window.close());
+        const { document } = dom.window;
+        const list = document.getElementById("followingList");
+        list.innerHTML = ["a", "b", "c", "d", "e", "1"]
+            .map((id) => `<li><a href="/live/${id.repeat(32)}">${id}</a></li>`)
+            .join("");
+        let calls = 0;
+        dom.window.fetch = async () => {
+            calls++;
+            return { ok: true, json: async () => ({ code: 200, content: { followingList: [] } }) };
+        };
+        installSortHarness(dom, { "cheese-spanner:following-sort": mode });
+        const sortTitle = () => document.querySelector("[data-bcsf-sort-title]");
+        await waitForCondition(() => sortTitle() && (mode === "native" || list.dataset.bcsfSort === mode));
+        assert.equal(calls, 0);
+        delete chrome.runtime.id;
+        list.lastElementChild.remove();
+        list.insertAdjacentHTML("afterend", '<button aria-label="더보기">더보기</button>');
+        await new Promise((resolve) =>
+            dom.window.requestAnimationFrame(() => dom.window.requestAnimationFrame(resolve))
+        );
+        assert.equal(calls, 0);
+        assert.equal(sortTitle(), null);
+        assert.equal(document.querySelector("[data-bcsf-channel-id]"), null);
+        assert.equal(list.children.length, 5);
+    });
+}
+
+test("disconnected sidebar aborts all outstanding supplemental requests when a result arrives late", async (t) => {
+    const chrome = createFakeChrome({ [STORAGE_KEY]: ["f".repeat(32)] });
+    const dom = createSidebarDom(chrome);
+    t.after(() => dom.window.close());
+    const { document } = dom.window;
+    const list = document.getElementById("followingList");
+    list.innerHTML = ["a", "b", "c", "d", "e"].map((id) => `<li><a href="/${id.repeat(32)}">${id}</a></li>`).join("");
+    const pending = [];
+    dom.window.fetch = (_, { signal }) => new Promise((resolve) => pending.push({ resolve, signal }));
+    installSortHarness(dom);
+    await waitForCondition(() => pending.length === 3);
+    delete chrome.runtime.id;
+    list.firstElementChild.textContent = "교체";
+    await Promise.resolve();
+    const aborted = pending.map(({ signal }) => signal.aborted);
+    for (const { resolve } of pending) resolve({ ok: true, json: async () => ({ content: { followingList: [] } }) });
+    await new Promise((resolve) => dom.window.requestAnimationFrame(resolve));
+    assert.deepEqual(aborted, [true, true, true]);
+    assert.equal(list.children.length, 5);
+    assert.equal(pending.length, 3);
 });
 
 test("recent and most-watched sorting fill the native five from the whole membership and respect pinned offline priority", async (t) => {
@@ -1201,6 +1388,22 @@ function getVisualRowIds(dom, list) {
         )
         .map((row) => row.id);
 }
+
+test("pressing a chat message with no drag skips the document-wide drag marker search", async (t) => {
+    const dom = createSidebarDom(createFakeChrome({ followingPinEnabled: false }));
+    t.after(() => dom.window.close());
+    const d = dom.window.document;
+    const chat = d.createElement("span");
+    d.body.append(chat);
+    evalSidebarScripts(dom);
+    await waitForSync();
+    const scan = t.mock.method(d, "querySelectorAll");
+    chat.dispatchEvent(new dom.window.MouseEvent("pointerdown", { bubbles: true, button: 0 }));
+    assert.equal(
+        scan.mock.calls.some((call) => call.arguments[0].includes("data-bcsf-link-dragging")),
+        false
+    );
+});
 
 test("following links export native drag URLs with pinning off and restore their original attributes", async (t) => {
     const chrome = createFakeChrome({ followingPinEnabled: false });

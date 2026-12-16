@@ -1,155 +1,9 @@
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const test = require("node:test");
-const vm = require("node:vm");
-const { webcrypto } = require("node:crypto");
-const {
-    root,
-    NOW,
-    DAY,
-    load,
-    snapshot,
-    chat,
-    createFile,
-    plain,
-} = require("./helpers/watch-history-backup-fixture.js");
+const { NOW, DAY, load, snapshot, chat, createFile, plain } = require("./helpers/watch-history-backup-fixture.js");
 
-function harness({ quota, bytesInUse = false } = {}) {
-    const local = {};
-    // Chrome counts each item as its key plus the JSON value.
-    const itemBytes = (name) => Buffer.byteLength(name) + Buffer.byteLength(JSON.stringify(local[name]));
-    const listeners = [];
-    let writes = 0;
-    let reads = 0;
-    let failRead = false;
-    let failWrite = false;
-    let now = NOW;
-    class ClockDate extends Date {
-        static now() {
-            return now;
-        }
-    }
-    const runtime = {
-        id: "extension-id",
-        lastError: null,
-        getURL: (file) => `chrome-extension://extension-id/${file}`,
-        getManifest: () => ({ version: "1.4.0" }),
-        onInstalled: { addListener() {} },
-        onMessage: {
-            addListener(fn) {
-                listeners.push(fn);
-            },
-        },
-    };
-    const chrome = {
-        runtime,
-        storage: {
-            local: {
-                ...(quota ? { QUOTA_BYTES: quota } : {}),
-                ...(bytesInUse
-                    ? {
-                          getBytesInUse(keys, callback) {
-                              queueMicrotask(() =>
-                                  callback(
-                                      (keys === null ? Object.keys(local) : [].concat(keys))
-                                          .filter((name) => Object.hasOwn(local, name))
-                                          .reduce((sum, name) => sum + itemBytes(name), 0)
-                                  )
-                              );
-                          },
-                      }
-                    : {}),
-                get(key, callback) {
-                    reads++;
-                    queueMicrotask(() => {
-                        if (failRead) {
-                            failRead = false;
-                            runtime.lastError = { message: "read failed" };
-                            callback({});
-                            runtime.lastError = null;
-                        } else if (key === null) callback(plain(local));
-                        else callback(Object.hasOwn(local, key) ? { [key]: plain(local[key]) } : {});
-                    });
-                },
-                set(values, callback) {
-                    queueMicrotask(() => {
-                        if (failWrite) {
-                            failWrite = false;
-                            runtime.lastError = { message: "write failed" };
-                            callback();
-                            runtime.lastError = null;
-                        } else {
-                            writes++;
-                            Object.assign(local, plain(values));
-                            callback();
-                        }
-                    });
-                },
-            },
-            sync: {
-                get(_key, callback) {
-                    callback({});
-                },
-                set(_value, callback) {
-                    callback();
-                },
-            },
-            onChanged: { addListener() {} },
-        },
-    };
-    const context = vm.createContext({
-        chrome,
-        URL,
-        console,
-        setTimeout,
-        clearTimeout,
-        TextEncoder,
-        crypto: webcrypto,
-        Date: ClockDate,
-    });
-    context.importScripts = (...files) =>
-        files.forEach((file) =>
-            vm.runInContext(fs.readFileSync(path.join(root, file), "utf8"), context, { filename: file })
-        );
-    vm.runInContext(fs.readFileSync(path.join(root, "background.js"), "utf8"), context, { filename: "background.js" });
-    const sender = {
-        id: runtime.id,
-        url: runtime.getURL("history.html"),
-        documentId: "history-document-a",
-        tab: { id: 7 },
-        frameId: 0,
-    };
-    const send = (message, origin = sender) =>
-        new Promise((resolve) => {
-            let async = false;
-            for (const fn of listeners) if (fn(message, origin, resolve) === true) async = true;
-            if (!async) queueMicrotask(() => resolve(undefined));
-        });
-    return {
-        local,
-        context,
-        sender,
-        send,
-        itemBytes,
-        counts: () => ({ writes, reads }),
-        setNow(value) {
-            now = value;
-        },
-        failRead() {
-            failRead = true;
-        },
-        failWrite() {
-            failWrite = true;
-        },
-    };
-}
-function request(action, extra = {}) {
-    return { type: "cheese-spanner:watch-history-backup", version: 1, action, ...extra };
-}
-function mutation(operation) {
-    return { type: "cheese-spanner:watch-history-mutation", version: 1, operation };
-}
+const { harness, request, mutation } = require("./helpers/watch-history-background.js");
+
 function file() {
     const { store, backup } = load();
     return createFile(backup, store.applyMutation({}, snapshot({ activities: [chat(1)] }), NOW).history);
@@ -334,5 +188,49 @@ test("the merged history must fit beside the other local values with headroom; o
         assert.equal(applied.result.status, "applied");
         assert.equal(h.counts().writes, 1);
         assert.ok(h.itemBytes(key) + h.itemBytes("otherFeature") + headroom <= headroom + historyBytes + 500);
+    }
+});
+
+test("backup reads the latest sessions and only charges for the combined history after successful import", async () => {
+    const probe = harness();
+    const { recentKey } = probe.context.CheeseSpanner.utils.watchHistoryStorage;
+    const store = probe.context.CheeseSpannerWatchHistoryStore;
+    const entries = {};
+    for (let i = 0; i < 128; i++) {
+        const operation = snapshot({ id: `live:${1000 + i}`, sessionId: `s-${i}` });
+        Object.assign(entries, store.applyMutation({}, operation, NOW).history.entries);
+    }
+    probe.local[key] = plain(store.normalizeStoredHistory({ entries, updatedAt: NOW }));
+    await probe.context.enqueueWatchHistoryMutation(
+        snapshot({ id: "live:1000", sessionId: "s-0", seconds: 90, activities: [chat(5)] })
+    );
+    assert.equal(probe.local[key].entries["live:1000"].watchedSeconds, 60);
+    assert.equal(probe.local[recentKey].entries["live:1000"].watchedSeconds, 90);
+    const exported = (await probe.send(request("export"))).result.backup.records;
+    assert.equal(exported.length, 128);
+    const latest = exported.find((record) => record.id === "live:1000");
+    assert.equal(latest.watch.watchedSeconds, 90);
+    assert.equal(latest.chat.messages.length, 1);
+    const saved = plain(probe.local);
+    const backup = file();
+    const preview = await probe.send(request("preview", { backup }));
+    const apply = (h, token) => h.send(request("import", { backup, confirmationToken: token }));
+    assert.equal((await apply(probe, preview.result.confirmationToken)).result.status, "applied");
+    const headroom = probe.context.CheeseSpannerWatchHistoryBackupController.STORAGE_HEADROOM_BYTES;
+    const quota = headroom + probe.itemBytes(key) + probe.itemBytes(recentKey) + 10;
+    for (const bytesInUse of [true, false]) {
+        const h = harness({ quota, bytesInUse });
+        Object.assign(h.local, plain(saved));
+        const first = await h.send(request("preview", { backup }));
+        assert.equal(first.ok, true);
+        h.failWrite();
+        assert.equal((await apply(h, first.result.confirmationToken)).error.code, "STORAGE_WRITE_FAILED");
+        assert.deepEqual(h.local, saved);
+        const next = await h.send(request("preview", { backup }));
+        assert.equal((await apply(h, next.result.confirmationToken)).result.status, "applied");
+        assert.equal(h.local[recentKey], null);
+        assert.equal(h.local[key].entries["live:1000"].watchedSeconds, 90);
+        assert.equal(h.local[key].entries["live:100"].watchedSeconds, 60);
+        assert.equal(h.counts().writes, 1);
     }
 });

@@ -25,6 +25,8 @@
     const DEFAULT_WATCH_RANGE_MERGE_GAP_MS = 0;
     const COMMENT_API_BASE = "https://apis.naver.com/nng_main/nng_comment_api/v1";
     const COMMENT_DEVICE_ID_STORAGE_KEY = "betterchzzkCommentDeviceId";
+    const WATCH_HISTORY_KEY = "betterChzzkLiveWatchHistory";
+    const WATCH_RECENT_KEY = "cheese-spanner:watch-history:recent:v1";
     const CHZZK_WEB_ORIGIN = "https://chzzk.naver.com";
     const CHZZK_CHANNEL_ID_PATTERN = /^[A-Za-z0-9_-]{1,100}$/;
     const TRUSTED_IMAGE_HOSTS = Object.freeze(["pstatic.net"]);
@@ -35,7 +37,10 @@
     const DAY_MS = 24 * 60 * 60 * 1000;
     const MAX_DATE_MS = 8.64e15;
     const MAX_WATCH_RANGE_DAYS = 366;
-    const MAX_SESSION_WATCH_RANGES = 200;
+    // 한 탭의 전송량과 워커가 여러 번에 걸쳐 받은 상세 보관량은 서로 다르다.
+    const MAX_SNAPSHOT_RANGES = 200;
+    const MAX_SESSION_WATCH_RANGES = 8192;
+    const EXTENDED_RANGE_BUDGET = 2 * 1024 * 1024;
     const MAX_FUTURE_WATCH_SKEW_MS = 5 * 60 * 1000;
     const MAX_TITLE_LENGTH = 500;
     const MAX_TITLE_HISTORY_INPUT = 200;
@@ -418,31 +423,31 @@
     }
 
     function mergeWatchRanges(ranges, mergeGapMs = DEFAULT_WATCH_RANGE_MERGE_GAP_MS) {
-        const normalized = (Array.isArray(ranges) ? ranges : [])
-            .map((range) => {
-                const startAt = Math.round(Number(range?.startAt) || Number(range?.start) || 0);
-                const endAt = Math.round(Number(range?.endAt) || Number(range?.end) || 0);
-                return Number.isFinite(startAt) &&
-                    Number.isFinite(endAt) &&
-                    startAt > 0 &&
-                    endAt <= MAX_DATE_MS &&
-                    endAt > startAt
-                    ? { startAt, endAt }
-                    : null;
-            })
-            .filter(Boolean)
-            .sort((a, b) => a.startAt - b.startAt || a.endAt - b.endAt);
-
-        const merged = [];
-        for (const range of normalized) {
-            const last = merged[merged.length - 1];
-            if (last && range.startAt <= last.endAt + mergeGapMs) {
-                last.endAt = Math.max(last.endAt, range.endAt);
-            } else {
-                merged.push({ ...range });
-            }
+        if (!Array.isArray(ranges)) return [];
+        const normalized = [];
+        let ordered = true;
+        let needsMerge = false;
+        for (const range of ranges) {
+            const startAt = Math.round(Number(range?.startAt) || Number(range?.start) || 0);
+            const endAt = Math.round(Number(range?.endAt) || Number(range?.end) || 0);
+            if (!(startAt > 0 && endAt > startAt && endAt <= MAX_DATE_MS)) continue;
+            const last = normalized[normalized.length - 1];
+            if (last && (startAt < last.startAt || (startAt === last.startAt && endAt < last.endAt))) ordered = false;
+            if (last && startAt <= last.endAt + mergeGapMs) needsMerge = true;
+            normalized.push({ startAt, endAt });
         }
-        return merged;
+        if (ordered && !needsMerge) return normalized;
+        if (!ordered) normalized.sort((a, b) => a.startAt - b.startAt || a.endAt - b.endAt);
+
+        // 대부분은 이미 시간순이다. 방금 만든 배열에서만 겹친 구간을 합친다.
+        let count = 0;
+        for (const range of normalized) {
+            const last = normalized[count - 1];
+            if (last && range.startAt <= last.endAt + mergeGapMs) last.endAt = Math.max(last.endAt, range.endAt);
+            else normalized[count++] = range;
+        }
+        normalized.length = count;
+        return normalized;
     }
 
     function sumWatchRanges(ranges, mergeGapMs = DEFAULT_WATCH_RANGE_MERGE_GAP_MS) {
@@ -466,22 +471,21 @@
         const rows = Array.isArray(session?.watchedRanges)
             ? session.watchedRanges.slice(-MAX_SESSION_WATCH_RANGES)
             : [];
-        return mergeWatchRanges(rows, 0)
-            .map((range) => ({ startAt: Math.max(lower, range.startAt), endAt: Math.min(upper, range.endAt) }))
-            .filter(
-                (range) => range.endAt > range.startAt && range.endAt - range.startAt <= MAX_WATCH_RANGE_DAYS * DAY_MS
-            )
-            .reduce((merged, range) => {
-                const last = merged[merged.length - 1];
-                if (
-                    last &&
-                    range.startAt <= last.endAt + mergeGapMs &&
-                    range.endAt - last.startAt <= MAX_WATCH_RANGE_DAYS * DAY_MS
-                )
-                    last.endAt = Math.max(last.endAt, range.endAt);
-                else merged.push(range);
-                return merged;
-            }, []);
+        // mergeWatchRanges가 만든 독립 사본에서 유효한 부분만 남긴다.
+        const normalized = mergeWatchRanges(rows, 0);
+        const maxDuration = MAX_WATCH_RANGE_DAYS * DAY_MS;
+        let count = 0;
+        for (const range of normalized) {
+            range.startAt = Math.max(lower, range.startAt);
+            range.endAt = Math.min(upper, range.endAt);
+            if (range.endAt <= range.startAt || range.endAt - range.startAt > maxDuration) continue;
+            const last = normalized[count - 1];
+            if (last && range.startAt <= last.endAt + mergeGapMs && range.endAt - last.startAt <= maxDuration)
+                last.endAt = Math.max(last.endAt, range.endAt);
+            else normalized[count++] = range;
+        }
+        normalized.length = count;
+        return normalized;
     }
 
     function normalizeDailySeconds(value) {
@@ -627,6 +631,14 @@
         return dailySeconds;
     }
 
+    // 세션 하나의 검증된 구간과 그 날짜별 조각은 이미 오름차순이고 겹치지 않는다.
+    // 세션 경계로 자를 때 생길 수 있는 소수 밀리초도 mergeWatchRanges와 같이 반올림한다.
+    function sumSessionRanges(ranges) {
+        let seconds = 0;
+        for (const { startAt, endAt } of ranges) seconds += (Math.round(endAt) - Math.round(startAt)) / 1000;
+        return seconds;
+    }
+
     // 방송별로 상세 구간과 구간이 남지 않은 누적초를 구분한 뒤, 필요한 범위(방송·채널)에서 겹침을 제거한다.
     function getEntryWatchTimeParts(record, sessionDetails, collectSessionDays) {
         const allRanges = [];
@@ -636,7 +648,7 @@
             if (!session || typeof session !== "object") continue;
             const storedSeconds = Math.max(0, Number(session.watchedSeconds) || 0);
             const ranges = normalizeSessionWatchRanges(session);
-            const rangeSeconds = sumWatchRanges(ranges);
+            const rangeSeconds = sumSessionRanges(ranges);
             representedSeconds += Math.max(storedSeconds, rangeSeconds);
             residualSeconds += Math.max(0, storedSeconds - rangeSeconds);
             allRanges.push(...ranges);
@@ -648,17 +660,32 @@
     }
 
     // UI용 연속 세션으로 합치기 전의 원본 세션을 전달한다.
-    function getUniqueWatchTotals(record, sessionDetails) {
+    function getWatchTimeBreakdown(record, sessionDetails) {
         const exactRangesByDate = {};
         const representedDailySeconds = {};
         const residualDailySeconds = {};
+        let lastDay, lastDateKey;
         const parts = getEntryWatchTimeParts(record, sessionDetails, (session, ranges) => {
             const sessionRangesByDate = {};
             for (const range of ranges) {
-                addWatchRangeToRangesByDate(exactRangesByDate, range);
-                addWatchRangeToRangesByDate(sessionRangesByDate, range);
+                // 한 KST 날짜 안의 구간은 그대로 묶는다. 자정을 넘는 구간은 한 번만
+                // 나눈 뒤 세션별·방송별 계산이 같은 조각을 사용한다.
+                const day = Math.floor((range.startAt + KST_OFFSET_MS) / DAY_MS);
+                if (range.endAt > (day + 1) * DAY_MS - KST_OFFSET_MS) {
+                    addWatchRangeToRangesByDate(sessionRangesByDate, range);
+                    continue;
+                }
+                if (day !== lastDay) {
+                    lastDay = day;
+                    lastDateKey = getKstDateKey(range.startAt);
+                }
+                (sessionRangesByDate[lastDateKey] ||= []).push(range);
             }
-            const sessionRangeDailySeconds = sumWatchRangesByDate(sessionRangesByDate);
+            const sessionRangeDailySeconds = {};
+            for (const [dateKey, dayRanges] of Object.entries(sessionRangesByDate)) {
+                (exactRangesByDate[dateKey] ||= []).push(...dayRanges);
+                sessionRangeDailySeconds[dateKey] = sumSessionRanges(dayRanges);
+            }
             const sessionDailySeconds = normalizeDailySeconds(session.dailySeconds);
             const sessionDateKeys = new Set([
                 ...Object.keys(sessionDailySeconds),
@@ -695,23 +722,47 @@
             if (seconds > 0) dailySeconds[dateKey] = seconds;
         }
 
+        return {
+            watchedSeconds,
+            dailySeconds,
+            rangesByDate: exactRangesByDate,
+            exactDailySeconds,
+            residualSeconds: parts.residualSeconds,
+        };
+    }
+
+    function getUniqueWatchTotals(record, sessionDetails) {
+        const { watchedSeconds, dailySeconds } = getWatchTimeBreakdown(record, sessionDetails);
         return { watchedSeconds, dailySeconds };
     }
 
-    function getChannelWatchSecondsById(history) {
-        const groups = new Map();
+    // 정렬이 보이는 동안 방송별 구간만 보관한다. 한 채널의 여러 방송이 겹칠 수 있어
+    // 바뀐 방송의 초를 더하는 대신 해당 채널의 합집합을 다시 계산한다.
+    function getChannelWatchSecondsById(history, index = new Map(), previous) {
+        const affected = new Set();
         const entries = history?.entries;
-        for (const entry of entries && typeof entries === "object" ? Object.values(entries) : []) {
+        for (const [key, entry] of entries && typeof entries === "object" ? Object.entries(entries) : []) {
+            if (index.has(key)) {
+                affected.add(index.get(key).id);
+                index.delete(key);
+            }
             const id = normalizeChzzkChannelId(entry?.channelId);
             if (!id) continue;
             const { ranges, residualSeconds } = getEntryWatchTimeParts(entry, entry.sessionDetails);
             if (!Number.isFinite(residualSeconds) || (!ranges.length && !residualSeconds)) continue;
+            index.set(key, { id, ranges, residualSeconds });
+            affected.add(id);
+        }
+        const seconds = new Map(previous);
+        for (const id of affected) seconds.delete(id);
+        const groups = new Map();
+        for (const { id, ranges, residualSeconds } of index.values()) {
+            if (!affected.has(id)) continue;
             if (!groups.has(id)) groups.set(id, { ranges: [], residualSeconds: 0 });
             const group = groups.get(id);
             group.residualSeconds += residualSeconds;
             for (const range of ranges) group.ranges.push(range);
         }
-        const seconds = new Map();
         for (const [id, group] of groups) seconds.set(id, sumWatchRanges(group.ranges, 0) + group.residualSeconds);
         return seconds;
     }
@@ -1127,6 +1178,182 @@
         });
     }
 
+    // 최근 값은 각 방송의 절대값이다. 원본의 이전 세대에 속한 값을 다시 얹지 않는다.
+    const WATCH_RECENT_MAX_ENTRIES = 64;
+    function validWatchRecordId(id) {
+        return (
+            typeof id === "string" &&
+            id.length <= 240 &&
+            /^(?:live|channel):[A-Za-z0-9_-]+(?::[A-Za-z0-9_-]+)*$/.test(id)
+        );
+    }
+
+    function validRecentHistory(recent) {
+        if (
+            !Number.isSafeInteger(recent?.baseUpdatedAt) ||
+            !Number.isSafeInteger(recent.updatedAt) ||
+            recent.updatedAt < recent.baseUpdatedAt ||
+            !recent.entries ||
+            typeof recent.entries !== "object" ||
+            Array.isArray(recent.entries)
+        )
+            return false;
+        const rows = Object.entries(recent.entries);
+        return (
+            rows.length > 0 &&
+            rows.length <= WATCH_RECENT_MAX_ENTRIES &&
+            rows.every(([id, entry]) => entry?.id === id && validWatchRecordId(id))
+        );
+    }
+
+    function mergeWatchEntries(base, recent) {
+        const history = {
+            ...base,
+            updatedAt: recent.updatedAt,
+            entries: Object.assign(Object.create(null), base.entries, recent.entries),
+        };
+        delete history.recentRequired;
+        return history;
+    }
+
+    function combineWatchHistory(base, recent) {
+        if (base?.database) throw new Error("Watch history database required");
+        if (recent == null || !base || recent.baseUpdatedAt !== base.updatedAt) {
+            if (base?.recentRequired) throw new Error("Missing recent watch history");
+            return base;
+        }
+        if (!validRecentHistory(recent)) throw new Error("Invalid recent watch history");
+        return mergeWatchEntries(base, recent);
+    }
+
+    // 최근 200개보다 앞선 구간만 별도 예산으로 계산한다. 정규화한 구간은 숫자 두 개와
+    // ASCII 필드명만 있다. 앞부분의 양쪽 괄호 대신 뒤 구간과 잇는 쉼표 하나를 센다.
+    function extendedRangeBytes(entry) {
+        let bytes = 0;
+        for (const session of entry.sessionDetails || []) {
+            const ranges = session.watchedRanges;
+            if (ranges?.length > MAX_SNAPSHOT_RANGES)
+                bytes += JSON.stringify(ranges.slice(0, -MAX_SNAPSHOT_RANGES)).length - 1;
+        }
+        return bytes;
+    }
+
+    // local 통지를 못 받은 탭도 돌아오면 워커의 커밋을 한 번 확인한다.
+    // 뒤로 가기는 visibilitychange와 pageshow가 연이어 올 수 있다.
+    function onWatchHistoryResume(refresh) {
+        const runtimeId = globalThis.chrome?.runtime?.id;
+        let pending = true;
+        const hide = () => {
+            pending = true;
+        };
+        const show = (event) => {
+            if (document.hidden) return hide();
+            if (!pending || (event.type === "pageshow" && !event.persisted)) return;
+            pending = false;
+            if (runtimeId && globalThis.chrome?.runtime?.id !== runtimeId) return;
+            refresh();
+        };
+        document.addEventListener("visibilitychange", show);
+        window.addEventListener("pagehide", hide);
+        window.addEventListener("pageshow", show);
+        return () => {
+            document.removeEventListener("visibilitychange", show);
+            window.removeEventListener("pagehide", hide);
+            window.removeEventListener("pageshow", show);
+        };
+    }
+
+    // 통지 재발행이 복귀 조회의 응답보다 먼저 올 수 있다. 그 조회가 진행 중인
+    // 동안만 보관하고, 같은 범위·기준 시각에서 필요한 커밋까지 포함할 때만 공유한다.
+    let resumeRead;
+    const watchHistoryStorage = Object.freeze({
+        onResume: onWatchHistoryResume,
+        readType: "cheese-spanner:watch-history-read",
+        database: "cheese-spanner:watch-history:v1",
+        key: WATCH_HISTORY_KEY,
+        recentKey: WATCH_RECENT_KEY,
+        keys: Object.freeze([WATCH_HISTORY_KEY, WATCH_RECENT_KEY]),
+        maxSnapshotRanges: MAX_SNAPSHOT_RANGES,
+        maxSessionRanges: MAX_SESSION_WATCH_RANGES,
+        extendedRangeBudget: EXTENDED_RANGE_BUDGET,
+        extendedRangeBytes,
+        maxRecentEntries: WATCH_RECENT_MAX_ENTRIES,
+        validRecordId: validWatchRecordId,
+        combine: combineWatchHistory,
+        changed: (changes) => Boolean(changes?.[WATCH_HISTORY_KEY] || changes?.[WATCH_RECENT_KEY]),
+        signal: (changes) => {
+            const marker = changes?.[WATCH_HISTORY_KEY]?.newValue;
+            return marker?.database === watchHistoryStorage.database ? marker : null;
+        },
+        // 연속한 알림만 부분 반영한다. 보관 상한으로 빠진 행은 화면에만 null로 전달한다.
+        recentChange(updatedAt, changes) {
+            const change = changes?.[WATCH_RECENT_KEY];
+            const recent = change?.newValue;
+            if (!updatedAt || changes?.[WATCH_HISTORY_KEY] || !validRecentHistory(recent)) return null;
+            if (change.oldValue && change.oldValue.baseUpdatedAt !== recent.baseUpdatedAt) return null;
+            if (updatedAt !== (change.oldValue?.updatedAt ?? recent.baseUpdatedAt) || recent.updatedAt <= updatedAt)
+                return null;
+            const entries = { ...recent.entries };
+            for (const id of Object.keys(change.oldValue?.entries || {}))
+                if (!Object.hasOwn(entries, id)) entries[id] = null;
+            return { ...recent, entries };
+        },
+        update(snapshot, changes) {
+            if (!snapshot || changes?.[WATCH_HISTORY_KEY]) return null;
+            if (snapshot.updatedAt && snapshot.updatedAt === changes?.[WATCH_RECENT_KEY]?.newValue?.updatedAt)
+                return snapshot;
+            const recent = watchHistoryStorage.recentChange(snapshot.updatedAt, changes);
+            if (!recent) return null;
+            return watchHistoryStorage.patch(snapshot, recent);
+        },
+        patch(snapshot, recent) {
+            // 범위 밖의 변경은 시각만 전진시킨다. 소비자는 같은 행 묶음의 계산을 그대로 쓸 수 있다.
+            if (
+                snapshot?.entries &&
+                Object.entries(recent.entries).every(([id, row]) => !row && !Object.hasOwn(snapshot.entries, id))
+            ) {
+                return { ...snapshot, updatedAt: recent.updatedAt };
+            }
+            const updated = mergeWatchEntries(snapshot, recent);
+            for (const [id, row] of Object.entries(recent.entries)) if (!row) delete updated.entries[id];
+            return updated;
+        },
+        async read(area, { since = 0, changes, view, channelId, resume = false, revision } = {}) {
+            // 이관 전에도 탭별로 원본 전체를 읽지 않는다. 이 출처에서 데이터베이스를
+            // 열 필요는 없으며, 기존 값 확인과 전환은 같은 워커 큐에서 수행한다.
+            if (!watchHistoryStorage.signal(changes) && !("indexedDB" in globalThis)) {
+                const data = await storageGet(area, watchHistoryStorage.keys);
+                if (data[WATCH_HISTORY_KEY]?.database !== watchHistoryStorage.database)
+                    return combineWatchHistory(data[WATCH_HISTORY_KEY], data[WATCH_RECENT_KEY]);
+            }
+            // 통지는 깨울 때만 쓴다. 이전 통지를 놓쳤는지는 워커가 커밋한 이력과 비교한다.
+            const message = { type: watchHistoryStorage.readType, version: 1, since };
+            if (view) message.view = view;
+            if (channelId) message.channelId = channelId;
+            const required = revision ?? watchHistoryStorage.signal(changes)?.updatedAt;
+            const previous = resumeRead;
+            if (
+                !resume &&
+                required > 0 &&
+                previous?.since === since &&
+                previous.view === view &&
+                previous.channelId === channelId
+            ) {
+                const result = await previous.request.catch(() => null);
+                if (result?.ok && result.history?.updatedAt >= required) return result.history;
+            }
+            const request = runtimeSendMessage(message);
+            if (resume) resumeRead = { since, view, channelId, request };
+            try {
+                const response = await request;
+                if (!response?.ok || !response.history) throw new Error("Watch history read failed");
+                return response.history;
+            } finally {
+                if (resumeRead?.request === request) resumeRead = undefined;
+            }
+        },
+    });
+
     function storageSet(area, value) {
         return new Promise((resolve, reject) => {
             if (!area) {
@@ -1207,11 +1434,24 @@
         });
     }
 
-    function startStorageChangeListener(listener) {
-        const onChanged = globalThis.chrome?.storage?.onChanged;
-        if (!onChanged || typeof listener !== "function") return null;
-        onChanged.addListener(listener);
-        return () => onChanged.removeListener?.(listener);
+    function startStorageChangeListener(listener, areaName, storage = globalThis.chrome?.storage) {
+        if (typeof listener !== "function") return null;
+        const scoped = areaName && storage?.[areaName]?.onChanged;
+        // 영역별 이벤트는 변경값만 전달한다. 공용 콜백에는 기존처럼 영역 이름도 넘긴다.
+        if (typeof scoped?.addListener === "function" && typeof scoped.removeListener === "function") {
+            const handleChange = (changes) => listener(changes, areaName);
+            scoped.addListener(handleChange);
+            return () => scoped.removeListener(handleChange);
+        }
+        const onChanged = storage?.onChanged;
+        if (typeof onChanged?.addListener !== "function") return null;
+        const handleChange = areaName
+            ? (changes, area) => {
+                  if (area === areaName) listener(changes, area);
+              }
+            : listener;
+        onChanged.addListener(handleChange);
+        return () => onChanged.removeListener?.(handleChange);
     }
 
     root.utils = {
@@ -1248,6 +1488,7 @@
         getNextKstDayStartMs,
         getWatchSessionRanges,
         getUniqueWatchTotals,
+        getWatchTimeBreakdown,
         getChannelWatchSecondsById,
         isLastPage,
         isSameKstDate,
@@ -1276,6 +1517,7 @@
         storageGet,
         storageRemove,
         storageSet,
+        watchHistoryStorage,
         runtimeSendMessage,
         settingsStoreSet,
         startStorageChangeListener,

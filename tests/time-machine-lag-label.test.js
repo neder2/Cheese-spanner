@@ -69,6 +69,55 @@ test("live lag replaces the live button text behind the edge and restores it at 
     assert.equal(h.button.hasAttribute(PATCHED_ATTR), false);
 });
 
+test("hidden lag labels release rendering, then measure the new video once on return", async (t) => {
+    const h = fixture(t);
+    await waitForCondition(() => h.button.textContent === "-0:20");
+    const remove = t.mock.method(h.main, "removeEventListener");
+    const hidden = (value) => {
+        Object.defineProperty(h.document, "hidden", { value, configurable: true });
+        h.document.dispatchEvent(new h.window.Event("visibilitychange"));
+    };
+    hidden(true);
+    assert.equal(h.button.textContent, "실시간");
+    assert.deepEqual(
+        remove.mock.calls.map((call) => call.arguments[0]),
+        ["timeupdate", "progress"]
+    );
+    const next = h.main.cloneNode();
+    Object.defineProperty(next, "seekable", { value: h.main.seekable });
+    Object.defineProperty(next, "currentTime", { value: 60 });
+    h.main.replaceWith(next);
+    const added = t.mock.method(next, "addEventListener");
+    const frames = t.mock.method(h.window, "requestAnimationFrame");
+    h.main.dispatchEvent(new h.window.Event("progress"));
+    h.window.dispatchEvent(new h.window.Event("resize"));
+    await Promise.resolve();
+    assert.equal(frames.mock.callCount(), 0);
+    assert.equal(added.mock.callCount(), 0);
+    hidden(false);
+    assert.equal(h.button.textContent, "-0:40");
+    assert.deepEqual(
+        added.mock.calls.map((call) => call.arguments[0]),
+        ["timeupdate", "progress"]
+    );
+    hidden(true);
+    h.setEnabled(false);
+    hidden(false);
+    assert.equal(h.button.textContent, "실시간");
+});
+
+test("old lag labels never restart when their extension context goes away", async (t) => {
+    const h = fixture(t);
+    await waitForCondition(() => h.button.textContent === "-0:20");
+    delete h.window.chrome.runtime.id;
+    h.document.body.append(h.document.createElement("div"));
+    await Promise.resolve();
+    assert.equal(h.button.textContent, "실시간");
+    h.setEnabled(true);
+    h.document.dispatchEvent(new h.window.Event("visibilitychange"));
+    assert.equal(h.button.hasAttribute(PATCHED_ATTR), false);
+});
+
 test("live lag follows the main player video instead of larger native ad media", async (t) => {
     const h = fixture(t, { ad: true });
     await waitForCondition(() => h.button.hasAttribute(PATCHED_ATTR));

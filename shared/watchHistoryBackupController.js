@@ -87,8 +87,10 @@
         writeHistory,
         now = Date.now,
         maxStorageBytes,
+        extendedRangeBudget,
         storageArea,
         storageKey,
+        recentKey,
     }) {
         const tokens = new Map();
         const fileApi = globalThis.CheeseSpannerWatchHistoryBackup;
@@ -111,7 +113,7 @@
                 if (typeof storageArea.getBytesInUse === "function") {
                     const [total, own] = await Promise.all([
                         storageCall("getBytesInUse", null),
-                        storageCall("getBytesInUse", storageKey),
+                        storageCall("getBytesInUse", recentKey ? [storageKey, recentKey] : storageKey),
                     ]);
                     other = Math.max(0, Number(total) - Number(own));
                     if (!Number.isFinite(other)) throw new Error("Invalid storage usage");
@@ -119,13 +121,14 @@
                     // Same accounting as Chrome: key plus JSON value bytes for each stored item.
                     const values = await storageCall("get", null);
                     for (const [name, value] of Object.entries(values || {}))
-                        if (name !== storageKey)
+                        if (name !== storageKey && name !== recentKey)
                             other += fileApi.byteLength(name) + fileApi.byteLength(JSON.stringify(value));
                 }
             } catch {
                 fail("STORAGE_READ_FAILED");
             }
-            return quota - other - fileApi.byteLength(storageKey) - STORAGE_HEADROOM_BYTES;
+            const recentBytes = recentKey ? fileApi.byteLength(recentKey) + "null".length : 0;
+            return quota - other - fileApi.byteLength(storageKey) - recentBytes - STORAGE_HEADROOM_BYTES;
         }
         function pruneTokens(at) {
             for (const [token, saved] of tokens) if (saved.expiresAt <= at) tokens.delete(token);
@@ -159,7 +162,11 @@
                     }),
                 };
             const file = fileApi.validateBackup(message.backup, { now: at });
-            const outcome = merger.mergeBackup(history, file, { now: at, maxStorageBytes: await historyBudget() });
+            const outcome = merger.mergeBackup(history, file, {
+                now: at,
+                maxStorageBytes: await historyBudget(),
+                extendedRangeBudget,
+            });
             const hash = await fingerprint(file);
             if (message.action === "preview") return previewResult("preview", outcome, page, hash, at);
             pruneTokens(at);
@@ -198,5 +205,6 @@
         MESSAGE_TYPE,
         STORAGE_HEADROOM_BYTES,
         createController,
+        trustedPage,
     });
 })();

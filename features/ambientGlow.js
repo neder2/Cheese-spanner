@@ -95,7 +95,8 @@
     let userOff = false,
         expanded = false,
         stateLoaded = false,
-        stateRevision = 0;
+        stateRevision = 0,
+        removeStorageListener = null;
     let intensityOverride = null,
         persistTimer = 0,
         persistRevision = 0;
@@ -815,7 +816,7 @@
         document.addEventListener("scroll", onScroll, { capture: true, passive: true });
         document.addEventListener("fullscreenchange", scheduleLayout);
         document.addEventListener("visibilitychange", onVisibilityChange);
-        globalThis.chrome?.storage?.onChanged?.addListener(onStorageChanged);
+        removeStorageListener = root.utils.startStorageChangeListener(onStorageChanged, "local");
         stateLoaded = false;
         sync();
         void loadPlayerState();
@@ -837,7 +838,8 @@
         document.removeEventListener("scroll", onScroll, { capture: true });
         document.removeEventListener("fullscreenchange", scheduleLayout);
         document.removeEventListener("visibilitychange", onVisibilityChange);
-        globalThis.chrome?.storage?.onChanged?.removeListener(onStorageChanged);
+        removeStorageListener?.();
+        removeStorageListener = null;
         stateRevision++;
         removeMenu();
         bindVideo(null);

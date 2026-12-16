@@ -861,7 +861,7 @@
             onObserved: schedule,
             onBodyReady: schedule,
         });
-        removeStorageListener = startStorageChangeListener(onStorageChange);
+        removeStorageListener = startStorageChangeListener(onStorageChange, "local");
         document.addEventListener("pointerdown", dismiss);
         document.addEventListener("keydown", dismiss);
         document.addEventListener("focusin", dismiss);

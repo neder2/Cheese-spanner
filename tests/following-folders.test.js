@@ -1384,6 +1384,30 @@ test("a site refresh that cuts the list back is built again before the next fram
     assert.equal(more.nativeClicks, 3);
 });
 
+test("a disconnected folder may still toggle locally but never presses native more on refresh", async (t) => {
+    const saved = stateOf(folder("games", "게임", [C, E]));
+    const { chrome, document, dom } = await setup(
+        t,
+        { followingFoldersEnabled: true, [KEY]: saved },
+        { collapsedList: true, longList: true }
+    );
+    const more = document.getElementById("moreButton");
+    await waitForCondition(() => document.getElementById("rowE"));
+    assert.equal(more.nativeClicks, 2);
+    delete chrome.runtime.id;
+    more.refreshList();
+    await settle();
+    assert.equal(more.nativeClicks, 2);
+    assert.equal(document.getElementById("rowE"), null);
+    for (const expanded of ["false", "true"]) {
+        trustedClick(dom, headerButton(document, "게임"));
+        await waitForCondition(() => headerButton(document, "게임")?.getAttribute("aria-expanded") === expanded);
+        await settle();
+        assert.equal(more.nativeClicks, 2);
+    }
+    assert.deepEqual(storedState(chrome), saved);
+});
+
 test("channels missing from the whole list and a 더보기 that does nothing never keep pressing it", async (t) => {
     const F = "f".repeat(32);
     const saved = stateOf(folder("games", "게임", [D, F]));
@@ -1773,6 +1797,43 @@ test("a failed first read offers a retry instead of treating storage as empty", 
     await waitForCondition(() => headerButton(document, "게임"));
     await waitForCondition(() => !status(), { timeoutMs: 1000 });
     assert.equal(store.calls.length, 0);
+});
+
+test("following folder counts and header status changes leave unrelated rows until one frame", async (t) => {
+    const saved = stateOf(folder("games", "게임", [A]));
+    const { dom, document } = await setup(t, { followingFoldersEnabled: true, [KEY]: saved });
+    await waitForCondition(() => headerButton(document, "게임"));
+    const status = document.createElement("span");
+    const count = document.createElement("span");
+    const row = document.getElementById("rowA");
+    document.querySelector("#followingSection header").append(status);
+    row.append(count);
+    await settle();
+    const frames = [];
+    dom.window.requestAnimationFrame = (fn) => frames.push(fn);
+    const unrelated = document.querySelector("#rowE a");
+    const read = unrelated.getAttribute.bind(unrelated);
+    let hrefReads = 0;
+    unrelated.getAttribute = (key) => {
+        if (key === "href") hrefReads++;
+        return read(key);
+    };
+    for (let i = 0; i < 8; i++) {
+        status.textContent = String(i);
+        count.textContent = String(i);
+        await Promise.resolve();
+    }
+    assert.equal(hrefReads, 0);
+    assert.equal(frames.length, 1);
+    frames.shift()();
+    assert.ok(hrefReads > 0);
+
+    status.replaceChildren(document.createElement("em"));
+    row.querySelector("a").href = `/live/${B}`;
+    await Promise.resolve();
+    assert.equal(row.getAttribute("data-bcff-channel-id"), B);
+    assert.equal(frames.length, 1);
+    assert.deepEqual(visualOrder(dom).slice(0, 2), ["[게임]", "[폴더 밖 채널]"]);
 });
 
 test("reused rows and replaced lists are re-judged by their current href before paint", async (t) => {

@@ -446,7 +446,7 @@ test("removed chat tools master toggle migrates its previous disabled and enable
     assert.equal(previouslyEnabled.chatToolsModeratorBoxEnabled, true);
 });
 
-function createSettingsWorker(sync) {
+function createSettingsWorker(sync, events) {
     const read = (file) => fs.readFileSync(path.join(__dirname, "..", file), "utf8");
     const queues = new Map();
     const locks = {
@@ -497,12 +497,20 @@ function createSettingsWorker(sync) {
         },
         storage: { onChanged: { addListener() {} }, sync: area(stored), local: area({}) },
     };
+    if (events) {
+        chrome.storage.onChanged = events.global;
+        chrome.storage.local.onChanged = events.local;
+        chrome.storage.sync.onChanged = events.sync;
+        chrome.alarms = { onAlarm: storageEvent(), async get() {}, async clear() {}, async create() {} };
+        chrome.permissions = { contains: async () => false };
+    }
     const context = vm.createContext({ chrome, navigator: { locks }, URL, console, setTimeout, clearTimeout });
     context.importScripts = (...files) =>
         files.forEach((file) => vm.runInContext(read(file), context, { filename: file }));
     vm.runInContext(read("background.js"), context, { filename: "background.js" });
     return {
         stored,
+        context,
         install: (details) => installed(details),
         openExtensionPage() {
             const page = vm.createContext({
@@ -584,6 +592,97 @@ function createOptionsReader(stored) {
             for (const listener of listeners) listener(changes, "sync");
         },
     };
+}
+
+function storageEvent() {
+    const listeners = new Set();
+    return {
+        listeners,
+        addListener: (fn) => listeners.add(fn),
+        removeListener: (fn) => listeners.delete(fn),
+        emit: (...args) => listeners.forEach((fn) => fn(...args)),
+    };
+}
+
+test("the worker registers only area events at startup and keeps local history invalidation separate from options", async () => {
+    const events = { global: storageEvent(), local: storageEvent(), sync: storageEvent() };
+    const worker = createSettingsWorker({ followingTitleHistoryEnabled: false }, events);
+    const read = (source) => vm.runInContext(source, worker.context);
+    assert.equal(events.global.listeners.size, 0);
+    assert.ok(events.local.listeners.size > 0);
+    assert.ok(events.sync.listeners.size > 0);
+    read("watchHistoryBase = { updatedAt: 12 }");
+    const changes = { betterChzzkLiveWatchHistory: { newValue: { updatedAt: 13 } } };
+    events.sync.emit(changes);
+    assert.equal(read("watchHistoryBase.updatedAt"), 12);
+    events.local.emit(changes);
+    assert.equal(read("watchHistoryBase"), null);
+    await settleStorage();
+});
+
+for (const mode of ["both", "scoped", "global"]) {
+    test(`storage listeners use the requested area, preserve pending options and unsubscribe (${mode})`, () => {
+        const globalEvent = storageEvent(),
+            sync = storageEvent(),
+            local = storageEvent();
+        let finishRead;
+        const storage = {
+            onChanged: mode === "scoped" ? undefined : globalEvent,
+            sync: {
+                onChanged: mode === "global" ? undefined : sync,
+                get(_keys, callback) {
+                    finishRead = callback;
+                },
+            },
+            local: { onChanged: mode === "global" ? undefined : local },
+        };
+        const context = vm.createContext({ chrome: { storage }, console });
+        for (const file of ["settings.js", "data.js"])
+            vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "shared", file), "utf8"), context);
+        const { getOptions, addOptionsChangeListener } = context.CheeseSpannerSettings;
+        const { startStorageChangeListener } = context.CheeseSpanner.utils;
+        const values = [],
+            updates = [],
+            calls = [];
+        getOptions((options) => values.push(options.skipSeconds));
+        const stopOptions = addOptionsChangeListener((options) => updates.push(options.skipSeconds));
+        const stops = ["local", "sync"].map((area) =>
+            startStorageChangeListener(
+                (changes, source) => calls.push([area, source, changes.skipSeconds.newValue]),
+                area
+            )
+        );
+        const fire = (area, value) => {
+            const changes = { skipSeconds: { newValue: value } };
+            storage[area].onChanged?.emit(changes);
+            storage.onChanged?.emit(changes, area);
+        };
+        assert.deepEqual(
+            [globalEvent.listeners.size, local.listeners.size, sync.listeners.size],
+            mode === "global" ? [3, 0, 0] : [0, 1, 2]
+        );
+        fire("sync", 13);
+        fire("local", 9);
+        finishRead({ skipSeconds: 4 });
+        assert.deepEqual(values, [13]);
+        fire("local", 17);
+        fire("sync", 11);
+        for (const stop of stops) stop();
+        stopOptions();
+        fire("local", 21);
+        fire("sync", 22);
+        assert.deepEqual(calls, [
+            ["sync", "sync", 13],
+            ["local", "local", 9],
+            ["local", "local", 17],
+            ["sync", "sync", 11],
+        ]);
+        assert.deepEqual(updates, [13, 11]);
+        assert.deepEqual(
+            [globalEvent.listeners.size, local.listeners.size, sync.listeners.size],
+            mode === "global" ? [1, 0, 0] : [0, 0, 1]
+        );
+    });
 }
 
 test("a feature that subscribes while the first read is pending still receives the stored choices", () => {

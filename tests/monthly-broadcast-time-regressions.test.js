@@ -38,7 +38,7 @@ function fixture({
                     get(key, callback) {
                         reads.push(key);
                         if (storageGet) storageGet(key, callback);
-                        else setTimeout(() => callback({ [key]: local[key] }), 0);
+                        else setTimeout(() => callback(Object.fromEntries([key].flat().map((k) => [k, local[k]]))), 0);
                     },
                 },
             },
@@ -443,8 +443,8 @@ function delayedReadFixture(t, initialSeconds) {
     const f = fixture({
         local,
         storageGet(key, callback) {
-            const value = local[key];
-            heldReads.push(() => callback({ [key]: value }));
+            const values = Object.fromEntries([key].flat().map((k) => [k, local[k]]));
+            heldReads.push(() => callback(values));
         },
     });
     const rendered = [];
@@ -536,6 +536,212 @@ function notifyWatchHistory(f, value) {
         listener({ betterChzzkLiveWatchHistory: { newValue: value } }, "local");
     }
 }
+
+test("a displayed calendar checks for a missed deletion on return even when the marker did not change", async (t) => {
+    const { f, local, options, release, heldReads, rendered } = delayedReadFixture(t, 0);
+    const { document, chrome } = f.window;
+    const { key, database } = f.window.CheeseSpanner.utils.watchHistoryStorage;
+    local[key] = { database, updatedAt: 10 };
+    const requests = [];
+    chrome.runtime.sendMessage = (message, respond) => requests.push({ message, respond });
+    const visibility = (hidden) => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+        Object.defineProperty(document, "visibilityState", {
+            configurable: true,
+            value: hidden ? "hidden" : "visible",
+        });
+        document.dispatchEvent(new f.window.Event("visibilitychange"));
+    };
+    f.hooks.applyOptions(options());
+    await release();
+    requests
+        .shift()
+        .respond({ ok: true, history: { updatedAt: 10, entries: { "live:1": delayedWatchHistory(3600).entries[0] } } });
+    await flush(10);
+    assert.equal(f.hooks.getChannelWatchSeconds(), 3600);
+    const before = rendered.length;
+    visibility(true);
+    assert.equal(heldReads.length, 0);
+    visibility(false);
+    assert.equal(heldReads.length, 1);
+    await release();
+    assert.equal(requests[0].message.since, 10);
+    requests.shift().respond({ ok: true, history: { updatedAt: 10, partial: true, entries: {} } });
+    await flush(10);
+    assert.equal(rendered.length, before);
+    f.window.dispatchEvent(new f.window.PageTransitionEvent("pagehide", { persisted: true }));
+    visibility(true);
+    visibility(false);
+    f.window.dispatchEvent(new f.window.PageTransitionEvent("pageshow", { persisted: true }));
+    await release();
+    assert.equal(requests[0].message.since, 10);
+    assert.equal(requests[0].message.channelId, CHANNEL);
+    requests.shift().respond({ ok: true, history: { updatedAt: 11, partial: true, entries: { "live:1": null } } });
+    await flush(10);
+    assert.equal(f.hooks.getChannelWatchSeconds(), 0);
+    assert.equal(heldReads.length, 0);
+    assert.equal(requests.length, 0);
+});
+
+test("a calendar restored before its old response arrives never waits for or renders that response", async (t) => {
+    const { f, local, options, release, heldReads, rendered } = delayedReadFixture(t, 0);
+    const { key, database } = f.window.CheeseSpanner.utils.watchHistoryStorage;
+    local[key] = { database, updatedAt: 10 };
+    const requests = [];
+    f.window.chrome.runtime.sendMessage = (message, respond) => requests.push({ message, respond });
+    f.hooks.applyOptions(options());
+    await release();
+    const stale = requests.shift();
+    f.window.dispatchEvent(new f.window.PageTransitionEvent("pagehide", { persisted: true }));
+    f.window.dispatchEvent(new f.window.PageTransitionEvent("pageshow", { persisted: true }));
+    assert.equal(heldReads.length, 1);
+    await release();
+    const latest = requests.shift();
+    assert.equal(latest.message.since, 0);
+    notifyWatchHistory(f, { database, updatedAt: 12 });
+    latest.respond({ ok: true, history: { updatedAt: 12, entries: {} } });
+    await flush(10);
+    assert.equal(heldReads.length, 0, "the returned calendar already covers the reissued notice");
+    const before = rendered.length;
+    stale.respond({
+        ok: true,
+        history: { updatedAt: 10, entries: { "live:1": delayedWatchHistory(1200).entries[0] } },
+    });
+    await flush(10);
+    assert.equal(f.hooks.getChannelWatchSeconds(), 0);
+    assert.equal(rendered.length, before);
+    notifyWatchHistory(f, { database, updatedAt: 13 });
+    assert.equal(requests[0].message.since, 12);
+    notifyWatchHistory(f, { database, updatedAt: 14 });
+    requests.shift().respond({ ok: true, history: { updatedAt: 13, partial: true, entries: {} } });
+    await flush(10);
+    await release();
+    assert.equal(requests[0].message.since, 12, "the superseded result did not advance the calendar cursor");
+    requests.shift().respond({ ok: true, history: { updatedAt: 14, partial: true, entries: {} } });
+    await flush(10);
+    assert.equal(heldReads.length, 0);
+});
+
+test("calendar defers hidden changes, handles deletions and never reuses the old channel cursor", async (t) => {
+    const { f, local, options, release, heldReads, rendered } = delayedReadFixture(t, 0);
+    const { document, chrome } = f.window;
+    const { key, database } = f.window.CheeseSpanner.utils.watchHistoryStorage;
+    const marker = (updatedAt) => ({ database, updatedAt });
+    local[key] = marker(10);
+    const requests = [];
+    chrome.runtime.sendMessage = (message, respond) => requests.push({ message, respond });
+    const answer = async (updatedAt, entries, partial = false) => {
+        requests.shift().respond({ ok: true, history: { updatedAt, entries, partial } });
+        await flush(10);
+    };
+    const navigate = (id) => {
+        f.window.history.pushState({}, "", "/" + id);
+        f.hooks.ensureWatchHistoryLoaded();
+    };
+    const visibility = (hidden) => {
+        Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+        Object.defineProperty(document, "visibilityState", {
+            configurable: true,
+            value: hidden ? "hidden" : "visible",
+        });
+        document.dispatchEvent(new f.window.Event("visibilitychange"));
+    };
+    f.hooks.applyOptions(options());
+    await release();
+    assert.equal(requests[0].message.channelId, CHANNEL);
+    await answer(10, { "live:1": delayedWatchHistory(3600).entries[0] });
+    assert.equal(f.hooks.getChannelWatchSeconds(), 3600);
+    visibility(true);
+    for (let n = 11; n <= 14; n++) notifyWatchHistory(f, (local[key] = marker(n)));
+    assert.equal(requests.length, 0);
+    assert.equal(heldReads.length, 0);
+    visibility(false);
+    assert.equal(heldReads.length, 1);
+    await release();
+    assert.equal(requests[0].message.since, 10);
+    await answer(14, { "live:1": null }, true);
+    assert.equal(f.hooks.getChannelWatchSeconds(), 0);
+    const prev = rendered.length;
+    notifyWatchHistory(f, marker(15));
+    await answer(15, { "live:other": null }, true);
+    assert.equal(rendered.length, prev);
+    notifyWatchHistory(f, marker(16));
+    assert.equal(requests[0].message.since, 15);
+    const other = "b".repeat(32);
+    navigate(other);
+    await answer(16, { "live:1": delayedWatchHistory(7200).entries[0] }, true);
+    assert.equal(f.hooks.getChannelWatchSeconds(), 0);
+    await release();
+    assert.equal(requests[0].message.since, 0);
+    assert.equal(requests[0].message.channelId, other);
+    await answer(16, {});
+    navigate(CHANNEL);
+    await release();
+    assert.equal(requests[0].message.since, 0);
+    assert.equal(requests[0].message.channelId, CHANNEL);
+    await answer(16, { "live:1": delayedWatchHistory(7200).entries[0] });
+    assert.equal(f.hooks.getChannelWatchSeconds(), 7200);
+    // The worker has already checked the overlap and split the days. Do not drop derived fields.
+    const id = "live:1";
+    const row = {
+        id,
+        channelId: CHANNEL,
+        watchedSeconds: 1800,
+        firstWatchedAt: 1,
+        lastWatchedAt: 2,
+        dailySeconds: { "2026-09-28": 1800 },
+        titleKey: "test",
+        liveOpenMs: 1,
+    };
+    notifyWatchHistory(f, marker(17));
+    const update = requests.shift();
+    assert.equal(update.message.since, 16);
+    update.respond({ ok: true, history: { view: "calendar", updatedAt: 17, partial: true, entries: { [id]: row } } });
+    await flush(10);
+    assert.equal(f.hooks.getChannelWatchSeconds(), 1800);
+    notifyWatchHistory(f, marker(18));
+    const remove = requests.shift();
+    assert.equal(remove.message.since, 17);
+    remove.respond({ ok: true, history: { view: "calendar", updatedAt: 18, partial: true, entries: { [id]: null } } });
+    await flush(10);
+    assert.equal(f.hooks.getChannelWatchSeconds(), 0);
+});
+
+test("a live tab skips history work and a later channel visit reads the latest session changes", async (t) => {
+    const { f, local, heldReads, options, release } = delayedReadFixture(t, 3600);
+    const { key, recentKey } = f.window.CheeseSpanner.utils.watchHistoryStorage;
+    const history = (seconds, updatedAt) => ({
+        entries: { "live:1": delayedWatchHistory(seconds).entries[0] },
+        updatedAt,
+    });
+    f.window.history.pushState({}, "", `/live/${CHANNEL}`);
+    f.hooks.applyOptions(options());
+    local[key] = history(3600, 10);
+    notifyWatchHistory(f, local[key]);
+    const update = (seconds, updatedAt) => {
+        const oldValue = local[recentKey];
+        const newValue = { ...history(seconds, updatedAt), baseUpdatedAt: 10 };
+        local[recentKey] = newValue;
+        for (const listener of f.storageListeners) listener({ [recentKey]: { oldValue, newValue } }, "local");
+    };
+    update(7200, 11);
+    await flush(400);
+    assert.equal(heldReads.length, 0);
+    assert.equal(f.hooks.getChannelWatchSeconds(), 0);
+    f.window.history.pushState({}, "", `/${CHANNEL}`);
+    f.hooks.ensureWatchHistoryLoaded();
+    await release();
+    assert.equal(f.hooks.getChannelWatchSeconds(), 7200);
+    update(7400, 12);
+    update(7600, 13);
+    await waitForCondition(() => f.hooks.getChannelWatchSeconds() === 7600);
+    assert.equal(f.reads.length, 1);
+    update(7800, 14);
+    for (const listener of f.storageListeners)
+        listener({ [key]: { newValue: { entries: {}, updatedAt: 15 } }, [recentKey]: { newValue: null } }, "local");
+    await waitForCondition(() => f.hooks.getChannelWatchSeconds() === 0);
+    assert.equal(f.reads.length, 1);
+});
 
 for (const failRead of [false, true]) {
     test(`monthly watch history ignores an older pending storage notification after the calendar turns back on${

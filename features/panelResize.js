@@ -10,6 +10,7 @@
     const model = root.panelResizeModel;
     const {
         bindFeatureOptions,
+        createContextLossGuard,
         createMutationObserverSync,
         createThrottledDomSync,
         injectStyleOnce,
@@ -66,6 +67,7 @@
     let confirmedLayout = null;
     const signatures = new WeakMap();
     const schedule = createThrottledDomSync(sync, 0);
+    const stopIfContextLost = createContextLossGuard(() => root.panelResize.stop());
 
     function styles() {
         root.utils.ensureUiTheme?.();
@@ -442,6 +444,7 @@ ${CHAT_ASIDES}[${SIDE}="left"] { order:-1!important; }
     function bindHandle(handle, onDown, onReset, owns) {
         let mouseResetAllowed = false;
         const down = (event) => {
+                if (stopIfContextLost()) return;
                 // Touch and pen can also emit compatibility dblclick events. Remember their
                 // source even when the drag rejects them, so an earlier mouse cannot permit reset.
                 // Both gestures save sizes, so page-dispatched pointer events neither drag nor arm reset.
@@ -450,7 +453,7 @@ ${CHAT_ASIDES}[${SIDE}="left"] { order:-1!important; }
                 if (event.isTrusted) onDown(event);
             },
             dbl = (event) => {
-                if (mouseResetAllowed && event.isTrusted) onReset(event);
+                if (mouseResetAllowed && event.isTrusted && !stopIfContextLost()) onReset(event);
                 mouseResetAllowed = false;
             };
         const lost = () => {
@@ -581,6 +584,7 @@ ${CHAT_ASIDES}[${SIDE}="left"] { order:-1!important; }
     }
     function validGesture(current) {
         return (
+            !stopIfContextLost() &&
             current &&
             current === gesture &&
             current.generation === generation &&
@@ -627,7 +631,7 @@ ${CHAT_ASIDES}[${SIDE}="left"] { order:-1!important; }
     // A page can dispatch window pointer events with the user's pointerId mid-drag; only the user's own
     // moves and release may change the size or save it. Cancel paths stay open: they only restore the saved size.
     function move(event) {
-        if (!gesture || !event.isTrusted || event.pointerId !== gesture.pointerId) return;
+        if (!gesture || !event.isTrusted || event.pointerId !== gesture.pointerId || stopIfContextLost()) return;
         swallow(event);
         gesture.pos = pointerPosition(gesture, event);
         if (gesture.pos !== gesture.start) gesture.moved = true;
@@ -688,7 +692,7 @@ ${CHAT_ASIDES}[${SIDE}="left"] { order:-1!important; }
         window.addEventListener("pointerdown", cleanup, true);
     }
     function finish(event) {
-        if (!gesture || !event.isTrusted || event.pointerId !== gesture.pointerId) return;
+        if (!gesture || !event.isTrusted || event.pointerId !== gesture.pointerId || stopIfContextLost()) return;
         swallow(event);
         gesture.pos = pointerPosition(gesture, event);
         if (previewFrame) cancelAnimationFrame(previewFrame);
@@ -905,7 +909,7 @@ ${CHAT_ASIDES}[${SIDE}="left"] { order:-1!important; }
         );
     }
     function sync() {
-        if (!active) return;
+        if (!active || stopIfContextLost()) return;
         reconcileTargets();
         if (gesture) {
             if (validGesture(gesture)) return;
@@ -955,12 +959,13 @@ ${CHAT_ASIDES}[${SIDE}="left"] { order:-1!important; }
         observeGeometry();
     }
     function changedLayout() {
-        if (!active) return;
+        if (!active || stopIfContextLost()) return;
         cancelGesture(false);
         nativeDirty = true;
         schedule();
     }
     function relevantMutations(rows) {
+        if (stopIfContextLost()) return false;
         // A left VOD chat also carries its info column and banner, and a widened right chat its info column; React
         // can replace them at the same size, which no ResizeObserver reports, so their own additions/removals are
         // discovered too (only while that is wanted).
@@ -987,18 +992,28 @@ ${CHAT_ASIDES}[${SIDE}="left"] { order:-1!important; }
         });
     }
     function start() {
-        if (!ready || !optionsLoaded || !storageLoaded || disposed || hidden || active || !featureWanted()) return;
+        if (
+            !ready ||
+            !optionsLoaded ||
+            !storageLoaded ||
+            disposed ||
+            hidden ||
+            active ||
+            !featureWanted() ||
+            stopIfContextLost()
+        )
+            return;
         active = true;
         generation++;
         styles();
         attributes = new MutationObserver((rows) => {
-            if (!active) return;
+            if (!active || stopIfContextLost()) return;
             if (rows.some(({ target }) => signatures.get(target) !== nativeSignature(target))) changedLayout();
         });
         resizeObserver =
             typeof ResizeObserver === "function"
                 ? new ResizeObserver(() => {
-                      if (!active) return;
+                      if (!active || stopIfContextLost()) return;
                       if (gesture) {
                           if (gesture.kind === "height") return;
                           const geo = geometry();

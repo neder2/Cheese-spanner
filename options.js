@@ -1013,7 +1013,11 @@ for (const event of [globalThis.chrome?.permissions?.onAdded, globalThis.chrome?
 if (storage) {
     renderNotice("loading");
     applyControlStates(readOptionsFromForm());
-    globalThis.chrome?.storage?.onChanged?.addListener?.(applyStoredOptionChanges);
+    if (storage?.onChanged?.addListener) {
+        storage.onChanged.addListener((changes) => applyStoredOptionChanges(changes, "sync"));
+    } else {
+        globalThis.chrome?.storage?.onChanged?.addListener?.(applyStoredOptionChanges);
+    }
     function finishOptionsLoad(data, error) {
         const changes = initialOptionChanges;
         initialOptionChanges = null;

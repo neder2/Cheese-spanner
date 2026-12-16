@@ -11,7 +11,7 @@
 2026-10-21에 전역 이름·확장 메시지·DOM 마커·로그를 `CheeseSpanner`·`cheese-spanner` 계열로 바꿨어요. 아래 식별자는 업데이트 뒤에도 사용자 브라우저에 남는 값을 가리키므로 의도적으로 옛 이름을 유지해요. 이전 경로 없이 이름만 바꾸면 기존 기록·설정을 읽지 못하거나, 옛 이름의 알람·등록이 남아 중복으로 동작해요.
 
 - 확장 sync: `betterchzzkPinnedFollowingChannelIds`, `betterchzzk:following-folders:v1`
-- 확장 local: `betterChzzkLiveWatchHistory`, `betterchzzkFollowingLiveTitleHistory`, `betterchzzkCategoryExclusionsV1`, `betterchzzkCommentDeviceId`, `betterChzzkAmbientPlayerOff`, `betterchzzk:chat-multiview:v1`, `betterchzzk:panel-resize:sidebar-width:v1`·`chat-width:v1`·`chat-height:v1`, `betterchzzk:live-start-channels`·`-state`·`-status`·`-fast-wait`, `betterchzzk:following-list-state`, `betterchzzk:update-guide-state`, `betterchzzk:audio-compressor-tabs`·`-preference`·`-cleanup-pending`, `betterChzzkMultiviewDelay:{id}`, `betterChzzkMultiviewQuality:{id}`
+- 확장 local: `betterChzzkLiveWatchHistory`, `cheese-spanner:watch-history:recent:v1`, `betterchzzkFollowingLiveTitleHistory`, `cheese-spanner:following-titles:v1:<0~99>`, `betterchzzkCategoryExclusionsV1`, `betterchzzkCommentDeviceId`, `betterChzzkAmbientPlayerOff`, `betterchzzk:chat-multiview:v1`, `betterchzzk:panel-resize:sidebar-width:v1`·`chat-width:v1`·`chat-height:v1`, `betterchzzk:live-start-channels`·`-state`·`-status`·`-fast-wait`, `betterchzzk:following-list-state`, `betterchzzk:update-guide-state`, `betterchzzk:audio-compressor-tabs`·`-preference`·`-cleanup-pending`, `betterChzzkMultiviewDelay:{id}`, `betterChzzkMultiviewQuality:{id}`
 - 확장 session: `betterchzzk:audio-compressor-cleanup-pending`
 - 치지직 사이트 sessionStorage: `betterChzzkMultiviewSession`, `betterChzzkListFilterSession`
 - 옵션 페이지 localStorage: `betterChzzkOptionsLastTabId`, `betterChzzkOptionsLastTab`(옛 탭 순번), `betterChzzkOptionsGroupOpen:{id}`
@@ -120,6 +120,12 @@ HTTP·JSON 실패, code 불일치, results 누락·잘못된 형식은 검색 �
 
 채팅 목록이 문서에 연결된 채 네이티브 패널 밖으로 이동해도 새 목록을 찾아 관찰하고, 초기 대기 중 `role="log"`가 붙어 목록이 확인되면 자식 변경을 기다리지 않아요. 같은 경로의 쿼리·해시 변경과 뒤로 가기 캐시의 동일 문서 복원은 보관 기록·읽음을 유지해요.
 
+문구·닉네임 숨김만 쓰는 탭은 숨긴 동안 행 판정을 쉬고, 돌아오면 현재 목록을 그리기 전에 새로 판정해요. 모아보기나 블라인드 원문 보관을 켜면 그사이에 사라지는 행도 계속 확인해요. 작성 시각 표시는 숨긴 탭에서 쉬되, 라이브 모아보기에는 원래 시각이 필요하므로 두 옵션을 함께 켜면 계속 처리해요. 나중에 붙은 `data-bcmt-time`만으로 문구·닉네임을 다시 판정하지 않아요.
+
+역할을 사용하는 기능 중 문구 숨김만 켜져 있으면 본문이 조건에 맞는 행의 역할을 MAIN에서 확인해요. 이전 수집 결과를 보완하거나 이전 채널에 남은 행을 구분할 때는 문구와 관계없이 확인해요. 복귀 시 같은 이름과 본문이 남아 있어도 역할과 시각을 이전 메시지에서 가져오지 않아요.
+
+확장을 끄거나 교체해 기존 문서에서 처음 확인한 확장 ID가 사라지면, 채팅 도구는 다음 목록 변경이나 재검사 때 관찰을 중단하고 문구 숨김·모아보기·원문 표시를 정리해요. 같은 문서에서 확장을 다시 켜도 이전 도구를 재시작하지 않아요. 탭 숨김이나 일시적인 워커 중단 때는 확장 ID가 유지돼요.
+
 채팅 파서는 기존 MAIN 메시지 브리지에서 검증한 같은 메시지의 `profile.userRoleCode`와 인증 정보를 DOM 배지보다 먼저 사용해요. 2026-11-17에 위 공개 번들의 역할 렌더러와 이모티콘 변환을 대조했어요. 방 역할은 `streamer`(방송자), `streaming_channel_manager`·`streaming_chat_manager`(채널·채팅 매니저), `manager`(플랫폼 운영자), `common_user`(일반 시청자)를 구분해요. 역할은 소문자로 정규화한 확인된 값만 비교하며 문자열 포함으로 새 역할을 추정하지 않아요.
 
 인증 종류는 `PARTNER`·`CHALLENGER`·`OFFICIAL`의 정확한 값을 별도 축으로 유지해요. 수집 대상은 방송자·채널/채팅 매니저·파트너·챌린저이며, 플랫폼 운영자라는 이유만으로 매니저로 수집하지 않아요. `verifiedMark:true`만으로 파트너를 추정하지 않아요. 방 역할과 인증 정보를 각각 `known`·`missing`·`invalid`로 구분하고 누락된 축만 기존 작성자 DOM 배지로 보완해요. 명시적인 일반 사용자·인증 없음·지원하지 않는 값·충돌은 낡은 DOM 배지로 승격하지 않아요. 브리지 미준비/비대상인 `null`과 현재 네이티브 메시지 판독 실패인 `{message:null}`도 구별해요.
@@ -176,7 +182,7 @@ MAIN이 늦게 준비되면 같은 루트·작성자·본문·재사용 신호·
 
 ### 생방송 이어보기 핀
 
-`vodLiveResumeEnabled`(sync, 기본 켜짐)는 isolated `features/vodLiveResume.js`가 `/video/{videoNo}`에서만 실행해요. 공용 `shared/vodDetailStore.js`로 `/service/v2/videos/{videoNo}` 상세와 `betterChzzkLiveWatchHistory` 스냅샷을 `vodBroadcastClock.js`와 공유하고, `shared/vodTimeline.js`·`shared/vodLiveResumeModel.js`로 `videoType: "REPLAY"`, 채널 ID 일치, 60초 이내 `liveOpenDate` 일치(`liveId` 충돌 거부)와 완전한 분할 세그먼트 시간축을 검증해요.
+`vodLiveResumeEnabled`(sync, 기본 켜짐)는 isolated `features/vodLiveResume.js`가 `/video/{videoNo}`에서만 실행해요. 공용 `shared/vodDetailStore.js`로 `/service/v2/videos/{videoNo}` 상세와 [시청 기록](#시청-기록-저장과-명령) 스냅샷을 `vodBroadcastClock.js`와 공유하고, `shared/vodTimeline.js`·`shared/vodLiveResumeModel.js`로 `videoType: "REPLAY"`, 채널 ID 일치, 60초 이내 `liveOpenDate` 일치(`liveId` 충돌 거부)와 완전한 분할 세그먼트 시간축을 검증해요.
 
 - 핀 레이어 `#cheese-spanner-vod-live-resume-layer`는 `.pzp-pc__bottom > .pzp-pc__progress-slider` **앞**(`slider.before`)에 붙여 댓글 챕터의 인접 형제 선택자(`[data-bcvc-chapter-slider] + [data-bcvc-chapter-controls]`)를 보존해요. 재생바 앵커는 실제 전환(`.1s ease-in`)이 적용되는 `.pzp-ui-progress__wrap .pzp-ui-progress__bg`의 높이와 상단을 `ResizeObserver`로 추적해요.
 - `.pzp-pc--adbreak`·`.pzp-pc--beforeplay`·`.pzp-pc--ended`·`.pzp-pc--dialog`에서는 숨기고 이동을 막아요.
@@ -242,7 +248,7 @@ MAIN에서는 `#player_layout.chzzk_player.type_vod`에 속한 원본 플레이�
 - 응답: `{ok:true}` 또는 `{ok:false,error}`. 오류는 `untrusted-sender`, `invalid-request`, `key-not-allowed`, `invalid-value`, `conflict`, `multiview-limit`, `storage-read-failed`, `storage-write-failed`, `unexpected-error`이고 클라이언트는 응답이 없으면 `unavailable`로 reject해요.
 - 순서: 워커 안에서 도착 순서대로 처리한 뒤 잠금을 얻어요. 시청 기록·카테고리 제외·새 기능 안내 큐와 분리돼요.
 - 고정 채널 목록: 사이드바는 마지막으로 읽은 원본 값을 `expected`로 보내고, `conflict`면 `current`에 이번 고정·해제 한 건만 다시 얹어 최대 3회 다시 보내요. 실패하면 그 조작만 화면에서 빼고 `chrome.storage`에 직접 쓰지 않아요.
-- 옵션 페이지 저장: 클릭 시점에 이 화면이 소유한 키(직접 조작한 컨트롤과 기준값과 다른 키, 배속 단축키 3개는 묶음)를 정하고, 잠금 안에서 최신 값을 다시 읽은 뒤 그 키만 써요. 저장 기록에 없던 키는 현재 실효값으로 함께 써요. 건드리지 않은 키는 다른 곳의 최신 값을 유지하고 `storage.onChanged`로 폼과 기준값을 갱신해요. 같은 키가 다른 곳에서도 바뀌었으면 이 화면에서 고른 값을 저장하고 저장 메시지로 알려요. 저장이 실패하면 기준값을 바꾸지 않아요.
+- 옵션 페이지 저장: 클릭 시점에 이 화면이 소유한 키(직접 조작한 컨트롤과 기준값과 다른 키, 배속 단축키 3개는 묶음)를 정하고, 잠금 안에서 최신 값을 다시 읽은 뒤 그 키만 써요. 저장 기록에 없던 키는 현재 실효값으로 함께 써요. 건드리지 않은 키는 다른 곳의 최신 값을 유지하고 `sync` 변경 통지로 폼과 기준값을 갱신해요. 같은 키가 다른 곳에서도 바뀌었으면 이 화면에서 고른 값을 저장하고 저장 메시지로 알려요. 저장이 실패하면 기준값을 바꾸지 않아요.
 - 방송 알림 대상(`betterchzzk:live-start-channels`)은 방송 큐의 순서를 유지하면서 읽기-수정-쓰기 구간만 같은 잠금 안에서 해요. 채널 정보 조회는 잠금 밖에서 먼저 해요.
 
 팔로잉 목록 펼침은 워커가 잠금 안에서 바뀐 항목만 기존 값에 합쳐요. 멀티뷰의 채널별 화질과 딜레이는 각각 최대 4,000개까지 저장해요. 한도에서 기존 채널 값은 갱신할 수 있고 새 키를 더하는 설정 요청과 파일 가져오기는 쓰기 전에 거부해요.
@@ -278,7 +284,9 @@ MAIN에서는 `#player_layout.chzzk_player.type_vod`에 속한 원본 플레이�
 
 ## 팔로잉 라이브 제목 이력 저장 형식
 
-local `betterchzzkFollowingLiveTitleHistory`(키 이름은 호환 식별자)는 `{version:1,polledAt,retryAt,tabRetryAt,entries:[{channelId,liveId,channelName,titleHistory:[{title,firstSeenAt,lastSeenAt}],updatedAt}]}`이에요. 방송은 100개, 방송별 제목은 50줄, 제목은 300자까지 보관해요. 기존 방송은 제자리에서 갱신하고, 100개를 넘으면 가장 오래 확인되지 않은 방송부터 밀어내요(같은 시각이면 이미 모으던 방송, 처음 본 방송끼리는 목록 위쪽을 남겨요). 제목은 NFC·공백 정리만 한 원문이고 같은 방송에서 바로 앞 줄과 다를 때만 새 줄을 더해요. 라이브 ID가 바뀌면 그 채널의 이력을 새 방송으로 교체해요. `retryAt`은 워커 경로, `tabRetryAt`은 탭 경로의 로그인 실패 뒤 다시 시도할 시각이며, 읽을 때 지금부터 10분 뒤까지로 줄여요(시계가 앞서 있던 동안 기록된 값 방어). 정확한 정규화·병합은 `shared/followingTitleHistory.js`가 소유하고, 유일한 writer는 서비스 워커의 `shared/followingTitleCollector.js`예요. 1.4.3까지 팔로잉 본문이 쓰던 같은 키의 값은 그대로 읽되, 수집기가 아직 한 번도 쓰지 않은 저장값(`polledAt` 0)에서 지금 원문 제목을 1.4.3 방식으로 정리한 값과 같은 줄은 원문으로 바꿔 가짜 이전 방제를 만들지 않아요.
+local `betterchzzkFollowingLiveTitleHistory`의 기본 형식은 `{version:1,polledAt,retryAt,tabRetryAt,entries:[{channelId,liveId,channelName,titleHistory:[{title,firstSeenAt,lastSeenAt}],updatedAt}]}`이에요. 방송은 100개, 방송별 제목은 50줄, 제목은 300자까지 보관해요. 기존 방송은 제자리에서 갱신하고, 100개를 넘으면 가장 오래 확인되지 않은 방송부터 밀어내요(같은 시각이면 이미 모으던 방송, 처음 본 방송끼리는 목록 위쪽을 남겨요). 제목은 NFC·공백 정리만 한 원문이고 같은 방송에서 바로 앞 줄과 다를 때만 새 줄을 더해요. 라이브 ID가 바뀌면 그 채널의 이력을 새 방송으로 교체해요. `retryAt`은 워커 경로, `tabRetryAt`은 탭 경로의 로그인 실패 뒤 다시 시도할 시각이며, 읽을 때 지금부터 10분 뒤까지로 줄여요(시계가 앞서 있던 동안 기록된 값 방어). 정확한 정규화·병합은 `shared/followingTitleHistory.js`가 소유하고, 유일한 writer는 서비스 워커의 `shared/followingTitleCollector.js`예요. 1.4.3까지 팔로잉 본문이 쓰던 같은 키의 값은 그대로 읽되, 수집기가 아직 한 번도 쓰지 않은 저장값(`polledAt` 0)에서 지금 원문 제목을 1.4.3 방식으로 정리한 값과 같은 줄은 원문으로 바꿔 가짜 이전 방제를 만들지 않아요.
+
+네 번째 제목부터는 목록에 마지막 제목과 `archive:{slot,revision}`만 두고, 앞선 최대 49줄을 local `cheese-spanner:following-titles:v1:<slot>`에 `{channelId,liveId,revision,titleHistory}`로 보관해요. 제목이 그대로면 수집기는 목록만 읽고 확인 시각을 갱신해요. 제목이 바뀌면 해당 방송의 이전 제목을 읽어 최종 확인 시각까지 반영하고 목록과 한 번에 저장해요. 목록 순서가 달라져도 보관 위치는 유지하며, 방송이 바뀌거나 빠지면 자리를 재사용하거나 `null`로 비워요. 채널 ID·라이브 ID·이력 번호가 모두 맞을 때만 합쳐요. 라이브 화면에서는 그 채널의 이전 제목만 추가로 읽어요.
 
 - 조회 경로: 알람 `betterchzzk:following-title-history`(1분)마다 목록을 한 번 읽어요. 열린 일반(비시크릿)·로드 완료·버리지 않은 치지직 탭이 있으면 그 탭 최상위 프레임 isolated world에 패키지 함수를 `chrome.scripting.executeScript`로 실행해 `credentials:"include"`로 읽어요. 스크립트를 넣지 못한 탭은 다음 탭으로 넘어가며(최대 3개), 탭이 없거나 탭에서 목록을 받지 못하면(실행 실패·status 0·5xx·401/403) 같은 알람에서 워커가 `fetchJson`으로 읽어요. 탭이 200을 받았는데 형식만 다르면 워커로 넘기지 않아요. 함수는 `location.origin`이 `https://chzzk.naver.com`일 때만 요청하고 상태 코드와 JSON만 돌려줘요.
 - 표시: 팔로잉 본문은 이전 방제가 저장된 채널의 카드만 v3 `live-detail` `content.liveId`로 확인하고, 확인할 때의 카드 제목이 그대로이며 라이브 ID가 저장된 이력의 `liveId`와 같을 때만 현재 카드 제목과 다른 줄을 보여 줘요(펼칠 때도 다시 확인). 카드 제목이나 제목 링크의 주소(`href`)가 바뀌면 다시 확인하고, 버튼을 누를 때도 현재 링크의 채널이 버튼의 채널과 같은지 다시 읽어요. 확인 결과는 2분 동안만 쓰며 경로 이동에도 그동안 유지해요. 같은 방송이면 버튼·열린 패널이 끊기지 않도록 확인한 지 90초가 지나면 미리 다시 확인하고, 2분이 지난 확인값은 다시 확인하는 중이거나 확인이 실패해도 표시·패널 열기에 쓰지 않아요(2026-10-17). 저장된 라이브 ID가 달라져도 다시 확인해요.
@@ -401,13 +409,54 @@ Chrome runtime이 제공하는 sender 정보를 사용하고 요청 본문의 �
 
 워커의 독립 큐가 수신 순서대로 최신 local 값을 읽어 개별 추가·해제와 적용 전환을 처리해요. 같은 적용값 설정·같은 항목 추가·없는 항목 해제는 저장·revision 증가 없는 성공이고 기존 이름·순서를 바꾸지 않아요. 실제 변경은 저장 콜백 성공 뒤 증가한 revision을 응답해요. 손상·읽기·쓰기·상한 오류에서는 기존 값을 보존해요. 콘텐츠는 확인된 최초 옵션 완료 뒤 활성 전체 방송에서 구독해요. 새 구독의 첫 정상 읽기·변경을 현재 기준으로 받은 뒤 같은 구독의 오래된 revision은 무시해요. 실제 키 삭제는 이전 요청 세대를 무효화하고 빈 상태로 반영해요. 손상 변경 알림은 마지막 정상 상태를 보존하면서 이전 읽기·변경·대기를 무효화해 늦은 콜백이 오류 안내를 지우지 못하게 해요. 이전 구독의 성공·실패·finally도 현재 UI를 바꾸지 못해요.
 
-시청 기록 메시지는 `{type: "cheese-spanner:watch-history-mutation", version: 1, operation}`이에요. 세션·활동에는 recordId, 채널 메타데이터 entry, 식별자·입장/종료 시각·누적 시청량·시간대를 가진 session, 선택적 activities를 보내요. 세션 시각은 밀리초이고 watchedSeconds는 초예요. 성공은 `{ok:true,result}`, 버전·출처·스키마·저장 오류는 `{ok:false,error}`예요. 시크릿 탭에서 온 세션 갱신·활동 추가·기록 ID 연결은 저장소를 읽거나 쓰지 않고 `{ok:true,result:{status:"ignored",reason:"incognito"}}`로 응답해요(오류로 답하면 콘텐츠가 닫힌 세션을 계속 재시도하기 때문이에요).
+### 시청 기록 저장과 명령
+
+기록은 서비스 워커의 단일 큐에서 변경해요. 확장 출처 IndexedDB `cheese-spanner:watch-history:v1`의 `broadcasts`에는 방송 ID별 한 행을, `meta`에는 저장 시각·건수·최근 변경 ID, 삭제·임시 ID 연결 기준, 월별 후원 자료를 분리해 보관해요. 방송이 오래돼도 같은 ID면 같은 행을 갱신해요. 시청 세션·활동은 해당 행과 필요한 정리 대상만 읽고, 저장과 정리를 한 트랜잭션에서 끝내요. 방송 2,000건, 활동 본문 방송별 500건·전체 3,000건 상한을 적용해요. 기존 기록 이관 때는 크기 때문에 원본 일부를 버리지 않아요.
+
+- 탭은 보통 한 세션의 전체·일별 누적값(완료한 초)과 최근 200구간까지 전송해요. 소수점은 상세 구간으로 계산해요. 워커는 이전에 받은 구간과 겹치거나 맞닿은 부분만 합쳐 세션당 최근 8,192구간까지 유지해요. 정지한 틈은 짧아도 채우지 않아요.
+- 최소 저장 시간에 도달하기 전이나 저장 실패 중에 밀려난 미확인 구간은 탭에서 최대 7,992개 보관해요. 첫 시청 저장·복구·마감 때 같은 세션의 `earlierRanges`로 보충해요. 실패한 뒤의 정기 재시도에서는 최근 구간으로 먼저 저장을 확인해요. 활동만 보내는 경우에는 포함하지 않으며 삭제 장벽으로 세션을 새로 시작하면 비워요.
+- 일반 기록은 JSON 기준 10 MiB예요. IndexedDB에서는 세션별 최근 200개보다 앞선 상세 구간의 JSON 크기만 전체에서 최대 2 MiB 별도로 인정해요. 백업 병합에도 같은 계산을 적용해요. 새 저장 때 별도 공간이 다 차면 세션에 보관 중인 개수와 200 중 큰 쪽만큼 최근 구간을 유지해요. 삭제나 구간 병합으로 공간이 생기면 이후 저장에서 다시 늘릴 수 있어요. 사라진 구간은 누적·일별 값만 남으므로 이 부분은 중복 시청 여부를 판별할 수 없어요.
+- 여러 시청 구간이 있는 세션을 포함한 방송은 IndexedDB 행에 `pairedRanges`를 표시하고 세션별 시작·종료 시각을 `Float64Array`에 번갈아 넣어요. 읽을 때 `{startAt,endAt}` 배열로 되돌리며 메시지·백업 형식과 용량 계산은 같은 JSON 기준을 유지해요.
+- 이관할 때 `betterChzzkLiveWatchHistory`의 단일 값·배열 형식을 읽어요. `cheese-spanner:watch-history:recent:v1`이 있으면 원본의 `updatedAt`과 `baseUpdatedAt`이 같은 경우에만 최신 방송 행을 합쳐요. 원본에 `recentRequired`가 있는데 짝이 없거나 필수 자료가 손상됐으면 이관하지 않아요.
+- 확장 업데이트 때는 워커가 이관을 바로 시도해요. 브라우저 시작이나 설치 때는 위 두 키의 합계가 1 KiB를 넘는 경우에만 같은 큐에서 이관을 시도해요. 중단된 큰 원본이 남았을 때 탭에서 조회하기 전에 복구할 기회를 줘요. 이때 처리하지 못한 원본도 다음 조회·저장 때 다시 확인해요.
+- IndexedDB에 복사한 행 수와 커밋을 확인한 다음 한 번의 `chrome.storage.local.set`으로 원본을 `{database:"cheese-spanner:watch-history:v1",updatedAt}`으로 교체하고 최근 키를 `null`로 비워요. 전환 전에 워커가 종료되면 복사 당시의 원본 지문과 대조해 이어가요. 다른 원본이 생겼거나 전환 표시만 남고 저장소가 사라진 경우에는 빈 기록으로 덮어쓰지 않아요. IndexedDB API가 없는 환경에서만 전환 전 local 형식을 유지해요.
+- 이후 local에서는 커밋 시각만 바꿔요. 통지가 실패해도 이미 저장한 요청은 다시 적용하지 않아요. 다음 접근 때 표시를 복구해요. 이관 전 형식만 읽는 구버전으로 되돌리기 전에 현재 버전에서 시청·내 채팅 백업을 내보내요. 후원 내역은 백업에 들어가지 않아요.
+
+`shared/data.js`의 `watchHistoryStorage`는 IndexedDB를 지원하면 최초 이관 전에도 원본 전체를 탭마다 읽지 않고 워커에 `{type:"cheese-spanner:watch-history-read",version:1,since}`로 조회해요. `since`는 마지막으로 반영한 `updatedAt` 또는 최초 조회의 `0`이에요. 워커는 이후 변경을 합쳐 `{ok:true,history:{partial:true,updatedAt,entries}}`로 응답해요. 각 행은 누적 절대값이고 삭제·보관 상한으로 빠진 ID는 `null`이에요. 발신 문서에 따라 [열람 범위](security.md#보호-대상과-보관-경계)를 결정해요.
+
+워커는 같은 방송 ID를 마지막으로 바뀐 위치에만 남겨요. 이렇게 합친 변경 목록은 최대 16묶음·총 64개 ID이고, 조회 기준이 될 수 있는 실제 저장 시각은 최근 1,024개까지 보관해요. 목록에서 빠진 변경을 필요로 하는 과거 기준은 함께 버려요. 모르는 시각이거나 초기화·후원 갱신·백업 복원으로 변경을 이어갈 수 없으면 최신 전체 값을 보내요. 복귀 조회 중에 워커가 알림을 다시 보내면 범위와 기준이 같고 해당 시각까지 반영한 응답을 공유해요.
+
+선택 삭제 한 번으로 변경된 방송이 64개를 넘으면, 워커는 그 쓰기 직전·직후 시각과 실제 바뀐 ID, 삭제 후 남은 ID만 메모리에 둬요. 두 시각이 일치하는 기록 화면과 워커 내부 순위 계산에서만 이 목록을 사용해요. 삭제 기준 시각 이후의 세션이 남은 방송은 현재 행을 다시 읽어요. 다음 변경·연결 종료·워커 재시작 때 목록을 비우며, 이때 변경을 이어 볼 수 없으면 전체 조회로 복구해요.
+
+기록 화면·채널 달력·다시보기는 변경 알림을 놓쳐도 탭이 다시 보일 때 마지막으로 표시한 시각부터 확인해요. 뒤로 가기에서 같은 문서를 복원할 때 보임 이벤트와 `pageshow`가 연달아 와도 한 번만 확인해요. 기록에 변화가 없으면 기존 방송 행과 이어보기 핀을 유지해요. 복귀 전의 늦은 응답은 화면을 덮어쓰지 않아요.
+
+기록 화면은 삭제 응답을 기다리는 동안 받은 변경을 응답 뒤의 조회에 함께 반영해요. 삭제 전 조회의 늦은 응답은 버려요. 삭제가 성공한 뒤 조회만 실패하면 삭제 대상을 화면에서 임시로 가리고, 다음에는 전체 기록을 읽어요. 삭제 명령을 반복하지 않아요.
+
+기록을 한꺼번에 읽을 때는 지원하는 브라우저에서 방송 여러 개를 처리할 때마다 경과 시간을 확인해 입력을 처리할 기회를 줘요. 준비 중인 행은 화면에 섞지 않아요. 더 최신 조회가 시작되면 이전 계산을 중지하고, 완료한 목록과 달력 및 다음 조회 기준 시각을 함께 교체해요. 그동안 사용자가 선택한 날짜와 남아 있는 방송의 선택을 유지해요.
+
+치지직 최상위 문서는 용도에 따라 조회 범위를 줄일 수 있어요.
+
+- 팔로잉의 ‘내가 많이 본 순’은 `view:"ranking"`을 추가해요. 워커가 같은 채널의 겹치는 시청 구간을 합쳐 `{updatedAt,seconds:[[채널 ID,초],…]}`를 보내요. 방송별 시간 구간은 워커 메모리에서만 재사용하고, 정렬을 요청할 때 바뀐 방송을 반영해요. 워커가 재시작되면 저장된 방송에서 다시 계산해요.
+- 채널 달력은 주소의 32자리 16진수 `channelId`를 추가해요. 워커는 채널 색인으로 읽을 행을 좁혀 `view:"calendar"`와 방송 매칭 정보·중복을 제외한 시청 시간·KST 날짜별 합계를 반환해요. 부분 조회에서 해당 채널을 벗어났거나 표시 대상에서 빠진 변경 ID는 `null`이에요. 채널을 옮기면 이전 시각과 행을 버리고, 숨겨진 동안의 변경은 탭을 다시 볼 때 한 번에 조회해요.
+- 다시보기 시각·이전 방제와 이어보기 핀은 영상 상세에서 확인한 `channelId`와 `view:"vod"`를 함께 보내 한 번의 조회를 공유해요. 응답은 `view:"vod"`와 방송 매칭 정보·방제 이력·`vodCutoff`(이어보기 기준 시각 `cutoffMs`와 구간 확인 여부 `hasExactRanges` 또는 `null`)를 담아요. 이전 원본 세션과 요약을 섞지 않도록 이관 때 다시 조회해요. 채널 ID가 없던 기존 기록도 함께 받아 영상 번호·방송 시각·이름 등을 대조해요. 상세에 채널 ID가 없으면 콘텐츠용 전체 조회를 사용해요.
+
+채널별 응답에는 개별 세션과 구간을 싣지 않아요. 워커는 직전 채널 응답 하나를 기억하며, 채널·조회 종류·요청한 기준 시각·현재 커밋 시각이 모두 일치할 때만 재사용해요. 기록을 바꾸거나 연결을 닫을 때 비워요.
+
+숨긴 라이브 탭에서는 정기 타이머가 밀려도 같은 채널의 재생 중인 주 영상에서 마지막 표본 뒤 7.5초 이상 지난 `timeupdate`로 시청량을 보완해요. 한 번에 최대 10초만 계산하고 탐색 중인 구간은 제외해요. 진행 이벤트가 저장 요청을 추가로 보내지는 않아요.
+
+세션 종료 시 마지막 시청량을 계산한 뒤 영상 요소와 활동 중복 확인용 ID를 놓아요. 종료 저장에 실패하면 같은 문서에서 아직 저장하지 못한 세션과 활동을 유지하고 5초, 10초, 20초, 40초 뒤에 재시도해요. 계속 실패하면 5분 간격으로 재시도해요. 시청 기록을 다시 켜면 대기 중인 저장을 시도하고 다른 옵션의 변경은 이 대기 시간을 초기화하지 않아요.
+
+확장 자체를 끄거나 교체해 기존 문서의 확장 ID가 사라지면 그 문서에서는 더 이상 저장할 수 없어요. 이때 시청 추적, 활동 수집과 재시도를 해제해요. 기존 저장분은 유지돼요. 확장을 다시 켠 뒤 새 문서에서 추적을 시작해야 해요. ID가 유지되는 일시적인 워커 응답 실패에는 이 처리를 적용하지 않아요.
+
+시청 기록 메시지는 `{type: "cheese-spanner:watch-history-mutation", version: 1, operation}`이에요. 세션·활동에는 recordId, 채널 메타데이터 entry, 식별자·입장/종료 시각·누적 시청량·시간대를 가진 session, 선택적 activities를 보내요. 세션 시각은 밀리초이고 watchedSeconds는 초예요. 성공은 `{ok:true,result}`, 버전·출처·스키마·저장 오류는 `{ok:false,error}`예요. 설정을 정상적으로 읽기 전에는 추적을 시작하지 않으며, 시크릿 탭은 시청·활동 수집과 그에 필요한 계정·방송 조회를 시작하지 않아요. 워커가 시크릿 탭으로 판정한 응답을 받으면 해당 문서의 추적도 종료해요. 시크릿 탭에서 온 세션 갱신·활동 추가·기록 ID 연결은 저장소를 읽거나 쓰지 않고 `{ok:true,result:{status:"ignored",reason:"incognito"}}`로 응답해요(오류로 답하면 콘텐츠가 닫힌 세션을 계속 재시도하기 때문이에요).
 
 지원 operation은 세션 스냅샷 갱신, 활동 추가, 임시→live 기록 ID 연결, 다시보기 번호 저장, 선택 삭제, 전체 삭제, 후원 가져온 내역 초기화예요. 활동 추가는 검증된 `live:` 기록을 요구하고, 삭제는 대상 ID와 cutoffAt을 함께 보내요. 과거 후원 월 교체는 서비스 워커의 조회 작업 전용이며 일반 발신자의 직접 요청은 거부돼요.
 
 서비스 워커는 쓰기 큐에 넣기 전에 형식·ID·발신자·시크릿 탭 여부를 검사해요. 세션 스냅샷 갱신과 활동 추가의 시각만은 쓰기 큐 안에서 저장소를 읽은 뒤 판정해요. 판정 기준 시각은 현재 시각과 저장된 같은 세션의 `leftAt`에서 5분을 뺀 값 중 늦은 쪽이에요. 그래서 기기 시계가 되감겨도 이미 저장한 세션은 이어서 저장되고, 저장된 적 없는 세션과 허용 범위를 넘는 시각은 저장소를 바꾸지 않고 거부해요.
 
 저장소의 기록 별칭 `recordAliases[임시 ID]`는 `{targetRecordId, migratedAt}`이고 선택 필드 `sourceBarrierAt`을 가질 수 있어요. 이 값은 그 임시 ID의 삭제 장벽 가운데 이미 처리한 시각이에요. 처음 로컬 별칭이 생길 때(임시→live 연결이나 백업 병합) 이미 있던 그 임시 기록의 로컬 삭제 시각으로 시작해요. 그 삭제는 해당 임시 세션만의 삭제라서 live 기록 전체에 적용하지 않고, 그 세션의 늦은 저장은 임시 ID의 삭제 장벽이 계속 막아요. 그 뒤 연결 요청이 이 값보다 새로운 출처 삭제를 live 기록 전체에 한 번 적용하면 값을 그 삭제 시각으로 올려 같은 장벽을 다시 적용하지 않아요. 값은 로컬 삭제 장벽에서만 정하고 백업 파일 값으로 정하거나 낮추지 않아요. 백업 파일의 `recordAliases[]` 형식(`sourceRecordId`, `targetRecordId`, `migratedAt`)에는 들어가지 않아요. 필드가 없는 예전 별칭은 이전처럼 동작해요. 그래서 이 필드가 생기기 전에 백업 병합으로 만든 별칭에서는 별칭 전에 따로 지운 임시 기록의 삭제가 다음 연결 때 한 번 live 기록 전체에 적용될 수 있어요. 이미 그렇게 지워진 세션은 복구하지 않아요(파일의 migratedAt은 다른 기기 시각일 수 있어 소급 판정하지 않아요).
+
+### 컴프레서·방송 알림·광고 등록과 후원 조회
 
 컴프레서 읽기는 `{type:"cheese-spanner:audio-compressor-state", kind:"get"}`, 쓰기는 `{type:"cheese-spanner:audio-compressor-state", kind:"set", state:{active:true, volume:0.75}}` 형식이에요. state의 active는 boolean, volume은 0 이상 1 이하의 유한 숫자예요. set의 명시 저장 시 소수 둘째 자리로 반올림하며, 유효한 기존 값의 승계·get 스냅샷은 그대로 보존해요. 같은 확장의 최상위 치지직 sender 탭만 허용하고 본문의 tabId로 대상을 바꿀 수 없어요. get은 기존 탭 선택을 우선하며 없으면 마지막 기본 선택의 스냅샷을 그 탭에 저장해요. 페이지 소비자는 옵션 준비·기능 활성화·첫 재생 경로 진입 뒤 get을 시작하며 홈·목록에서는 등록하지 않아요. 진행 중인 첫 조회는 반복 경로 동기화에서 공유해요. set은 발신 탭 선택과 앞으로 등록될 탭의 기본 선택을 함께 저장해요. 결과는 `{ok:true,state:{active,volume}}` 또는 `{ok:false,error}`이고 필요한 저장이 성공한 뒤에만 성공 응답해요. 최초 기본 선택은 남아 있는 마지막 유효 탭 선택이며 아무 선택도 없으면 비활성·볼륨 1이에요. 다른 열린 탭에 변경을 전파하지 않아요.
 
@@ -425,7 +474,7 @@ Chrome runtime이 제공하는 sender 정보를 사용하고 요청 본문의 �
 
 정확한 필드와 검증은 `shared/watchHistoryBackup.js`가 소유해요. 파일은 UTF-8 JSON, 현재 상한은 16 MiB예요. 별도 종류·미지원 버전·알 수 없는 필드·손상·개수/길이 초과·식별 충돌·위험 URL은 거부해요. 지원 구형 저장값의 다시보기 번호·세션 시각·방송 링크는 내보낼 때 현재 표현으로 옮겨요. 파일 입력을 조용히 절삭해서 유효한 자료로 만들지 않아요.
 
-시청량은 단조 시계로 누적하고 입장·퇴장과 시청 구간은 장치 시각으로 기록해요. 시계를 되돌려 시청량이 해당 시간 폭을 넘으면, 세션의 KST 날짜별 값이 총 시청량을 반올림 오차 안에서 설명하고 날짜마다 86,400초 상한을 지키는지 검사해요. 이 경우에도 관측한 입장·퇴장·구간을 그대로 내보내고 복원해요.
+시청량은 단조 시계로 누적하고 입장·퇴장과 시청 구간은 장치 시각으로 기록해요. 시계를 되돌려 시청량이 해당 시간 폭을 넘으면, 세션의 KST 날짜별 값이 총 시청량을 반올림 오차 안에서 설명하고 날짜마다 86,400초 상한을 지키는지 검사해요. 이 경우에도 관측한 입장·퇴장·구간을 그대로 내보내고 복원해요. 세션당 200개를 초과하는 상세가 담긴 파일은 구간 한도가 200개였던 구버전에서 가져올 수 없어요.
 
 | 위치                          | 형식 1의 필드                                                                                                                                                                       |
 | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

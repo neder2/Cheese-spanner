@@ -15,8 +15,14 @@
  * DOM 마커: data-bcra-clicked(현재 보상 상태의 클릭 완료 표시 attribute).
  */
 (() => {
-    const { bindFeatureOptions, createMutationObserverSync, isLiveRoute, normSpace, startPageChangeDetection } =
-        CheeseSpanner.utils;
+    const {
+        bindFeatureOptions,
+        createContextLossGuard,
+        createMutationObserverSync,
+        isLiveRoute,
+        normSpace,
+        startPageChangeDetection,
+    } = CheeseSpanner.utils;
 
     const CLICKED_ATTR = "data-bcra-clicked";
     const SCAN_ROOT_SELECTOR = "aside#aside-chatting";
@@ -24,6 +30,7 @@
         'aside#aside-chatting[data-bcia-active="1"]:not([data-bcia-open="1"]) > [data-bcia-input="1"]';
     const POINTER_CHECK_ATTR = "data-bcia-pointer-check";
     const CANDIDATE_SELECTOR = 'button, [role="button"], a[href]';
+    const ADDED_BUTTON_SELECTOR = 'button[type="button"]:not([aria-haspopup]):not([aria-expanded])';
     const SCAN_THROTTLE_MS = 250;
     const COMPLETED_SIGNATURE_RELEASE_MS = 750;
     const MAX_COMPLETED_SIGNATURES = 32;
@@ -53,6 +60,7 @@
     const BLOCKED_ACTION_RE =
         /구독|팔로우|로그인|결제|쿠폰|선물|기프트|후원|충전|구매|subscribe|follow|login|payment|pay|coupon|gift|present|donate|donation|purchase|membership/;
 
+    let unbindOptions = null;
     let enabled = false;
     let pageHidden = false;
     let routePath = "";
@@ -79,8 +87,14 @@
             .replace(/[\s_-]+/g, "");
     }
 
+    const stopIfContextLost = createContextLossGuard(() => {
+        enabled = false;
+        syncRuntime();
+        unbindOptions?.();
+    });
+
     function isEnabled() {
-        return enabled && !pageHidden && isLiveRoute();
+        return enabled && !pageHidden && !stopIfContextLost() && isLiveRoute();
     }
 
     function getElementText(el) {
@@ -568,11 +582,12 @@
         if (!(element instanceof Element) || !(root instanceof HTMLElement) || !root.contains(element)) return false;
         let reboundCompleted = false;
 
-        const closest = element.closest(CANDIDATE_SELECTOR);
+        const closest = element.tagName === "BUTTON" ? element : element.closest(CANDIDATE_SELECTOR);
         reboundCompleted = rememberDirtyCandidate(closest, root, rebindCompleted) || reboundCompleted;
 
-        if (includeDescendants) {
-            for (const candidate of element.querySelectorAll?.(CANDIDATE_SELECTOR) || []) {
+        // 텍스트만 추가됐다면 가까운 버튼은 다시 판정하되 부모 아래의 기존 목록은 훑지 않는다.
+        if (includeDescendants && node === element && element.firstElementChild) {
+            for (const candidate of element.querySelectorAll(ADDED_BUTTON_SELECTOR)) {
                 reboundCompleted = rememberDirtyCandidate(candidate, root, rebindCompleted) || reboundCompleted;
             }
         }
@@ -624,6 +639,7 @@
     }
 
     function collectDirtyCandidates(mutations) {
+        if (stopIfContextLost()) return;
         const root = scanRoot?.isConnected ? scanRoot : null;
         if (!(root instanceof HTMLElement)) return;
         const rebindCompleted = hasReplaceableCompletedSignature(root);
@@ -640,11 +656,21 @@
             }
             if (mutation.type !== "childList") continue;
 
-            if (mutation.target instanceof Element && mutation.target.matches(CANDIDATE_SELECTOR)) {
+            if (mutation.target instanceof Element && mutation.target.tagName === "BUTTON") {
                 reboundCompleted =
                     addDirtyCandidatesFromNode(mutation.target, root, false, rebindCompleted) || reboundCompleted;
             }
+            // 목록 안의 실제 보상 알림도 허용한다. 일반 메시지에서 버튼 목록을 만들기 전에
+            // 후보 유무만 확인한다. type·aria 속성이 나중에 바뀌면 위의 속성 경로가 처리한다.
+            const inLog = mutation.target.getAttribute("role") === "log";
             for (const node of mutation.addedNodes || []) {
+                if (
+                    inLog &&
+                    node instanceof Element &&
+                    node.tagName !== "BUTTON" &&
+                    !node.querySelector(ADDED_BUTTON_SELECTOR)
+                )
+                    continue;
                 reboundCompleted = addDirtyCandidatesFromNode(node, root, true, rebindCompleted) || reboundCompleted;
             }
         }
@@ -773,7 +799,8 @@
         pageHidden = false;
         syncRuntime();
     });
-    bindFeatureOptions((options) => {
+    unbindOptions = bindFeatureOptions((options) => {
+        if (stopIfContextLost()) return;
         const next = options.rewardAutoCollectEnabled === true;
         if (enabled === next) return;
         enabled = next;

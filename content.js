@@ -292,6 +292,30 @@
         return node.matches(selector) || Boolean(node.querySelector(selector));
     }
 
+    // 추가·제거된 노드는 콜백 시점에 다른 부모로 이동했을 수 있다. 변경이 일어난
+    // 부모를 기준으로 거르고, 한 배치에서 연속으로 같은 목록을 변경할 때만 판정을 공유한다.
+    function outsideRegions(mutations, selector) {
+        let previous;
+        let excluded = false;
+        return mutations.filter((mutation) => {
+            const target = mutation.target instanceof Element ? mutation.target : mutation.target?.parentElement;
+            if (target !== previous) {
+                previous = target;
+                excluded = Boolean(target?.closest(selector));
+            }
+            return !excluded;
+        });
+    }
+
+    function playerMutations(mutations) {
+        return outsideRegions(mutations, "#aside-chatting, #vod-aside, #sidebar");
+    }
+
+    // 안내창이 메시지 목록과 같은 패널 안에 나타나는 경우는 계속 관찰한다.
+    function outsideMessageLogs(mutations) {
+        return outsideRegions(mutations, '#aside-chatting [role="log"], #vod-aside [role="log"]');
+    }
+
     function mutationMatchesSelector(mutation, selector) {
         if (mutation.type === "attributes") {
             return elementMatchesOrContains(mutation.target, selector);
@@ -494,10 +518,11 @@
         const observer = new MutationObserver((mutations) => {
             if (disconnectedAll || (selector && !matchesTarget())) return;
             onMutations?.(mutations, observedNode);
-            if (!schedule) return;
-            if (shouldIgnoreMutations?.(mutations)) return;
+            // 기능 콜백이 확장 연결 해제를 감지해 같은 호출 안에서 감시를 종료할 수 있다.
+            if (disconnectedAll || !schedule) return;
+            if (shouldIgnoreMutations?.(mutations) || disconnectedAll) return;
             if (shouldSchedule && !shouldSchedule(mutations)) return;
-            schedule();
+            if (!disconnectedAll) schedule();
         });
         const disconnectObserver = observer.disconnect.bind(observer);
 
@@ -538,15 +563,16 @@
             reconnectTimer = 0;
             if (disconnectedAll || !observedNode) return;
             if (isCurrentTarget ? isCurrentTarget(observedNode) : matchesTarget()) return;
+            if (disconnectedAll) return;
             disconnectObserver();
             const previous = observedNode;
             observedNode = null;
             stopReconnectWatch();
             onTargetLost?.(previous);
+            if (disconnectedAll) return;
             const readyTarget = resolveTarget();
             if (readyTarget) {
-                observeTarget(readyTarget);
-                if (readyTarget !== previous) onBodyReady?.(observer, readyTarget);
+                observeTarget(readyTarget, readyTarget !== previous);
                 return;
             }
             // 새 대상을 아직 못 찾으면 대상 대기 폴백으로 되돌아간다.
@@ -573,23 +599,27 @@
         const targetWatchOptions = { childList: true, subtree: true };
         if (targetAttributeFilter?.length) targetWatchOptions.attributeFilter = targetAttributeFilter;
 
-        const observeTarget = (node) => {
+        const observeTarget = (node, notifyReady = false) => {
+            if (disconnectedAll) return;
+            const config = resolveOptions();
+            if (disconnectedAll) return;
             observedNode = node;
-            observer.observe(node, resolveOptions());
+            observer.observe(node, config);
             onObserved?.(observer, node);
+            if (disconnectedAll) return;
             if (shouldWatchForReconnect(node)) startReconnectWatch();
+            if (notifyReady) onBodyReady?.(observer, node);
         };
 
         const startBodyWatch = () => {
-            if (bodyObserver) return;
+            if (bodyObserver || disconnectedAll) return;
             bodyObserver = new MutationObserver(() => {
                 if (disconnectedAll) return;
                 const readyTarget = resolveTarget();
-                if (!readyTarget) return;
+                if (!readyTarget || !bodyObserver) return;
                 bodyObserver.disconnect();
                 bodyObserver = null;
-                observeTarget(readyTarget);
-                onBodyReady?.(observer, readyTarget);
+                observeTarget(readyTarget, true);
             });
             bodyObserver.observe(document.documentElement, targetWatchOptions);
         };
@@ -643,6 +673,25 @@
         button.removeAttribute("title");
     }
 
+    // 한 기능이 연결 해제를 먼저 확인하면, 숨김 상태라 더 이상 깨어나지 않는 기능도
+    // 함께 정리한다. 페이지 이벤트와 분리하고 워커 재시작 때 유지되는 확장 ID만 확인한다.
+    let extensionContext = null;
+    function createContextLossGuard(cleanup) {
+        const runtimeId = globalThis.chrome?.runtime?.id;
+        if (!runtimeId) return () => extensionContext?.lost === true;
+        if (!extensionContext || extensionContext.lost || extensionContext.id !== runtimeId)
+            extensionContext = { id: runtimeId, lost: false, listeners: new window.EventTarget() };
+        const context = extensionContext;
+        context.listeners.addEventListener("lost", () => cleanup(), { once: true });
+        return () => {
+            if (context.lost) return true;
+            if (globalThis.chrome?.runtime?.id === runtimeId) return false;
+            context.lost = true;
+            context.listeners.dispatchEvent(new window.Event("lost"));
+            return true;
+        };
+    }
+
     function bindFeatureOptions(applyOptions) {
         CheeseSpannerSettings.getOptions(applyOptions);
         return CheeseSpannerSettings.addOptionsChangeListener(applyOptions);
@@ -676,6 +725,8 @@
         createMediaRouteGuard,
         elementMatchesOrContains,
         mutationMatchesSelector,
+        playerMutations,
+        outsideMessageLogs,
         createThrottledDomSync,
         startPageChangeDetection,
         injectStyleOnce,
@@ -691,6 +742,7 @@
         setLoadingReason,
         CHAT_ROW_REUSE_ATTRIBUTES,
         createMutationObserverSync,
+        createContextLossGuard,
         bindFeatureOptions,
     };
 })();

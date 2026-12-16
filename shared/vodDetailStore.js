@@ -14,18 +14,21 @@
     if (root.vodDetailStore) return;
 
     const VIDEO_DETAIL_API_BASE = "https://api.chzzk.naver.com/service/v2/videos";
-    const WATCH_HISTORY_STORAGE_KEY = "betterChzzkLiveWatchHistory";
     const FETCH_TIMEOUT_MS = 8000;
     const MAX_DETAIL_CACHE_ENTRIES = 100;
 
-    const { fetchJson, startStorageChangeListener, storageGet, touchMapEntry } = root.utils || {};
+    const { fetchJson, startStorageChangeListener, watchHistoryStorage, touchMapEntry } = root.utils || {};
 
     const detailCache = new Map();
     const inFlightDetails = new Map();
     let watchHistorySnapshot = null;
     let watchHistoryPromise = null;
     let watchHistoryGeneration = 0;
+    let watchHistoryChannel = "";
+    let pendingRevision = 0;
     let storageListenerInstalled = false;
+    const resumeListeners = new Set();
+    let removeResumeListener = null;
 
     function createAbortError() {
         try {
@@ -115,24 +118,65 @@
         if (storageListenerInstalled || typeof startStorageChangeListener !== "function") return;
         storageListenerInstalled = true;
         startStorageChangeListener((changes, areaName) => {
-            if (areaName !== "local" || !changes?.[WATCH_HISTORY_STORAGE_KEY]) return;
-            invalidateWatchHistorySnapshot();
-        });
+            if (areaName !== "local" || !watchHistoryStorage.changed(changes)) return;
+            invalidateWatchHistorySnapshot(changes);
+        }, "local");
     }
 
-    function getWatchHistorySnapshot() {
+    // 핀과 방송 시계의 이전 조회를 한 번에 무효화한다. 같은 채널에서
+    // 두 소비자가 이어서 요청하면 새로 시작한 한 번의 조회를 공유한다.
+    function onWatchHistoryResume(refresh) {
+        resumeListeners.add(refresh);
+        removeResumeListener ??= watchHistoryStorage.onResume(() => {
+            watchHistoryGeneration++;
+            watchHistoryPromise = null;
+            // 0은 이미 확인한 상태, null은 아직 커밋 시각을 모르는 복귀 조회다.
+            pendingRevision = null;
+            for (const listener of resumeListeners) listener();
+        });
+        return () => {
+            resumeListeners.delete(refresh);
+            if (resumeListeners.size) return;
+            removeResumeListener?.();
+            removeResumeListener = null;
+        };
+    }
+
+    function getWatchHistorySnapshot(channelId = watchHistoryChannel) {
         const storage = globalThis.chrome?.storage?.local;
-        if (!storage || typeof storageGet !== "function") return Promise.resolve(null);
+        if (!storage || !watchHistoryStorage) return Promise.resolve(null);
         ensureStorageInvalidation();
-        if (watchHistorySnapshot) return Promise.resolve(watchHistorySnapshot);
+        // 상세에 채널 ID가 없던 전체 조회는 어느 채널에도 쓸 수 있다. 한 채널만
+        // 읽었다면 다른 채널로 옮길 때 이전 요청과 변경 시각을 함께 버린다.
+        const channel = /^[0-9a-f]{32}$/i.test(channelId) ? channelId : "";
+        if (watchHistoryChannel && watchHistoryChannel !== channel) {
+            watchHistoryGeneration++;
+            watchHistorySnapshot = null;
+            watchHistoryPromise = null;
+            pendingRevision = 0;
+        }
+        if (!watchHistorySnapshot && !watchHistoryPromise) watchHistoryChannel = channel;
+        if (watchHistorySnapshot && pendingRevision === 0) return Promise.resolve(watchHistorySnapshot);
         if (watchHistoryPromise) return watchHistoryPromise;
 
         const generation = watchHistoryGeneration;
-        const request = storageGet(storage, WATCH_HISTORY_STORAGE_KEY)
-            .then((data) => {
+        const scope = watchHistoryChannel;
+        const request = watchHistoryStorage
+            .read(storage, {
+                since: watchHistorySnapshot?.updatedAt || 0,
+                channelId: scope,
+                view: scope ? "vod" : undefined,
+                resume: pendingRevision === null,
+                revision: pendingRevision,
+            })
+            .then((history) => {
                 if (watchHistoryPromise === request) watchHistoryPromise = null;
+                if (scope !== watchHistoryChannel) return null;
                 if (generation !== watchHistoryGeneration) return getWatchHistorySnapshot();
-                watchHistorySnapshot = data?.[WATCH_HISTORY_STORAGE_KEY] || null;
+                watchHistorySnapshot = history?.partial
+                    ? watchHistoryStorage.patch(watchHistorySnapshot, history)
+                    : history || null;
+                pendingRevision = 0;
                 return watchHistorySnapshot;
             })
             .catch((error) => {
@@ -144,9 +188,15 @@
         return request;
     }
 
-    function invalidateWatchHistorySnapshot() {
+    function invalidateWatchHistorySnapshot(changes) {
+        // 다시보기 기능들과 공용 리스너가 같은 커밋을 관측해도 한 번만 읽는다.
+        const revision = watchHistoryStorage.signal(changes)?.updatedAt || 0;
+        // 이관은 기존 시각을 유지한다. 옛 세션 원본에 워커의 이어보기 요약을 섞지 않는다.
+        if (revision && watchHistoryChannel && watchHistorySnapshot?.view !== "vod") watchHistorySnapshot = null;
+        if (revision && (pendingRevision === revision || watchHistorySnapshot?.updatedAt === revision)) return;
+        pendingRevision = revision;
         watchHistoryGeneration += 1;
-        watchHistorySnapshot = null;
+        if (!revision) watchHistorySnapshot = watchHistoryStorage.update(watchHistorySnapshot, changes);
         watchHistoryPromise = null;
     }
 
@@ -154,5 +204,6 @@
         fetchVideoDetail,
         getWatchHistorySnapshot,
         invalidateWatchHistorySnapshot,
+        onWatchHistoryResume,
     });
 })();

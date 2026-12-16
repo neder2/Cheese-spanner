@@ -20,7 +20,6 @@
     const STYLE_ID = "cheese-spanner-vod-live-resume-style";
     const LAYER_ID = "cheese-spanner-vod-live-resume-layer";
     const PIN_ID = "cheese-spanner-vod-live-resume-pin";
-    const WATCH_HISTORY_STORAGE_KEY = "betterChzzkLiveWatchHistory";
     const CONSUMED_KEY_PREFIX = "cheese-spanner:vod-live-resume-consumed:";
     const SLIDER_SELECTOR = ".pzp-pc__bottom > .pzp-pc__progress-slider";
     const SLIDER_TRACK_SELECTOR = ".pzp-ui-slider__wrap";
@@ -48,11 +47,12 @@
         startPageChangeDetection,
         startStorageChangeListener,
         storageGet,
+        watchHistoryStorage,
         storageSet,
     } = CheeseSpanner.utils;
     const { resolveSegmentStartInfo } = CheeseSpanner.vodTimeline;
     const { fetchVideoDetail, getWatchHistorySnapshot, invalidateWatchHistorySnapshot } = CheeseSpanner.vodDetailStore;
-    const { computeLiveResumePin, shouldConsumePinAtPosition, shouldHidePinForInitialPosition } =
+    const { getDetailChannelId, computeLiveResumePin, shouldConsumePinAtPosition, shouldHidePinForInitialPosition } =
         CheeseSpanner.vodLiveResumeModel;
 
     // 썸네일·영상 위 오버레이는 치지직 테마와 무관한 고정 고대비 색을 유지한다(features/AGENTS.md).
@@ -200,6 +200,7 @@
     let runtimeInstalled = false;
     let removePageChangeDetection = null;
     let removeStorageChangeListener = null;
+    let removeWatchHistoryResume = null;
     let domObserver = null;
     let playerObserver = null;
     let resizeObserver = null;
@@ -209,6 +210,8 @@
     let currentDetail = null;
     let currentStartInfo = null;
     let currentHistorySnapshot = null;
+    let historyRevision = 0;
+    let pinCalculation = null;
     let metadataState = "idle";
     let metadataToken = 0;
     let metadataAbortController = null;
@@ -304,6 +307,8 @@
         consumedGeneration += 1;
         currentDetail = null;
         currentStartInfo = null;
+        currentHistorySnapshot = null;
+        pinCalculation = null;
         consumedReady = false;
         consumed = false;
         initialPositionEvaluated = false;
@@ -376,24 +381,31 @@
         currentStartInfo = null;
         activePin = null;
 
-        Promise.all([
-            fetchVideoDetail(videoNo, { signal, timeoutMs: FETCH_TIMEOUT_MS }).then(async (detail) => {
-                if (!detail || signal.aborted) return { detail: null, startInfo: null };
-                const startInfo = await resolveSegmentStartInfo(detail, {
-                    fetchDetail: (olderNo, options) =>
-                        fetchVideoDetail(olderNo, { signal: options?.signal || signal, timeoutMs: FETCH_TIMEOUT_MS }),
-                    signal,
-                });
-                return { detail, startInfo };
-            }),
-            getWatchHistorySnapshot().catch(() => null),
-        ])
-            .then(([{ detail, startInfo }, historySnapshot]) => {
-                if (metadataToken !== token || currentVideoNo !== videoNo) return;
+        fetchVideoDetail(videoNo, { signal, timeoutMs: FETCH_TIMEOUT_MS })
+            .then(async (detail) => {
+                if (signal.aborted || metadataToken !== token || currentVideoNo !== videoNo) return;
+                if (!detail) {
+                    metadataState = "unavailable";
+                    scheduleSync();
+                    return;
+                }
                 currentDetail = detail;
+                const initialRevision = historyRevision;
+                const [startInfo, historySnapshot] = await Promise.all([
+                    resolveSegmentStartInfo(detail, {
+                        fetchDetail: (olderNo, options) =>
+                            fetchVideoDetail(olderNo, {
+                                signal: options?.signal || signal,
+                                timeoutMs: FETCH_TIMEOUT_MS,
+                            }),
+                        signal,
+                    }),
+                    getWatchHistorySnapshot(getDetailChannelId(detail)).catch(() => null),
+                ]);
+                if (metadataToken !== token || currentVideoNo !== videoNo) return;
                 currentStartInfo = startInfo;
-                currentHistorySnapshot = historySnapshot;
-                metadataState = detail ? "ready" : "unavailable";
+                if (historyRevision === initialRevision) currentHistorySnapshot = historySnapshot;
+                metadataState = "ready";
                 scheduleSync();
             })
             .catch(() => {
@@ -745,13 +757,26 @@
             return;
         }
 
-        const pin = computeLiveResumePin({
-            videoNo,
-            detail: currentDetail,
-            startInfo: currentStartInfo,
-            rawHistory: currentHistorySnapshot,
-            mediaDurationSeconds: mediaDuration,
-        });
+        // 시간 진행·플레이어 DOM 변경은 도달 여부와 위치만 바꾼다. 일치하는 방송이 없던 경우도 재사용한다.
+        if (
+            pinCalculation?.token !== metadataToken ||
+            pinCalculation.history !== currentHistorySnapshot ||
+            pinCalculation.duration !== mediaDuration
+        ) {
+            pinCalculation = {
+                token: metadataToken,
+                history: currentHistorySnapshot,
+                duration: mediaDuration,
+                pin: computeLiveResumePin({
+                    videoNo,
+                    detail: currentDetail,
+                    startInfo: currentStartInfo,
+                    rawHistory: currentHistorySnapshot,
+                    mediaDurationSeconds: mediaDuration,
+                }),
+            };
+        }
+        const pin = pinCalculation.pin;
         activePin = pin;
         if (!pin) {
             removePinLayer();
@@ -786,22 +811,28 @@
         scheduleSync();
     }
 
+    function refreshWatchHistory() {
+        const revision = ++historyRevision;
+        if (!isVodRoute() || !currentVideoNo || !currentDetail) return;
+        const videoNo = currentVideoNo;
+        const token = metadataToken;
+        getWatchHistorySnapshot(getDetailChannelId(currentDetail))
+            .catch(() => null)
+            .then((snapshot) => {
+                if (revision !== historyRevision || token !== metadataToken || currentVideoNo !== videoNo) return;
+                if (snapshot?.entries && currentHistorySnapshot?.entries === snapshot.entries) return;
+                currentHistorySnapshot = snapshot;
+                pinCalculation = null;
+                scheduleSync();
+            });
+    }
+
     function handleStorageChange(changes, areaName) {
         if (areaName !== "local" || !runtimeInstalled || !isFeatureEnabled()) return;
 
-        if (changes[WATCH_HISTORY_STORAGE_KEY]) {
-            invalidateWatchHistorySnapshot();
-            if (isVodRoute() && currentVideoNo) {
-                const videoNo = currentVideoNo;
-                const token = metadataToken;
-                getWatchHistorySnapshot()
-                    .then((snapshot) => {
-                        if (token !== metadataToken || currentVideoNo !== videoNo) return;
-                        currentHistorySnapshot = snapshot;
-                        scheduleSync();
-                    })
-                    .catch(() => {});
-            }
+        if (watchHistoryStorage.changed(changes)) {
+            invalidateWatchHistorySnapshot(changes);
+            refreshWatchHistory();
         }
 
         if (currentVideoNo) {
@@ -823,12 +854,13 @@
     function installRuntime() {
         if (runtimeInstalled) return;
         runtimeInstalled = true;
+        removeWatchHistoryResume = CheeseSpanner.vodDetailStore.onWatchHistoryResume(refreshWatchHistory);
         lastUrl = location.href;
         if (!removePageChangeDetection) {
             removePageChangeDetection = startPageChangeDetection(handlePageChange);
         }
         if (!removeStorageChangeListener) {
-            removeStorageChangeListener = startStorageChangeListener(handleStorageChange);
+            removeStorageChangeListener = startStorageChangeListener(handleStorageChange, "local");
         }
         if (!domObserver) {
             domObserver = createMutationObserverSync({
@@ -847,6 +879,8 @@
 
     function teardownRuntime() {
         runtimeInstalled = false;
+        removeWatchHistoryResume?.();
+        removeWatchHistoryResume = null;
         currentVideoNo = "";
         resetVideoState();
         detachPlayerTargets();

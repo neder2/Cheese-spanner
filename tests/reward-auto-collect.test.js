@@ -92,7 +92,7 @@ function createJsonResponse(data, { ok = true, status = 200 } = {}) {
     };
 }
 
-function createRewardDom(syncOptions = {}, { fetchImpl, clickDelayMs = 0 } = {}) {
+function createRewardDom(syncOptions = {}, { fetchImpl, clickDelayMs = 0, runtimeId } = {}) {
     const dom = new JSDOM("<!doctype html><html><body></body></html>", {
         url: "https://chzzk.naver.com/live/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         runScripts: "outside-only",
@@ -105,6 +105,7 @@ function createRewardDom(syncOptions = {}, { fetchImpl, clickDelayMs = 0 } = {})
             ...syncOptions,
         },
     });
+    if (runtimeId) dom.window.chrome.runtime.id = runtimeId;
     const nativeSetTimeout = dom.window.setTimeout.bind(dom.window);
     dom.window.setTimeout = (callback, delay = 0, ...args) =>
         nativeSetTimeout(callback, delay === productionClickDelayMs ? clickDelayMs : delay, ...args);
@@ -302,6 +303,72 @@ test("reward auto collect completes the real two-step watch reward flow", async 
     assert.equal(opener.clicks, 1, "the chat reward button should open the power dialog once");
     assert.equal(powerClicks, 1, "the nested 100 파워 button should perform the actual claim once");
     assert.equal(powerButton.getAttribute("data-bcra-clicked"), "1");
+});
+
+test("disconnected reward collection drops a late list, stops polling and ignores subsequent channel changes", async () => {
+    let finishList;
+    let signal;
+    const requests = [];
+    const dom = createRewardDom(
+        {},
+        {
+            runtimeId: "test-extension",
+            fetchImpl: (_url, options) => {
+                requests.push(options.method || "GET");
+                if (options.method === "PUT") return Promise.resolve(createJsonResponse({}));
+                signal = options.signal;
+                return new Promise((resolve) => {
+                    finishList = resolve;
+                });
+            },
+        }
+    );
+    const { window } = dom;
+    const cleared = [];
+    const clear = window.clearInterval.bind(window);
+    window.clearInterval = (id) => {
+        cleared.push(id);
+        clear(id);
+    };
+    await waitForCondition(() => finishList);
+    assert.equal(signal.aborted, false);
+    window.chrome.runtime.id = undefined;
+    finishList(createJsonResponse({ content: { claims: [{ claimType: "FOLLOW", claimId: "example" }] } }));
+    await wait(0);
+    assert.deepEqual(requests, ["GET"]);
+    assert.equal(signal.aborted, true);
+    assert.equal(cleared.length, 1);
+    window.history.pushState({}, "", `/live/${"b".repeat(32)}`);
+    window.dispatchEvent(new window.PopStateEvent("popstate"));
+    window.dispatchEvent(new window.Event("pagehide"));
+    window.dispatchEvent(new window.Event("pageshow"));
+    await wait(30);
+    assert.deepEqual(requests, ["GET"]);
+});
+
+test("disconnected reward collection cancels a pending click and ignores new buttons", async () => {
+    const dom = createRewardDom({}, { runtimeId: "test-extension", clickDelayMs: productionClickDelayMs });
+    const { window } = dom;
+    const scope = createRewardScope(dom);
+    const first = createScreenshotRewardButton(dom);
+    const later = createScreenshotRewardButton(dom, { hours: 2 });
+    const schedule = window.setTimeout.bind(window);
+    const clicks = [];
+    window.setTimeout = (fn, delay, ...args) => {
+        if (delay !== productionClickDelayMs) return schedule(fn, delay, ...args);
+        clicks.push(fn);
+        return 0;
+    };
+    scope.append(first.button);
+    await waitForCondition(() => clicks.length);
+    window.chrome.runtime.id = undefined;
+    clicks[0]();
+    assert.equal(first.clicks, 0);
+    scope.append(later.button);
+    await wait(350);
+    assert.equal(clicks.length, 1);
+    assert.equal(later.clicks, 0);
+    assert.equal(later.button.hasAttribute("data-bcra-clicked"), false);
 });
 
 test("reward auto collect claims non-watch API rewards and leaves WATCH_1_HOUR to the page button", async () => {
@@ -867,6 +934,47 @@ test("ordinary chat nickname buttons never schedule delayed reward scans", async
     await Promise.resolve();
     assert.equal(scans, 1);
     await waitForCondition(() => next.clicks === 1);
+});
+
+test("chat text additions leave existing buttons alone while inserted and hydrated rewards inside a log still work", async () => {
+    const dom = createRewardDom();
+    const scope = createRewardScope(dom);
+    const { document } = dom.window;
+    const log = document.createElement("div");
+    log.setAttribute("role", "log");
+    const control = createScreenshotRewardButton(dom);
+    log.innerHTML = '<button type="button" aria-haspopup="true">프로필</button>'.repeat(30);
+    scope.append(log, control.button);
+    await waitForCondition(() => control.clicks === 1);
+
+    let existingScans = 0,
+        broadScans = 0;
+    const query = log.querySelectorAll.bind(log);
+    log.querySelectorAll = (selector) => {
+        existingScans++;
+        return query(selector);
+    };
+    const row = document.createElement("div");
+    const rowQuery = row.querySelectorAll.bind(row);
+    row.querySelectorAll = (selector) => {
+        if (selector === candidateSelector) broadScans++;
+        return rowQuery(selector);
+    };
+    const notice = createScreenshotRewardButton(dom, { hours: 2 });
+    const late = createScreenshotRewardButton(dom, { hours: 3 });
+    const label = late.button.firstElementChild;
+    const text = label.textContent;
+    label.textContent = "";
+    const menu = createScreenshotRewardButton(dom, { hours: 4 });
+    menu.button.setAttribute("aria-haspopup", "true");
+    row.append(menu.button, notice.button, late.button);
+    log.append("새 메시지", row);
+    await waitForCondition(() => notice.clicks === 1);
+    assert.equal(late.clicks, 0);
+    label.append(text);
+    await waitForCondition(() => late.clicks === 1);
+    assert.deepEqual([notice.clicks, late.clicks, menu.clicks], [1, 1, 0]);
+    assert.deepEqual([existingScans, broadScans], [0, 0]);
 });
 
 test("reward auto collect scans only mutated candidates after the initial aside pass", async () => {

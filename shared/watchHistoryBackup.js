@@ -15,7 +15,7 @@
         recordAliases: 2000,
         sessionDetails: 300,
         retiredSessionCheckpoints: 1000,
-        watchedRanges: 200,
+        watchedRanges: globalThis.CheeseSpanner.utils.watchHistoryStorage.maxSessionRanges,
         titleHistory: 20,
         messagesPerRecord: 500,
         messagesTotal: 3000,

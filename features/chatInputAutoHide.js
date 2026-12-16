@@ -8,6 +8,7 @@
 
     const {
         bindFeatureOptions,
+        createContextLossGuard,
         createMutationObserverSync,
         createThrottledDomSync,
         injectStyleOnce,
@@ -52,6 +53,7 @@
     let routeCleanup = null;
 
     const schedule = createThrottledDomSync(sync, 80);
+    const stopIfContextLost = createContextLossGuard(stop);
 
     function enabled() {
         return options.chatInputAutoHideEnabled === true;
@@ -175,9 +177,13 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
 
     function hasManualWatchRewardNotice() {
         if (options.rewardAutoCollectEnabled === true || !inputArea?.isConnected) return false;
-        for (const button of inputArea.querySelectorAll('button[type="button"]')) {
+        // 이모티콘 선택창의 버튼마다 조상을 훑지 않는다. 수령 알림에 필요한
+        // 아이콘부터 찾고 버튼 구조·문구·비활성·표시 조건을 모두 다시 확인한다.
+        for (const icon of inputArea.querySelectorAll('button[type="button"] > svg[class*="icon_power_"]')) {
+            const button = icon.parentElement;
+            if (!isWatchRewardNoticeButton(button)) continue;
             if (button.closest('[disabled], [aria-disabled="true"], [inert]')) continue;
-            if (isWatchRewardNoticeButton(button) && isVisibleWithin(button, inputArea)) return true;
+            if (isVisibleWithin(button, inputArea)) return true;
         }
         return false;
     }
@@ -219,6 +225,7 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
     }
 
     function syncOpenState({ immediate = false } = {}) {
+        if (stopIfContextLost()) return;
         if (shouldStayOpen()) {
             clearCloseTimer();
             applyOpenAttribute(true);
@@ -232,6 +239,7 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
         if (closeTimer || !aside?.hasAttribute(OPEN_ATTR)) return;
         closeTimer = setTimeout(() => {
             closeTimer = 0;
+            if (stopIfContextLost()) return;
             applyOpenAttribute(shouldStayOpen());
         }, CLOSE_DELAY_MS);
     }
@@ -416,7 +424,7 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
     }
 
     function sync() {
-        if (!active) return;
+        if (!active || stopIfContextLost()) return;
         const nextAside = document.querySelector(ASIDE_SELECTOR);
         const nextInput = nextAside ? findInputArea(nextAside) : null;
         if (!nextAside || !nextInput) {
@@ -438,6 +446,7 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
     }
 
     function relevantMutations(rows) {
+        if (stopIfContextLost()) return false;
         if (sensor && sensor.parentElement !== aside) return true;
         return rows.some((row) => {
             if (row.type === "attributes") return row.target === aside || row.target.matches(ASIDE_SELECTOR);
@@ -466,7 +475,7 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
     }
 
     function start() {
-        if (!ready || !enabled() || active || hidden || disposed) return;
+        if (!ready || !enabled() || active || hidden || disposed || stopIfContextLost()) return;
         active = true;
         styles();
         discovery = createMutationObserverSync({
@@ -492,12 +501,12 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
         document.getElementById(STYLE_ID)?.remove();
     }
 
-    root.chatInputAutoHide = {
-        stop() {
-            disposed = true;
-            stopUI();
-        },
-    };
+    function stop() {
+        disposed = true;
+        stopUI();
+    }
+
+    root.chatInputAutoHide = { stop };
     window.addEventListener("pagehide", () => {
         hidden = true;
         stopUI();

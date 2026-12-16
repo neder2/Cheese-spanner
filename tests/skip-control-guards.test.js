@@ -154,6 +154,26 @@ function wheelOn(dom, target, init) {
     return dispatchTrusted(target, new dom.window.WheelEvent("wheel", { bubbles: true, cancelable: true, ...init }));
 }
 
+test("an old live document releases seek keys, pending restores and controls on extension loss", async (t) => {
+    const f = await openSkipPage(t, {
+        path: "/live/test-channel",
+        sync: { skipKeyboardEnabled: true, skipLivePauseResumeEnabled: true, skipLivePillEnabled: true },
+    });
+    const pill = await waitForSkipPill(f.document);
+    assert.ok(f.document.getElementById("cheese-spanner-live-fast-forward"));
+    f.state.paused = true;
+    f.fire("pause");
+    const clear = t.mock.method(f.dom.window, "clearInterval");
+    delete f.chrome.runtime.id;
+    f.document.body.append(f.document.createElement("section"));
+    await Promise.resolve();
+    assert.equal(pill.isConnected, false);
+    assert.equal(f.document.getElementById("cheese-spanner-live-fast-forward"), null);
+    assert.ok(clear.mock.callCount() > 0);
+    assert.equal(f.keydown(f.document.body, "ArrowLeft").defaultPrevented, false);
+    assert.deepEqual(f.state.writes, []);
+});
+
 test("live skip ignores unrelated buttons and settings but repairs replaced controls without repeated ready writes", async (t) => {
     const { document, chrome, dom } = await openSkipPage(t, {
         path: "/live/test-channel",

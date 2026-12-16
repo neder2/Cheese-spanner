@@ -2,7 +2,7 @@
  * background.js — MV3 service worker. 옵션 정규화, 컴프레서 기본·탭별 선택과 시청 기록 단일 writer를 담당한다.
  *
  * 하는 일: onInstalled에서 chrome.storage.sync 옵션을 스키마 기준으로 정규화한다. runtime 메시지로 받은
- *   시청 기록 mutation은 발신자·스키마를 검증한 뒤 Promise 큐에서 최신 local 값을 읽어 순차 반영한다.
+ *   시청 기록 mutation은 발신자·스키마를 검증한 뒤 Promise 큐에서 방송별로 순차 반영한다.
  *   폐기한 설정·알림과 1.3.7 방식 변경 안내의 저장값을 정리한다.
  *   컴프레서 기본 선택은 계속 보관하고, 탭별 스냅샷은 탭 종료·브라우저 시작 시 정리한다.
  *   방송 시작 알림·자동 열기는 shared/liveStartMonitor.js의 독립 큐와 alarm으로 처리한다.
@@ -29,6 +29,9 @@ importScripts(
     "shared/watchHistoryBackup.js",
     "shared/watchHistoryBackupMerge.js",
     "shared/watchHistoryBackupController.js",
+    "shared/vodLiveResumeModel.js",
+    "features/monthlyBroadcastTime/model.js",
+    "shared/watchHistoryDatabase.js",
     "shared/adVideoRegistration.js"
 );
 importScripts("shared/liveStart.js", "shared/liveStartMonitor.js");
@@ -48,8 +51,24 @@ const {
     MESSAGE_VERSION: WATCH_HISTORY_MESSAGE_VERSION,
     STORAGE_KEY: WATCH_HISTORY_STORAGE_KEY,
     applyMutation: applyWatchHistoryMutation,
+    applySessionUpdate,
+    getSessionStoragePlan,
+    prepareWatchHistoryBase,
     normalizeMutationEnvelope: normalizeWatchHistoryMutationEnvelope,
+    normalizeStoredHistory,
 } = globalThis.CheeseSpannerWatchHistoryStore;
+const { startStorageChangeListener, watchHistoryStorage } = globalThis.CheeseSpanner.utils;
+const WATCH_HISTORY_EAGER_MIGRATION_BYTES = 1024;
+const { recentKey: WATCH_RECENT_KEY } = watchHistoryStorage;
+const watchHistoryDatabase = globalThis.indexedDB
+    ? globalThis.CheeseSpannerWatchHistoryDatabase.create({
+          factory: globalThis.indexedDB,
+          getLocal: storageLocalGet,
+          setLocal: storageLocalSet,
+          projectCalendar: globalThis.CheeseSpanner.monthlyBroadcastModel.normalizeWatchHistory,
+      })
+    : null;
+let watchHistoryBase = null;
 let watchHistoryMutationQueue = Promise.resolve();
 const COMPRESSOR_STATE_MESSAGE = "cheese-spanner:audio-compressor-state";
 const COMPRESSOR_TABS_KEY = "betterchzzk:audio-compressor-tabs";
@@ -120,10 +139,14 @@ function clearLegacyUpdateNotice() {
     }
 }
 
-chrome.storage.onChanged?.addListener((changes, area) => {
+// 탭과 같은 영역 이벤트를 쓴다. 큰 원본을 처음 교체할 때 전역 이벤트까지 받지 않는다.
+startStorageChangeListener((changes) => {
+    if (changes[WATCH_HISTORY_STORAGE_KEY]) watchHistoryBase = null;
+}, "local");
+startStorageChangeListener((changes, area) => {
     void updateGuide.onOptionsChanged(changes, area);
-    if (area === "sync" && Object.hasOwn(changes, "adVideoEnabled")) reconcileAdVideoRegistration();
-});
+    if (Object.hasOwn(changes, "adVideoEnabled")) reconcileAdVideoRegistration();
+}, "sync");
 clearLegacyUpdateNotice();
 reconcileAdVideoRegistration();
 chrome.runtime.onStartup?.addListener(reconcileAdVideoRegistration);
@@ -355,12 +378,72 @@ function enqueueWatchHistoryTask(work) {
     return task;
 }
 
+async function readWatchHistory() {
+    if (watchHistoryDatabase) return watchHistoryDatabase.read();
+    const data = await storageLocalGet(watchHistoryStorage.keys);
+    return watchHistoryStorage.combine(data[WATCH_HISTORY_STORAGE_KEY], data[WATCH_RECENT_KEY]);
+}
+
+// IndexedDB API 자체가 없는 환경에서만 이전 형식을 유지한다. 이관·열기 실패를 우회하지 않는다.
+function writeWatchHistory(history, recent = null) {
+    if (watchHistoryDatabase) return watchHistoryDatabase.replace(history);
+    watchHistoryBase = null;
+    return storageLocalSet({ [WATCH_HISTORY_STORAGE_KEY]: history, [WATCH_RECENT_KEY]: recent });
+}
+
+async function readSessionHistory() {
+    // 직렬 큐 안에서 불변인 큰 원본만 재사용한다. 최근 값은 매번 다시 읽고 워커 재시작,
+    // 저장소 초기화 또는 세대 교체 뒤에는 두 키를 한 번에 읽는다.
+    let base = watchHistoryBase;
+    let recent;
+    if (base) recent = (await storageLocalGet(WATCH_RECENT_KEY))[WATCH_RECENT_KEY];
+    if (!base || base !== watchHistoryBase || recent?.baseUpdatedAt !== base.updatedAt) {
+        const data = await storageLocalGet(watchHistoryStorage.keys);
+        base = data[WATCH_HISTORY_STORAGE_KEY];
+        recent = data[WATCH_RECENT_KEY];
+        watchHistoryBase = prepareWatchHistoryBase(base);
+        if (!watchHistoryBase) return { history: watchHistoryStorage.combine(base, recent) };
+        base = watchHistoryBase;
+    }
+    const history = watchHistoryStorage.combine(base, recent);
+    if (history === base) return { history, base };
+    const entries = normalizeStoredHistory(recent).entries;
+    Object.assign(history.entries, entries);
+    return { history, base, entries };
+}
+
+async function saveSessionHistory(state, outcome) {
+    let plan = getSessionStoragePlan(state, outcome);
+    if (!plan.base) {
+        try {
+            await storageLocalSet({ [WATCH_RECENT_KEY]: plan.recent });
+            return;
+        } catch (error) {
+            if (!/quota/i.test(error?.message)) throw error;
+            // 원본과 겹친 방송을 작은 키로 옮겨 다음 저장에도 중복 용량을 요구하지 않는다.
+            plan = getSessionStoragePlan(state, outcome, { compact: true });
+        }
+    }
+    try {
+        await writeWatchHistory(plan.base, plan.recent);
+    } catch (error) {
+        if (!plan.recent || !/quota/i.test(error?.message)) throw error;
+        // 분리 표시조차 들어가지 않는 경우에도 전체 기록 한 벌이 들어가면 보존한다.
+        await writeWatchHistory(outcome.history);
+    }
+}
+
 function enqueueWatchHistoryMutation(operation) {
     return enqueueWatchHistoryTask(async () => {
-        const data = await storageLocalGet(WATCH_HISTORY_STORAGE_KEY);
-        const outcome = applyWatchHistoryMutation(data[WATCH_HISTORY_STORAGE_KEY], operation);
+        if (watchHistoryDatabase) return watchHistoryDatabase.mutate(operation);
+        const session = operation.kind === "upsertSessionSnapshot" || operation.kind === "appendActivities";
+        const state = session ? await readSessionHistory() : { history: await readWatchHistory() };
+        const outcome = state.base
+            ? applySessionUpdate(state.history, operation)
+            : applyWatchHistoryMutation(state.history, operation);
         if (outcome.changed) {
-            await storageLocalSet({ [WATCH_HISTORY_STORAGE_KEY]: outcome.history });
+            if (state.base) await saveSessionHistory(state, outcome);
+            else await writeWatchHistory(outcome.history);
         }
         return outcome.result;
     });
@@ -369,21 +452,54 @@ function enqueueWatchHistoryMutation(operation) {
 const watchHistoryBackup = globalThis.CheeseSpannerWatchHistoryBackupController.createController({
     runtime: chrome.runtime,
     enqueue: enqueueWatchHistoryTask,
-    readHistory: async () => (await storageLocalGet(WATCH_HISTORY_STORAGE_KEY))[WATCH_HISTORY_STORAGE_KEY],
-    writeHistory: (history) => storageLocalSet({ [WATCH_HISTORY_STORAGE_KEY]: history }),
-    maxStorageBytes: chrome.storage.local.QUOTA_BYTES,
+    readHistory: readWatchHistory,
+    writeHistory: writeWatchHistory,
+    maxStorageBytes: watchHistoryDatabase ? undefined : chrome.storage.local.QUOTA_BYTES,
+    extendedRangeBudget: watchHistoryDatabase ? watchHistoryStorage.extendedRangeBudget : 0,
     // The quota is shared with every other local value; the controller only measures it.
-    storageArea: chrome.storage.local,
+    storageArea: watchHistoryDatabase ? undefined : chrome.storage.local,
     storageKey: WATCH_HISTORY_STORAGE_KEY,
+    recentKey: WATCH_RECENT_KEY,
 });
 
 globalThis.CheeseSpannerDonationHistoryImport.install({
     chrome,
-    readHistory: async () => (await storageLocalGet(WATCH_HISTORY_STORAGE_KEY))[WATCH_HISTORY_STORAGE_KEY],
+    readHistory: () =>
+        enqueueWatchHistoryTask(watchHistoryDatabase ? watchHistoryDatabase.readDonations : readWatchHistory),
     writeHistory: enqueueWatchHistoryMutation,
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+    if (message?.type === watchHistoryStorage.readType) {
+        const page = globalThis.CheeseSpannerWatchHistoryBackupController.trustedPage(sender, chrome.runtime);
+        const content = CheeseSpannerSettings.isChzzkTopFrameSender(sender, chrome.runtime.id, {
+            allowIncognito: true,
+        });
+        const ranking = content && message.view === "ranking";
+        const channel = content && typeof message.channelId === "string" && /^[0-9a-f]{32}$/i.test(message.channelId);
+        const vod = channel && message.view === "vod";
+        if (
+            !watchHistoryDatabase ||
+            (!page && !content) ||
+            message.version !== 1 ||
+            !Number.isSafeInteger(message.since) ||
+            message.since < 0 ||
+            (Object.hasOwn(message, "view") && !ranking && !vod) ||
+            (Object.hasOwn(message, "channelId") && (!channel || ranking)) ||
+            Object.keys(message).some((key) => !["type", "version", "since", "view", "channelId"].includes(key))
+        ) {
+            sendResponse({ ok: false });
+            return false;
+        }
+        const scope = page ? "page" : ranking ? "ranking" : vod ? "vod" : channel ? "calendar" : "content";
+        enqueueWatchHistoryTask(() =>
+            watchHistoryDatabase.read({ since: message.since, scope, channelId: message.channelId })
+        ).then(
+            (history) => sendResponse({ ok: true, history }),
+            () => sendResponse({ ok: false })
+        );
+        return true;
+    }
     if (message?.type === globalThis.CheeseSpannerLiveMultiviewPreset.TYPE) {
         liveMultiviewPreset.handle(message, sender).then(sendResponse);
         return true;
@@ -482,7 +598,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
 });
 
+function initializeWatchHistory() {
+    if (!watchHistoryDatabase) return;
+    void enqueueWatchHistoryTask(() => watchHistoryDatabase.initialize()).catch(() => {
+        console.warn("[Cheese Spanner] 시청 기록 이관을 다음 접근 시 다시 시도합니다.");
+    });
+}
+
+// 이관 도중 꺼진 프로필은 탭들이 저장소를 구독하기 전에 원본 교체를 다시 시도한다.
+// 신규 설치나 이미 전환된 프로필에서는 기록을 열지 않는다. 작은 원본은 첫 조회에서 처리해도 된다.
+function resumeLargeWatchHistoryMigration() {
+    if (!watchHistoryDatabase) return;
+    chrome.storage.local.getBytesInUse?.(watchHistoryStorage.keys, (bytes) => {
+        if (!getStorageLastError() && bytes > WATCH_HISTORY_EAGER_MIGRATION_BYTES) initializeWatchHistory();
+    });
+}
+
+chrome.runtime.onStartup?.addListener(resumeLargeWatchHistoryMigration);
 chrome.runtime.onInstalled.addListener((details) => {
+    if (details?.reason === "update") initializeWatchHistory();
+    else if (details?.reason === "install") resumeLargeWatchHistoryMigration();
     void updateGuide.onInstalled(details);
     reconcileAdVideoRegistration();
     clearLegacyUpdateNotice();

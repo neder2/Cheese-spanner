@@ -447,13 +447,14 @@
             return;
         if (activePress && activePress.mode !== "cancelled") return;
 
+        const target = event.composedPath()[0] || event.target;
+        if (!(target instanceof Element) || (!(target instanceof HTMLVideoElement) && !target.querySelector("video")))
+            return;
         const video = getMainVideoElement();
         if (!(video instanceof HTMLVideoElement) || !video.isConnected) return;
         const player = getPlayerRoot(video);
-        const target = event.composedPath()[0] || event.target;
         // Only the main video or a wrapper containing it can begin a hold; controls and overlays yield.
         if (
-            !(target instanceof Element) ||
             !player?.contains(target) ||
             (target !== video && !target.contains(video)) ||
             target.closest("[role='menu'], [role='dialog'], [role='separator'], [draggable='true']")

@@ -42,6 +42,7 @@
         const players = new Map();
         const ownerDocument = document;
         let active = false,
+            removeStorageListener = null,
             routeId = null,
             native = null,
             oldMedia = null;
@@ -789,7 +790,7 @@
         }
         function reconcile(mainId, node) {
             if (!active) {
-                chrome.storage?.onChanged?.addListener(storageChanged);
+                removeStorageListener = root.utils.startStorageChangeListener(storageChanged, "local");
                 ownerDocument.addEventListener("visibilitychange", onVisibilityChange);
             }
             active = true;
@@ -808,7 +809,8 @@
         function clear(clearMediaGuard) {
             clearSolo();
             active = false;
-            chrome.storage?.onChanged?.removeListener(storageChanged);
+            removeStorageListener?.();
+            removeStorageListener = null;
             ownerDocument.removeEventListener("visibilitychange", onVisibilityChange);
             for (const player of [...players.values()]) dispose(player);
             native = null;

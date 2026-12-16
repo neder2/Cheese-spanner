@@ -244,6 +244,82 @@ function waitForCondition(predicate, { timeoutMs = 1600, intervalMs = 20 } = {})
     });
 }
 
+test("a disconnected chat stops asking for timestamps and cleans up existing markers across a list replacement", async (t) => {
+    const message = { chatId: "first", nickname: "시청자", text: "안녕하세요", messageTime: serverTime(17, 52) };
+    const dom = createPageDom([message]);
+    t.after(() => closePageDom(dom));
+    installMutableClock(dom);
+    const { document, chrome } = dom.window;
+    chrome.runtime.id = "cheese-spanner";
+    let requests = 0;
+    document.addEventListener("cheese-spanner:chat-timestamp-source-request", () => requests++, true);
+    loadChatTimestamp(dom);
+    assert.equal(document.querySelector("[data-bcmt-time]")?.dataset.bcmtTime, "17:52");
+    const log = document.querySelector('[role="log"]');
+    const wrapper = log.firstElementChild;
+    wrapper.append(createChatRow(dom, { ...message, chatId: "second" }));
+    await waitForCondition(() => wrapper.querySelectorAll("[data-bcmt-time]").length === 2);
+    const active = requests;
+    assert.ok(active >= 2);
+    delete chrome.runtime.id;
+    wrapper.append(createChatRow(dom, { ...message, chatId: "third" }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(requests, active);
+    assert.equal(wrapper.querySelector("[data-bcmt-time], [data-bcmt-source-time]"), null);
+    assert.equal(document.getElementById("cheese-spanner-chat-timestamp-style"), null);
+    chrome.runtime.id = "cheese-spanner";
+    const fresh = log.cloneNode(false);
+    fresh.append(createChatRow(dom, { ...message, chatId: "fourth" }));
+    log.replaceWith(fresh);
+    dom.window.dispatchEvent(new dom.window.Event("cheese-spanner:chat-timestamp-page-ready"));
+    dom.window.dispatchEvent(new dom.window.Event("popstate"));
+    await new Promise((resolve) => setTimeout(resolve, 170));
+    assert.equal(requests, active);
+    assert.equal(fresh.querySelector("[data-bcmt-time], [data-bcmt-source-time]"), null);
+});
+
+test("hidden timestamps wait for the current log except when live collection needs the original time", async (t) => {
+    const msg = { chatId: "one", nickname: "사용자", text: "메시지", messageTime: serverTime(10, 15) };
+    const dom = createPageDom([msg]);
+    t.after(() => closePageDom(dom));
+    installMutableClock(dom);
+    const { document, chrome } = dom.window;
+    let requests = 0;
+    document.addEventListener("cheese-spanner:chat-timestamp-source-request", () => requests++, true);
+    const hide = (value) => {
+        Object.defineProperty(document, "hidden", { value, configurable: true });
+        document.dispatchEvent(new dom.window.Event("visibilitychange"));
+    };
+    hide(true);
+    loadChatTimestamp(dom);
+    const log = document.querySelector('[role="log"]');
+    const current = log.cloneNode(false);
+    current.append(createChatRow(dom, { ...msg, chatId: "two", messageTime: serverTime(11, 20) }));
+    log.replaceWith(current);
+    dom.window.dispatchEvent(new dom.window.Event("cheese-spanner:chat-timestamp-page-ready"));
+    await Promise.resolve();
+    assert.equal(requests, 0);
+    hide(false);
+    assert.equal(requests, 1);
+    assert.equal(current.querySelector("[data-bcmt-time]").dataset.bcmtTime, "11:20");
+    hide(true);
+    current.replaceChildren(createChatRow(dom, msg));
+    await Promise.resolve();
+    assert.equal(requests, 1);
+    chrome.testState.setSync({ chatToolsModeratorBoxEnabled: true });
+    assert.equal(requests, 2);
+    current.append(createChatRow(dom, { ...msg, chatId: "three" }));
+    await Promise.resolve();
+    assert.equal(requests, 3);
+    hide(false);
+    assert.equal(requests, 3);
+    hide(true);
+    chrome.testState.setSync({ chatToolsModeratorBoxEnabled: false, chatTimestampEnabled: false });
+    hide(false);
+    assert.equal(requests, 3);
+    assert.equal(current.querySelector("[data-bcmt-time]"), null);
+});
+
 test("existing server-loaded chats use their original time and timestamp CSS has no brackets", () => {
     const messageTime = serverTime(17, 52, 30);
     const dom = createPageDom([{ chatId: "first", nickname: "시청자", text: "안녕하세요", messageTime }]);
