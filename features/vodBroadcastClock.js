@@ -495,11 +495,12 @@
         }
 
         if (!best || best.score < 180) return null;
+        const replayTitle = getVideoDetailTitle(detail);
+        const channelName = best.entry.channelName || getVideoDetailChannelName(detail);
         return {
             entryId: best.entry.id,
-            channelName: best.entry.channelName,
-            replayTitle: getVideoDetailTitle(detail),
-            titleRows: best.entry.titleHistory,
+            replayTitle,
+            titleRows: getPreviousTitleRows(best.entry.titleHistory, replayTitle, channelName),
         };
     }
 
@@ -514,14 +515,16 @@
 
         // Split links and the segment start come from the same metadata load as detail.
         const context = { linkedVideoNos: currentLinkedVideoNos, segmentStartMs: currentStartMs };
-        const cacheKey = [
+        const cacheKey = JSON.stringify([
             videoNo,
             getVideoDetailChannelId(detail),
+            getVideoDetailChannelName(detail),
+            getVideoDetailTitle(detail),
             getVideoDetailLiveId(detail),
             pickStartDateText(detail),
-            context.linkedVideoNos.join(","),
+            context.linkedVideoNos,
             context.segmentStartMs,
-        ].join(":");
+        ]);
         getWatchHistorySnapshot(detail)
             .then((historySnapshot) => {
                 if (metadataToken !== token || historyInfoToken !== historyToken || currentVideoNo !== videoNo) {
@@ -1181,11 +1184,15 @@
         return firstText || lastText || "기록 시각 없음";
     }
 
-    function getDistinctTitleRows(rows) {
+    function getPreviousTitleRows(rows, replayTitle, channelName) {
+        const currentTitleNorm = normalizeForMatch(replayTitle);
         const byTitle = new Map();
         for (const row of rows) {
             const key = normalizeForMatch(row.title);
-            if (!key) continue;
+            if (!key || key === currentTitleNorm) continue;
+            // 접두사는 현재 제목과 비교할 때만 제거한다. 서로 다른 과거 원문과 시각은 유지한다.
+            if (currentTitleNorm && normalizeForMatch(cleanEntryTitle(row.title, channelName)) === currentTitleNorm)
+                continue;
             const existing = byTitle.get(key);
             if (existing) {
                 existing.firstSeenAt = Math.min(existing.firstSeenAt, row.firstSeenAt);
@@ -1194,19 +1201,10 @@
                 byTitle.set(key, { ...row });
             }
         }
+        if (!currentTitleNorm && byTitle.size < 2) return [];
         return Array.from(byTitle.values()).sort(
             (a, b) => a.firstSeenAt - b.firstSeenAt || a.lastSeenAt - b.lastSeenAt
         );
-    }
-
-    function getPreviousTitleRows() {
-        const rows = getDistinctTitleRows(currentHistoryInfo?.titleRows || []);
-        if (!rows.length) return [];
-
-        const currentTitleNorm = normalizeForMatch(currentHistoryInfo?.replayTitle);
-        if (!currentTitleNorm) return rows.length > 1 ? rows : [];
-
-        return rows.filter((row) => normalizeForMatch(row.title) !== currentTitleNorm);
     }
 
     function getElementTitleText(el) {
@@ -1532,7 +1530,7 @@
     }
 
     function syncTitleHistoryExpander(video) {
-        const rows = getPreviousTitleRows();
+        const rows = currentHistoryInfo?.titleRows || [];
         if (!rows.length) {
             titleHistoryExpanded = false;
             removeTitleHistoryExpander();

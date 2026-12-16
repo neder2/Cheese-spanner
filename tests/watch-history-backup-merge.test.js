@@ -134,6 +134,99 @@ test("imports preserve donation bodies, counts, owner and months while merging o
     assert.deepEqual(plain(current), before);
 });
 
+function retireSession(entry) {
+    const row = entry.sessionDetails.pop();
+    const checkpoint = { ...row, checkpointedAt: NOW };
+    entry.retiredSessionCheckpoints = [checkpoint];
+    return checkpoint;
+}
+
+test("a chat import preserves legacy checkpoint ranges locally, including their storage cost", () => {
+    const { store, backup, merger } = load();
+    const current = store.applyMutation({}, snapshot(), NOW).history;
+    const checkpoint = retireSession(current.entries["live:100"]);
+    const before = plain(current);
+    const file = plain(createFile(backup, current));
+    assert.equal(Object.hasOwn(file.records[0].watch.retiredSessionCheckpoints[0], "watchedRanges"), false);
+    const { id, at, text } = chat(1);
+    file.records[0].chat.messages.push({ id, at, text });
+    file.records[0].chat.dailyCounts[DAY] = 1;
+    const options = { now: NOW, prepareHistory: store.normalizeStoredHistory };
+    const merged = merger.mergeBackup(current, file, options);
+    const saved = merged.history.entries["live:100"];
+    assert.equal(merged.summary.updated, 1);
+    assert.equal(saved.activities[0].id, id);
+    assert.deepEqual(plain(saved.retiredSessionCheckpoints), [plain(checkpoint)]);
+    assert.deepEqual(plain(current), before);
+    assert.deepEqual(plain(createFile(backup, merged.history)), file);
+    assert.equal(merger.mergeBackup(merged.history, file, options).changed, false);
+    const bytes = Buffer.byteLength(JSON.stringify(merged.history));
+    assert.throws(() => merger.mergeBackup(current, file, { ...options, maxStorageBytes: bytes - 1 }), {
+        code: "LIMIT_EXCEEDED",
+    });
+});
+
+test("legacy checkpoint ranges follow the correct session through alias consolidation", () => {
+    const { store, backup, merger } = load();
+    const source = "channel:channel-a:provisional:old";
+    const current = store.applyMutation({}, snapshot(), NOW).history;
+    const live = retireSession(current.entries["live:100"]);
+    const file = plain(createFile(backup, current));
+    file.recordAliases = [{ sourceRecordId: source, targetRecordId: "live:100", migratedAt: NOW }];
+    current.entries[source] = store.applyMutation(
+        {},
+        snapshot({ id: source, sessionId: "old", seconds: 25 }),
+        NOW
+    ).history.entries[source];
+    const old = retireSession(current.entries[source]);
+    const merged = merger.mergeBackup(current, file, { now: NOW });
+    assert.equal(merged.summary.updated, 1);
+    assert.equal(merged.history.entries[source], undefined);
+    const rows = merged.history.entries["live:100"].retiredSessionCheckpoints;
+    for (const original of [old, live]) {
+        assert.deepEqual(plain(rows.find((row) => row.id === original.id)), plain(original));
+    }
+});
+
+test("a promoted legacy checkpoint keeps matching ranges and rejects contradictory ones", () => {
+    const { store, backup, merger } = load();
+    const current = store.applyMutation({}, snapshot(), NOW).history;
+    const checkpoint = retireSession(current.entries["live:100"]);
+    const file = plain(createFile(backup, store.applyMutation({}, snapshot(), NOW).history));
+    const detail = file.records[0].watch.sessionDetails[0];
+    detail.watchedRanges = [];
+    const merged = merger.mergeBackup(current, file, { now: NOW });
+    const saved = merged.history.entries["live:100"];
+    assert.deepEqual(plain(saved.sessionDetails[0].watchedRanges), plain(checkpoint.watchedRanges));
+    assert.equal(saved.retiredSessionCheckpoints.length, 0);
+    file.records[0].lastWatchedAt = detail.leftAt = NOW;
+    detail.watchedRanges = [{ startAt: ENTERED + 60000, endAt: NOW }];
+    const conflict = merger.mergeBackup(current, file, { now: NOW });
+    assert.equal(conflict.items[0].reason, "identity-conflict");
+    assert.deepEqual(plain(conflict.history), plain(current));
+});
+
+test("a late deletion preserves only the surviving legacy checkpoint ranges, outside the backup scope", () => {
+    const { store, backup, merger } = load();
+    const cutoff = ENTERED + 5000;
+    const old = store.applyMutation({}, snapshot(), NOW).history;
+    retireSession(old.entries["live:100"]);
+    const file = createFile(backup, old);
+    const restored = merger.mergeBackup({ clearedAt: cutoff }, file, { now: NOW + 1 });
+    const later = snapshot({ sessionId: "later", enteredAt: cutoff + 1000 });
+    const retained = store.applyMutation({}, later, NOW).history.entries["live:100"];
+    const surviving = retireSession(retained);
+    const original = store.applyMutation(old, later, NOW).history.entries["live:100"];
+    original.sessionDetails = [];
+    original.retiredSessionCheckpoints.push(surviving);
+    original.backupRestore = restored.history.entries["live:100"].backupRestore;
+    const result = merger.restoreAfterBarrier(original, retained, cutoff);
+    const rows = new Map(result.retiredSessionCheckpoints.map((row) => [row.id, row]));
+    assert.deepEqual(plain(rows.get("later")), plain(surviving));
+    assert.equal(Object.hasOwn(rows.get("session-a"), "watchedRanges"), false);
+    assert.doesNotMatch(JSON.stringify(result.backupRestore), /watchedRanges/);
+});
+
 test("confirmed restore preserves deletion barriers and survives late snapshots and migrations until a new explicit deletion", () => {
     const { store, backup, merger } = load();
     const sourceId = "channel:channel-a:provisional:s";

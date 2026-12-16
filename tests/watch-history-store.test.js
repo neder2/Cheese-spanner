@@ -1819,3 +1819,22 @@ test("writer bounds optional metadata and scopes record migration to an observed
     assert.ok(mismatched.history.entries[sourceRecordId]);
     assert.equal(mismatched.history.entries["live:100"].channelId, "channel-a");
 });
+
+test("long input is clipped to session bounds before limiting each union component", () => {
+    const { context } = loadStore();
+    const { normalizeSessionWatchRanges, mergeWatchRanges } = context.CheeseSpanner.utils;
+    const day = 86400000;
+    const t = Date.parse("2022-01-01T00:00:00Z");
+    const span = (start, end) => ({ startAt: t + start * day, endAt: t + end * day });
+    const normalize = (start, end, ...watchedRanges) =>
+        structuredClone(
+            normalizeSessionWatchRanges({ enteredAt: t + start * day, leftAt: t + end * day, watchedRanges })
+        );
+    assert.deepEqual(normalize(50, 55, span(0, 400)), [span(50, 55)]);
+    assert.deepEqual(normalize(0, 400, span(0, 400)), []);
+    const source = [span(350, 400), span(0, 366), span(355, 397), span(367, 385), span(370, 400)];
+    const bounded = normalize(0, 400, ...source);
+    assert.deepEqual(bounded, [span(0, 366), span(366, 400)]);
+    assert.deepEqual(normalize(0, 400, ...bounded), bounded);
+    assert.deepEqual(structuredClone(mergeWatchRanges(bounded)), [span(0, 400)]);
+});

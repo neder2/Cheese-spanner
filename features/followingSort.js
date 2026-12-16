@@ -431,7 +431,7 @@
                 return nativeSampledAt;
             },
             score(id) {
-                if (mode === "watched") return watchSeconds.get(id) || 0;
+                if (mode === "watched") return watchSeconds.get(watchHistoryStorage.channelKey(id)) || 0;
                 const value = dates[id];
                 return Number.isSafeInteger(value) && value > 0 ? value : 0;
             },

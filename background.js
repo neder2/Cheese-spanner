@@ -52,6 +52,7 @@ const {
     STORAGE_KEY: WATCH_HISTORY_STORAGE_KEY,
     applyMutation: applyWatchHistoryMutation,
     applySessionUpdate,
+    combineStoredHistory,
     getSessionStoragePlan,
     prepareWatchHistoryBase,
     normalizeMutationEnvelope: normalizeWatchHistoryMutationEnvelope,
@@ -65,6 +66,8 @@ const watchHistoryDatabase = globalThis.indexedDB
           factory: globalThis.indexedDB,
           getLocal: storageLocalGet,
           setLocal: storageLocalSet,
+          watchLocal: (listener) =>
+              chrome.storage.local.onChanged ? startStorageChangeListener(listener, "local") : null,
           projectCalendar: globalThis.CheeseSpanner.monthlyBroadcastModel.normalizeWatchHistory,
       })
     : null;
@@ -383,7 +386,7 @@ function enqueueWatchHistoryTask(work) {
 async function readWatchHistory() {
     if (watchHistoryDatabase) return watchHistoryDatabase.read();
     const data = await storageLocalGet(watchHistoryStorage.keys);
-    return watchHistoryStorage.combine(data[WATCH_HISTORY_STORAGE_KEY], data[WATCH_RECENT_KEY]);
+    return combineStoredHistory(data[WATCH_HISTORY_STORAGE_KEY], data[WATCH_RECENT_KEY]);
 }
 
 // IndexedDB API 자체가 없는 환경에서만 이전 형식을 유지한다. 이관·열기 실패를 우회하지 않는다.
@@ -404,10 +407,10 @@ async function readSessionHistory() {
         base = data[WATCH_HISTORY_STORAGE_KEY];
         recent = data[WATCH_RECENT_KEY];
         watchHistoryBase = prepareWatchHistoryBase(base);
-        if (!watchHistoryBase) return { history: watchHistoryStorage.combine(base, recent) };
+        if (!watchHistoryBase) return { history: combineStoredHistory(base, recent) };
         base = watchHistoryBase;
     }
-    const history = watchHistoryStorage.combine(base, recent);
+    const history = combineStoredHistory(base, recent);
     if (history === base) return { history, base };
     const entries = normalizeStoredHistory(recent).entries;
     Object.assign(history.entries, entries);

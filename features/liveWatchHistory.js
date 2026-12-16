@@ -29,7 +29,7 @@
     const LIVE_CONFIRMATION_STALE_MS = METADATA_REFRESH_MS * 1.5;
     const FETCH_TIMEOUT_MS = 10000;
     const MAX_TICK_SECONDS = 10;
-    const { maxSnapshotRanges, maxSessionRanges } = CheeseSpanner.utils.watchHistoryStorage;
+    const { maxSnapshotRanges, maxSessionRanges, channelKey } = CheeseSpanner.utils.watchHistoryStorage;
     const MAX_EARLIER_RANGES = maxSessionRanges - maxSnapshotRanges;
 
     const {
@@ -55,6 +55,7 @@
     } = CheeseSpanner.utils;
 
     let trackingStopped = false;
+    let inPageCache = false;
     // 설정을 읽기 전에는 기록 허용 여부와 최소 시청 시간을 알 수 없다.
     let featureOptions = null;
     let lastPath = location.pathname;
@@ -83,7 +84,14 @@
         if (current.seenActivityIds.size > 1000)
             current.seenActivityIds.delete(current.seenActivityIds.values().next().value);
         // 종료·미확인 응답 뒤의 활동은 버린다. 본 ID는 남겨 방송 재확인 뒤 다시 수집하지 않는다.
-        if (current.liveUnconfirmed) return;
+        // 절전·탭 정지 뒤에는 1분 타이머보다 채팅이 먼저 도착할 수 있다.
+        if (
+            current.liveUnconfirmed ||
+            inPageCache ||
+            isLiveConfirmationStale(current) ||
+            (attachedVideo && !attachedVideo.isConnected)
+        )
+            return;
         current.activities.push(activity);
         if (current.activities.length > 500) current.activities.shift();
         current.lastSeenAt = Math.max(current.lastSeenAt, Date.now());
@@ -94,6 +102,7 @@
         activityCollector?.configure(
             session && {
                 channelId: session.channelId,
+                sessionId: session.sessionId,
                 since: session.enteredAt,
                 chat: isFeatureEnabled() && featureOptions.liveWatchHistoryChatEnabled,
                 donations: isFeatureEnabled() && featureOptions.liveWatchHistoryDonationEnabled,
@@ -331,10 +340,24 @@
         );
     }
 
+    function isLiveConfirmationStale(current) {
+        return Date.now() - current.liveConfirmedAt > LIVE_CONFIRMATION_STALE_MS;
+    }
+
     function scheduleMetadataRefresh(delayMs = METADATA_REFRESH_MS) {
         if (metadataTimer) clearTimeout(metadataTimer);
-        if (!session || !isEnabledForCurrentPage()) return;
+        if (inPageCache || !session || !isEnabledForCurrentPage()) return;
         metadataTimer = setTimeout(refreshMetadata, delayMs);
+    }
+
+    function recheckMediaSource() {
+        if (!session || inPageCache) return;
+        // 같은 주소에서도 영상이 교체될 수 있다. 교체 전에 시작한 응답은 폐기하고,
+        // 플레이어가 재시작을 반복할 때는 한 표본 간격에 한 번만 다시 요청한다.
+        metadataRequestSeq++;
+        if (getPinnedLiveId(session)) session.liveUnconfirmed = true;
+        session.mediaCheckPending = true;
+        scheduleMetadataRefresh(Math.max(0, (session.nextMediaCheckAt || 0) - performance.now()));
     }
 
     async function refreshMetadata() {
@@ -343,17 +366,32 @@
         const current = session;
         if (!current || !isEnabledForCurrentPage()) return;
 
+        if (current.mediaCheckPending) {
+            current.mediaCheckPending = false;
+            current.nextMediaCheckAt = performance.now() + TRACK_TICK_MS;
+        }
         const requestId = ++metadataRequestSeq;
         const channelId = getLiveChannelIdFromUrl();
         if (!channelId || (current.channelId && current.channelId !== channelId)) return;
         const pageMetadata = inferMetadataFromPage(channelId);
+        const requestedAt = Date.now();
+        let retryImmediately = false;
 
         try {
             const url = `${LIVE_DETAIL_API_BASE}/${encodeURIComponent(channelId)}/live-detail`;
             const json = await fetchJson(url, { timeoutMs: FETCH_TIMEOUT_MS });
             if (!isCurrentMetadataRequest(current, requestId, channelId)) return;
+            // 절전 중에는 요청 제한 타이머도 멈출 수 있다. 복귀 직후 도착한 옛 응답으로
+            // 방송을 전환하거나 마지막 확인 시각을 갱신하지 않는다.
+            if (Date.now() - requestedAt > LIVE_CONFIRMATION_STALE_MS) {
+                current.liveUnconfirmed = true;
+                retryImmediately = true;
+                return;
+            }
             const nextMetadata = extractMetadataFromLiveDetail(json, channelId);
-            if (nextMetadata.channelId !== channelId) throw new Error("Mismatched live-detail channel");
+            if (channelKey(nextMetadata.channelId) !== channelKey(channelId))
+                throw new Error("Mismatched live-detail channel");
+            nextMetadata.channelId = channelId;
             // CLOSE 응답의 liveId는 지난 방송이다. status가 없으면 실제 재생 중인 본영상만 현재 방송의 근거로 쓴다.
             const liveConfirmed =
                 nextMetadata.status === "OPEN" || (!nextMetadata.status && isVideoActive(attachedVideo));
@@ -369,7 +407,7 @@
                 mergeMetadata(current, pageMetadata);
                 return;
             }
-            if (!pinnedLiveId && current.liveUnconfirmed) {
+            if (!pinnedLiveId && (current.liveUnconfirmed || isLiveConfirmationStale(current))) {
                 // 방송 확인 전 세션의 시작 시각·활동은 나중에 확인된 방송에도 붙이지 않고 새 세션으로 시작한다.
                 endSession();
                 startSession(nextMetadata);
@@ -377,7 +415,7 @@
             }
             // 같은 방송의 종료·미확인 응답은 시청 세션과 기존 활동을 유지하고 새 활동 연결만 멈춘다.
             current.liveUnconfirmed = !liveConfirmed;
-            if (liveConfirmed) current.liveConfirmedAt = Date.now();
+            if (liveConfirmed) current.liveConfirmedAt = requestedAt;
             mergeMetadata(current, pageMetadata);
             mergeMetadata(current, nextMetadata, { persistThumbnail: true, persistTitle: true });
             await promoteSessionRecordId(current);
@@ -388,10 +426,12 @@
                 // 조회가 실패하는 동안 같은 채널이 새 방송을 켰을 수 있어요. 다시 확인될 때까지 새 활동을 붙이지 않아요.
                 // 방송 ID가 아직 없는 임시 세션은 시작 시각부터 같은 기준을 써요. 그래야 오프라인 채팅이 나중에 처음 확인된
                 // 방송으로 옮겨지지 않고, 확인되면 새 세션으로 시작해요.
-                if (Date.now() - current.liveConfirmedAt > LIVE_CONFIRMATION_STALE_MS) current.liveUnconfirmed = true;
+                if (isLiveConfirmationStale(current)) current.liveUnconfirmed = true;
+                retryImmediately = Date.now() - requestedAt > LIVE_CONFIRMATION_STALE_MS;
             }
         } finally {
-            if (session === current) scheduleMetadataRefresh();
+            if (session === current && requestId === metadataRequestSeq)
+                scheduleMetadataRefresh(retryImmediately ? 0 : METADATA_REFRESH_MS);
         }
     }
 
@@ -471,7 +511,7 @@
             session: {
                 id: current.sessionId,
                 title: storedTitle,
-                enteredAt: current.enteredAt || current.startedAt,
+                enteredAt: current.startedAt || current.enteredAt,
                 leftAt: current.lastSeenAt || current.lastWatchedAt || Date.now(),
                 watchedSeconds: Math.max(0, Math.floor(current.watchedSeconds)),
                 dailySeconds,
@@ -669,11 +709,13 @@
         }
 
         current.flushInProgress = true;
+        current.sendingWatch = !activityOnly;
         current.flushAgainRequested = false;
         current.flushAgainForce = false;
         let discardedByBarrier = false;
         let flushFailed = false;
         if (current.pendingRecordMigrationSource) await promoteSessionRecordId(current);
+        if (current.flushFinalized) return;
         const operation = buildSessionSnapshot(current);
         if (activityOnly) operation.kind = "appendActivities";
         else if (includeEarlier) operation.earlierRanges = current.earlierRanges.slice();
@@ -712,6 +754,7 @@
             restorePendingSnapshot(current, snapshot);
         } finally {
             current.flushInProgress = false;
+            current.sendingWatch = false;
             const needsFollowUp = current.flushAgainRequested;
             const followUpForce = current.flushAgainForce || current.closed === true;
             current.flushAgainRequested = false;
@@ -741,7 +784,7 @@
 
     function accrueWatchTime({ finalTick = false, playbackStart = false } = {}) {
         const current = session;
-        if (!current || current.closed === true) return;
+        if (!current || current.closed === true || inPageCache) return;
 
         const now = performance.now();
         const watchedAt = Date.now();
@@ -767,8 +810,16 @@
         const rangeStartAt = continuous ? previousWallAt : Math.max(0, Math.round(watchedAt - deltaSeconds * 1000));
         current.watchedSeconds += deltaSeconds;
         addPendingRange(current, rangeStartAt, watchedAt);
+        // 시계가 전날로 되감겼다가 다시 자정을 넘어도 양쪽 날짜의 실제 관측 범위를 보낸다.
+        // 활동 수집 시작 기준인 enteredAt은 바꾸지 않는다.
+        if (
+            rangeStartAt > 0 &&
+            rangeStartAt < current.startedAt &&
+            getKstDateKey(rangeStartAt) !== getKstDateKey(current.startedAt)
+        )
+            current.startedAt = rangeStartAt;
         current.lastWatchedAt = watchedAt;
-        current.lastSeenAt = current.lastWatchedAt;
+        current.lastSeenAt = Math.max(current.lastSeenAt, watchedAt);
     }
 
     function startSession(initialMetadata = null) {
@@ -813,15 +864,16 @@
         syncActivityCollector();
 
         ensureTimers();
-        scheduleMetadataRefresh(0);
+        // 방송이 바뀐 것을 방금 확인해 넘겨받았다면 같은 조회를 바로 반복하지 않는다.
+        scheduleMetadataRefresh(initialMetadata ? METADATA_REFRESH_MS : 0);
     }
 
-    function endSession() {
+    function endSession({ terminal = false } = {}) {
         if (!session) return;
         const current = session;
         accrueWatchTime({ finalTick: true });
         current.closed = true;
-        current.lastSeenAt = Date.now();
+        current.lastSeenAt = Math.max(current.lastSeenAt, Date.now());
         // 저장 재시도에는 마지막 시청 값과 미전송 활동만 필요하다. 이전 채널의 영상과
         // 그 DOM 트리, 수집 중복 확인용 ID는 응답을 기다리는 동안에도 붙잡지 않는다.
         current.lastSampleVideo = null;
@@ -830,7 +882,7 @@
         session = null;
         activityCollector?.stop();
         pendingClosedSessions.add(current);
-        void flushSession({ force: true, target: current });
+        if (!terminal) void flushSession({ force: true, target: current });
         if (metadataTimer) {
             clearTimeout(metadataTimer);
             metadataTimer = 0;
@@ -885,6 +937,7 @@
         current.lastMediaTime = null;
         current.lastSampleActive = false;
         current.lastSampleVideo = attachedVideo;
+        recheckMediaSource();
     }
 
     // currentTime can already be at the destination on seeking. Start a new sample on both boundaries.
@@ -926,9 +979,11 @@
     }
 
     function attachVideo(video) {
+        if (!(video instanceof HTMLVideoElement)) video = null;
         if (attachedVideo === video) return;
         detachVideo();
-        if (!(video instanceof HTMLVideoElement)) return;
+        recheckMediaSource();
+        if (!video) return;
 
         attachedVideo = video;
         attachedVideo.addEventListener("play", onVideoPlay, true);
@@ -942,7 +997,6 @@
         attachedVideo.addEventListener("ratechange", onRateChange, true);
         attachedVideo.addEventListener("timeupdate", onVideoTimeUpdate, true);
 
-        if (session) scheduleMetadataRefresh(0);
         if (isVideoActive(video)) startSession();
     }
 
@@ -1031,9 +1085,68 @@
         if (document.visibilityState === "hidden") void flushSession({ force: true });
     }
 
-    function handlePageHide() {
-        accrueWatchTime();
-        void flushSession({ force: true });
+    // 문서가 사라지면 먼저 보낸 요청의 콜백은 오지 않을 수 있다. 같은 세션의 절대값과
+    // 같은 활동 ID를 사용해 워커 큐에 마감까지 넣는다. 이 문서에서 재시도를 예약하지 않는다.
+    function sendClosingSnapshot(current) {
+        const operation = buildSessionSnapshot(current);
+        const saveWatch =
+            current.storageSessionRecorded ||
+            current.sendingWatch ||
+            operation.session.watchedSeconds >= getMinSessionSeconds();
+        const send = (value) => void sendWatchHistoryMutation(value).catch(() => {});
+        if (saveWatch) {
+            if (current.earlierRanges.length) operation.earlierRanges = current.earlierRanges.slice();
+            send(operation);
+        } else if (operation.activities.length) {
+            send({ ...operation, kind: "appendActivities" });
+        }
+        const sourceRecordId = current.pendingRecordMigrationSource;
+        const targetRecordId = current.pendingRecordMigrationTarget;
+        if (!sourceRecordId || !targetRecordId) return;
+        // 첫 임시 저장의 응답보다 방송 확인이 빨랐을 수 있다. 연결은 임시 저장 뒤에 다시 요청하고,
+        // 임시 스냅샷에 넣을 수 없는 활동은 확인된 방송으로만 보낸다.
+        send({ kind: "migrateRecordId", sourceRecordId, targetRecordId });
+        if (current.activities.length && operation.recordId === sourceRecordId) {
+            send({
+                ...operation,
+                kind: "appendActivities",
+                recordId: targetRecordId,
+                activities: current.activities.slice(),
+            });
+        }
+    }
+
+    function handlePageHide(event) {
+        if (stopIfContextLost()) return;
+        if (event.persisted) {
+            accrueWatchTime({ finalTick: true });
+            inPageCache = true;
+            if (session) session.liveUnconfirmed = true;
+            metadataRequestSeq++;
+            if (metadataTimer) clearTimeout(metadataTimer);
+            metadataTimer = 0;
+            void flushSession({ force: true });
+            return;
+        }
+        const closing = session;
+        endSession({ terminal: true });
+        for (const current of pendingClosedSessions) {
+            if (
+                closing === current ||
+                !current.flushInProgress ||
+                current.flushAgainRequested ||
+                current.pendingRecordMigrationSource
+            )
+                sendClosingSnapshot(current);
+        }
+        stopTracking();
+    }
+
+    function handlePageShow(event) {
+        if (!event.persisted || !inPageCache || stopIfContextLost()) return;
+        inPageCache = false;
+        resetSeekSample();
+        scheduleMetadataRefresh(0);
     }
 
     function installLifecycleListeners() {
@@ -1041,6 +1154,7 @@
         lifecycleListenersInstalled = true;
         document.addEventListener("visibilitychange", handleVisibilityChange, true);
         window.addEventListener("pagehide", handlePageHide, true);
+        window.addEventListener("pageshow", handlePageShow, true);
     }
 
     function uninstallLifecycleListeners() {
@@ -1048,6 +1162,7 @@
         lifecycleListenersInstalled = false;
         document.removeEventListener("visibilitychange", handleVisibilityChange, true);
         window.removeEventListener("pagehide", handlePageHide, true);
+        window.removeEventListener("pageshow", handlePageShow, true);
     }
 
     function installRuntime() {

@@ -5,13 +5,19 @@
 (() => {
     "use strict";
     const store = globalThis.CheeseSpannerWatchHistoryStore;
-    const { watchHistoryStorage: storage, getChannelWatchSecondsById } = globalThis.CheeseSpanner.utils;
+    const {
+        watchHistoryStorage: storage,
+        getChannelWatchSecondsById,
+        mergeWatchRanges,
+        normalizeChzzkLiveUrl,
+    } = globalThis.CheeseSpanner.utils;
     const { byteLength } = globalThis.CheeseSpannerWatchHistoryBackup;
     const { DEFAULT_MAX_STORAGE_BYTES } = globalThis.CheeseSpannerWatchHistoryBackupMerge;
     const MAX_CHANGES = 16;
     const MAX_CHANGED_IDS = 64;
     const MAX_CURSORS = 1024;
     const RANKING_IDLE_MS = 120_000;
+    const MIGRATION_RETRY_MS = 30_000;
     const MAX_RANGE_BYTES =
         JSON.stringify({ startAt: Number.MAX_SAFE_INTEGER, endAt: Number.MAX_SAFE_INTEGER }).length + 1;
 
@@ -217,7 +223,56 @@
         }
     }
 
-    function checkRows(source, target) {
+    // 1.5.2 복원값에는 0초인 날짜와 서로 맞닿거나 겹친 구간이 들어갈 수 있다.
+    // 비어 있는 날짜만 생략하고, 구간은 틈을 메우지 않은 합집합의 양 끝을 대조한다.
+    function checkDays(source, target) {
+        if (source === undefined) return;
+        requirePreserved(source && typeof source === "object" && !Array.isArray(source));
+        for (const [day, seconds] of Object.entries(source)) {
+            if ((seconds === 0 || seconds === "0") && !Object.hasOwn(target, day)) {
+                const date = new Date(day + "T00:00:00Z");
+                requirePreserved(Number.isFinite(date.getTime()) && date.toISOString().slice(0, 10) === day);
+                continue;
+            }
+            checkValues(seconds, target[day]);
+        }
+    }
+
+    function checkSession(source, target) {
+        const { dailySeconds, watchedRanges, ...fields } = source;
+        checkValues(fields, target);
+        checkDays(dailySeconds, target.dailySeconds);
+        if (watchedRanges === undefined) return;
+        requirePreserved(Array.isArray(watchedRanges) && watchedRanges.length <= storage.maxSessionRanges);
+        // 보통은 이미 정렬된 값이다. 값이 달라질 때만 합집합을 다시 만든다.
+        let identical = watchedRanges.length === target.watchedRanges.length;
+        for (let i = 0; i < watchedRanges.length; i++) {
+            const range = watchedRanges[i];
+            const saved = target.watchedRanges[i];
+            if (
+                saved &&
+                range?.startAt === saved.startAt &&
+                range.endAt === saved.endAt &&
+                Object.keys(range).length === 2
+            )
+                continue;
+            identical = false;
+            // 잘못된 구간이 합집합 계산에서 조용히 제외되지 않도록 먼저 확인한다.
+            const startAt = Number(range?.startAt);
+            const endAt = Number(range?.endAt);
+            requirePreserved(
+                Number.isSafeInteger(startAt) &&
+                    startAt > 0 &&
+                    Number.isSafeInteger(endAt) &&
+                    endAt > startAt &&
+                    Number.isFinite(new Date(endAt).getTime())
+            );
+            checkValues(range, { startAt, endAt });
+        }
+        if (!identical) checkValues(mergeWatchRanges(watchedRanges, 0), mergeWatchRanges(target.watchedRanges, 0));
+    }
+
+    function checkRows(source, target, check = checkValues) {
         if (source === undefined) return;
         requirePreserved(Array.isArray(source) && source.length === target?.length);
         const rows = new Map(target.map((row) => [row.id, row]));
@@ -225,7 +280,7 @@
             requirePreserved(typeof row?.id === "string" && row.id && rows.has(row.id));
             const saved = rows.get(row.id);
             rows.delete(row.id);
-            checkValues(row, saved);
+            check(row, saved);
         }
     }
 
@@ -246,19 +301,26 @@
                 else checkValues(alias, saved);
             }
         }
-        for (const entry of Object.values(source.entries || {})) {
+        for (const [key, entry] of Object.entries(source.entries || {})) {
             const saved = history.entries[entry.id];
             requirePreserved(saved);
-            if (entry.sessionDetails !== null) checkRows(entry.sessionDetails, saved.sessionDetails);
-            checkRows(entry.retiredSessionCheckpoints, saved.retiredSessionCheckpoints);
+            // 배열·구형 인덱스는 본문의 ID를 쓰되, 서로 다른 두 방송을 가리키는 원본은 교체하지 않는다.
+            if (storage.validRecordId(key)) requirePreserved(key === entry.id);
+            requirePreserved(!storage.liveIdConflict(entry.id, entry));
+            requirePreserved(saved.title === String(entry.title ?? ""));
+            requirePreserved(saved.channelId === String(entry.channelId ?? "").trim());
+            if (saved.channelId) {
+                const channel = storage.channelKey(saved.channelId);
+                if (entry.id.startsWith("channel:"))
+                    requirePreserved(channel === storage.channelKey(entry.id.split(":")[1]));
+                const link = normalizeChzzkLiveUrl(entry.liveUrl);
+                if (link) requirePreserved(channel === storage.channelKey(link.split("/").at(-1)));
+            }
+            if (entry.sessionDetails !== null) checkRows(entry.sessionDetails, saved.sessionDetails, checkSession);
+            checkRows(entry.retiredSessionCheckpoints, saved.retiredSessionCheckpoints, checkSession);
             checkRows(entry.activities, saved.activities);
-            for (const key of [
-                "dailySeconds",
-                "activityDaily",
-                "activityCutoffAt",
-                "chatCutoffAt",
-                "retiredSessionStartedAtBarrier",
-            ]) {
+            checkDays(entry.dailySeconds, saved.dailySeconds);
+            for (const key of ["activityDaily", "activityCutoffAt", "chatCutoffAt", "retiredSessionStartedAtBarrier"]) {
                 if (Object.hasOwn(entry, key)) checkValues(entry[key], saved[key]);
             }
             if (entry.titleHistory !== undefined) {
@@ -276,10 +338,16 @@
         }
     }
 
+    function migrationBlocked(cause) {
+        const error = new Error("Legacy watch history migration blocked", { cause });
+        error.code = "MIGRATION_BLOCKED";
+        return error;
+    }
+
     async function migrate(db, base, recent, previous) {
         let history;
         try {
-            const source = storage.combine(base, recent);
+            const source = store.combineStoredHistory(base, recent);
             history = normalizedSnapshot(source);
             checkMigration(source, history);
             if (previous) {
@@ -289,9 +357,7 @@
                 return previous;
             }
         } catch (cause) {
-            const error = new Error("Legacy watch history migration blocked", { cause });
-            error.code = "MIGRATION_BLOCKED";
-            throw error;
+            throw migrationBlocked(cause);
         }
         return replaceSnapshot(db, history, await sourceFingerprint(base, recent));
     }
@@ -659,9 +725,11 @@
         return result;
     }
 
-    function create({ factory, getLocal, setLocal, projectCalendar }) {
+    function create({ factory, getLocal, setLocal, watchLocal, projectCalendar }) {
         let connection;
         let pending;
+        let blockedAt;
+        let unwatch;
         let ranking;
         let lastChannel;
         let lastDeletion;
@@ -690,10 +758,22 @@
             }
         }
 
+        function clearMigrationBackoff() {
+            unwatch?.();
+            unwatch = null;
+        }
+
         async function connect() {
             if (connection) {
                 if (pending !== undefined) await notify(pending);
                 return connection;
+            }
+            // 여러 탭이 같은 손상 원본을 연이어 읽고 정규화하지 않는다. 값이나 오류 객체는
+            // 보관하지 않고, 두 키 중 하나가 바뀌거나 대기 시간이 지나면 다시 검사한다.
+            if (unwatch) {
+                const elapsed = Date.now() - blockedAt;
+                if (elapsed >= 0 && elapsed < MIGRATION_RETRY_MS) throw migrationBlocked();
+                clearMigrationBackoff();
             }
             const db = await openDatabase(factory, invalidate);
             try {
@@ -751,6 +831,12 @@
                 return db;
             } catch (error) {
                 db.close();
+                if (error.code === "MIGRATION_BLOCKED") {
+                    blockedAt = Date.now();
+                    unwatch = watchLocal?.((changes) => {
+                        if (storage.changed(changes)) clearMigrationBackoff();
+                    });
+                }
                 throw error;
             }
         }

@@ -796,3 +796,37 @@ test("VOD previous titles keep legacy prefixes and show an unknown time without 
         ["기록 시각 없음", "기록 시각 없음"]
     );
 });
+
+test("VOD excludes the current prefixed title while preserving a different prefixed title", async () => {
+    const current = "ABC - same title";
+    const previous = "ABC - earlier title";
+    const record = {
+        id: "live:own",
+        channelId: "channel-a",
+        channelName: "ABC",
+        replayVideoNo: VIDEO_NO,
+        title: current,
+        titleHistory: [previous, current],
+    };
+    const { chrome, document } = await createFixture({
+        detail: { ...B_DETAIL, channelId: record.channelId, channelName: "ABC", videoTitle: current },
+        watchHistory: [record],
+    });
+    await waitForCondition(() => document.getElementById(TOGGLE_ID));
+    document.getElementById(TOGGLE_ID).click();
+    await waitForCondition(() => document.getElementById(PANEL_ID)?.hidden === false);
+    const panel = document.getElementById(PANEL_ID);
+    assert.deepEqual(
+        Array.from(panel.querySelectorAll(".bcbc-title-history-title"), (el) => el.textContent),
+        [previous]
+    );
+    assert.equal(panel.querySelector(".bcbc-title-history-time").textContent, "기록 시각 없음");
+
+    const key = "betterChzzkLiveWatchHistory";
+    const currentOnly = { entries: [{ ...record, titleHistory: [current] }] };
+    chrome.storage.local.data[key] = currentOnly;
+    for (const listener of chrome.testState.storageChangeListeners)
+        listener({ [key]: { newValue: currentOnly } }, "local");
+    await waitForCondition(() => !document.getElementById(TOGGLE_ID));
+    assert.equal(document.getElementById(PANEL_ID), null);
+});

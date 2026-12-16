@@ -555,6 +555,105 @@ test("a missing or stale title slot defers only its channel and resumes when the
     }
 });
 
+test("a title archive read error isolates its slot and preserves the tab login pause through recovery", async () => {
+    const model = loadModel();
+    const local = toPlain(model.storageUpdate({ entries: [] }, longStore()));
+    const [blocked, healthy] = local[STORAGE_KEY].entries;
+    const key = model.archiveKey(blocked);
+    const c = createCollector({ local, tabs: [chzzkTab()] });
+    await flush();
+    c.setTab(() => ({ status: 403 }));
+    c.setWorker(() => ({
+        status: 200,
+        json: listResponse([
+            liveItem(CHANNEL, blocked.liveId, "복구 후 수집"),
+            liveItem(OTHER_CHANNEL, healthy.liveId, "정상 보관함"),
+            liveItem("third", "live-3", "첫 제목"),
+        ]),
+    }));
+    const get = c.chrome.storage.local.get;
+    c.chrome.storage.local.get = (keys, callback) => {
+        if (![keys].flat().includes(key)) return get(keys, callback);
+        queueMicrotask(() => {
+            c.chrome.runtime.lastError = { message: "storage read failed" };
+            callback();
+            c.chrome.runtime.lastError = null;
+        });
+    };
+    await c.tick();
+    const entry = (id) => c.entries.find((row) => row.channelId === id);
+    assert.equal(c.writes.length, 1);
+    assert.deepEqual(Object.keys(c.writes[0].values).sort(), [STORAGE_KEY, model.archiveKey(healthy)].sort());
+    assert.deepEqual(c.stores.local[key], local[key]);
+    assert.deepEqual(entry(CHANNEL).titleHistory, blocked.titleHistory);
+    assert.deepEqual(entry(CHANNEL).archive, blocked.archive);
+    assert.equal(entry(OTHER_CHANNEL).titleHistory[0].title, "정상 보관함");
+    assert.equal(entry("third").titleHistory[0].title, "첫 제목");
+    const deadline = 10_060_000 + 10 * 60_000;
+    assert.equal(c.stores.local[STORAGE_KEY].tabRetryAt, deadline);
+
+    c.chrome.storage.local.get = get;
+    await c.tick();
+    assert.equal(c.stores.local[STORAGE_KEY].tabRetryAt, deadline);
+    assert.equal(entry(CHANNEL).titleHistory[0].title, "복구 후 수집");
+    assert.deepEqual(c.stores.local[key].titleHistory.at(-1), blocked.titleHistory[0]);
+    await c.tick(8 * 60_000);
+    assert.equal(c.tabRequests.length, 1);
+    await c.tick();
+    assert.equal(c.tabRequests.length, 2);
+});
+
+test("a title archive read error preserves every unread slot and still saves the login pause", async () => {
+    const model = loadModel();
+    const local = toPlain(model.storageUpdate({ entries: [] }, longStore(1)));
+    const key = model.archiveKey(local[STORAGE_KEY].entries[0]);
+    const c = createCollector({ local, tabs: [chzzkTab()] });
+    await flush();
+    c.setTab(() => ({ status: 401 }));
+    c.setWorker(() => ({ status: 200, json: listResponse([liveItem(CHANNEL, "live-1", "새 제목")]) }));
+    const get = c.chrome.storage.local.get;
+    let failures = 0;
+    c.chrome.storage.local.get = (keys, callback) => {
+        if (![keys].flat().includes(key)) return get(keys, callback);
+        failures++;
+        throw new Error("archive unavailable");
+    };
+    await c.tick();
+    assert.equal(failures, 1);
+    assert.deepEqual(c.stores.local, {
+        ...local,
+        [STORAGE_KEY]: { ...local[STORAGE_KEY], tabRetryAt: 10_060_000 + 10 * 60_000 },
+    });
+});
+
+test("a title archive read error stops individual retries after cancellation", async () => {
+    const model = loadModel();
+    const local = toPlain(model.storageUpdate({ entries: [] }, longStore()));
+    const c = createCollector({ local });
+    await flush();
+    c.setWorker(() => ({
+        status: 200,
+        json: listResponse([liveItem(CHANNEL, "live-1", "변경"), liveItem(OTHER_CHANNEL, "live-2", "변경")]),
+    }));
+    const get = c.chrome.storage.local.get;
+    const retried = [];
+    let release;
+    c.chrome.storage.local.get = (keys, callback) => {
+        if (keys === STORAGE_KEY) return get(keys, callback);
+        if (Array.isArray(keys)) throw new Error("batch unavailable");
+        retried.push(keys);
+        release = () => get(keys, callback);
+    };
+    await c.tick();
+    assert.equal(typeof release, "function");
+    await c.setOption(false);
+    release();
+    await flush();
+    assert.deepEqual(retried, [model.archiveKey(local[STORAGE_KEY].entries[0])]);
+    assert.equal(c.writes.length, 0);
+    assert.deepEqual(c.stores.local, local);
+});
+
 test("a currently live channel with an unreadable slot does not lose its place at capacity", async () => {
     const model = loadModel();
     const local = toPlain(model.storageUpdate({ entries: [] }, longStore(100)));
@@ -709,6 +808,25 @@ test("logged-out responses pause only the failing path for ten minutes", async (
     assert.equal(c.stores.local[STORAGE_KEY].tabRetryAt, 0);
     assert.equal(c.stores.local[STORAGE_KEY].retryAt, 0);
     assert.equal(c.entries[0].titleHistory[0].title, "로그인 후 제목");
+});
+
+test("successful tab reads keep the worker login pause until its deadline", async () => {
+    const c = createCollector();
+    await flush();
+    c.setWorker(() => ({ status: 401 }));
+    await c.tick();
+    const deadline = c.stores.local[STORAGE_KEY].retryAt;
+    c.setTabs([chzzkTab()]);
+    await c.tick();
+    assert.equal(c.writes.length, 1, "no change on an empty successful tab poll");
+    c.setTab(() => ({ status: 200, json: listResponse([liveItem(CHANNEL, 1, "정상 제목")]) }));
+    await c.tick();
+    assert.equal(c.stores.local[STORAGE_KEY].retryAt, deadline);
+    c.setTabs([]);
+    await c.tick(7 * 60_000);
+    assert.equal(c.workerRequests.length, 1);
+    await c.tick();
+    assert.equal(c.workerRequests.length, 2);
 });
 
 test("a Chzzk tab that cannot read the list hands the same alarm to another tab or the worker", async () => {

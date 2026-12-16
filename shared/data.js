@@ -423,14 +423,25 @@
     }
 
     function mergeWatchRanges(ranges, mergeGapMs = DEFAULT_WATCH_RANGE_MERGE_GAP_MS) {
+        return mergeBoundedWatchRanges(ranges, mergeGapMs, Infinity, 0, MAX_DATE_MS);
+    }
+
+    function mergeSessionWatchRanges(ranges) {
+        return mergeBoundedWatchRanges(ranges, 0, MAX_WATCH_RANGE_DAYS * DAY_MS, 0, MAX_DATE_MS);
+    }
+
+    function mergeBoundedWatchRanges(ranges, mergeGapMs, maxDuration, lower, upper) {
         if (!Array.isArray(ranges)) return [];
         const normalized = [];
         let ordered = true;
         let needsMerge = false;
         for (const range of ranges) {
-            const startAt = Math.round(Number(range?.startAt) || Number(range?.start) || 0);
-            const endAt = Math.round(Number(range?.endAt) || Number(range?.end) || 0);
-            if (!(startAt > 0 && endAt > startAt && endAt <= MAX_DATE_MS)) continue;
+            const start = Math.round(Number(range?.startAt) || Number(range?.start) || 0);
+            const end = Math.round(Number(range?.endAt) || Number(range?.end) || 0);
+            if (!(start > 0 && end > start && end <= MAX_DATE_MS)) continue;
+            const startAt = Math.max(lower, start);
+            const endAt = Math.min(upper, end);
+            if (endAt <= startAt || endAt - startAt > maxDuration) continue;
             const last = normalized[normalized.length - 1];
             if (last && (startAt < last.startAt || (startAt === last.startAt && endAt < last.endAt))) ordered = false;
             if (last && startAt <= last.endAt + mergeGapMs) needsMerge = true;
@@ -443,8 +454,15 @@
         let count = 0;
         for (const range of normalized) {
             const last = normalized[count - 1];
-            if (last && range.startAt <= last.endAt + mergeGapMs) last.endAt = Math.max(last.endAt, range.endAt);
-            else normalized[count++] = range;
+            if (last && range.startAt <= last.endAt + mergeGapMs) {
+                if (range.endAt - last.startAt <= maxDuration) {
+                    last.endAt = Math.max(last.endAt, range.endAt);
+                    continue;
+                }
+                // 각 구간은 유효해도 합치면 세션 구간 한도를 넘을 수 있다. 겹친 부분만 뺀다.
+                range.startAt = Math.max(last.endAt, range.startAt);
+            }
+            normalized[count++] = range;
         }
         normalized.length = count;
         return normalized;
@@ -471,21 +489,7 @@
         const rows = Array.isArray(session?.watchedRanges)
             ? session.watchedRanges.slice(-MAX_SESSION_WATCH_RANGES)
             : [];
-        // mergeWatchRanges가 만든 독립 사본에서 유효한 부분만 남긴다.
-        const normalized = mergeWatchRanges(rows, 0);
-        const maxDuration = MAX_WATCH_RANGE_DAYS * DAY_MS;
-        let count = 0;
-        for (const range of normalized) {
-            range.startAt = Math.max(lower, range.startAt);
-            range.endAt = Math.min(upper, range.endAt);
-            if (range.endAt <= range.startAt || range.endAt - range.startAt > maxDuration) continue;
-            const last = normalized[count - 1];
-            if (last && range.startAt <= last.endAt + mergeGapMs && range.endAt - last.startAt <= maxDuration)
-                last.endAt = Math.max(last.endAt, range.endAt);
-            else normalized[count++] = range;
-        }
-        normalized.length = count;
-        return normalized;
+        return mergeBoundedWatchRanges(rows, mergeGapMs, MAX_WATCH_RANGE_DAYS * DAY_MS, lower, upper);
     }
 
     function normalizeDailySeconds(value) {
@@ -631,6 +635,66 @@
         return dailySeconds;
     }
 
+    // 저장·연결·백업이 같은 기준을 사용한다. 날짜 형식과 정수·범위는 각 입력 경계에서 검사한다.
+    function consistentSessionTime({ enteredAt, leftAt, watchedSeconds, dailySeconds }) {
+        let exceedsWallTime = watchedSeconds > Math.ceil((leftAt - enteredAt) / 1000);
+        let total = 0;
+        let maxDaily = 0;
+        let days = 0;
+        for (const [date, seconds] of Object.entries(dailySeconds)) {
+            if (!seconds) continue;
+            const start = Date.parse(date + "T00:00:00Z") - KST_OFFSET_MS;
+            if (!Number.isFinite(start) || start + DAY_MS <= enteredAt || start > leftAt) return false;
+            const available = Math.min(leftAt, start + DAY_MS) - Math.max(enteredAt, start);
+            if (seconds > Math.ceil(available / 1000) + 1) exceedsWallTime = true;
+            total += seconds;
+            maxDaily = Math.max(maxDaily, seconds);
+            days++;
+        }
+        // 구버전의 일별 반올림과 전체 버림으로 생기는 오차만 허용한다.
+        const rounding = Math.ceil(days / 2);
+        if (total - watchedSeconds > rounding) return false;
+        if (!exceedsWallTime) return true;
+        // 단조 시계의 재생량이 기기 시각의 폭을 넘을 때는 일별 합계가 그 차이를 설명해야 한다.
+        const dayCount =
+            Math.floor((leftAt + KST_OFFSET_MS) / DAY_MS) - Math.floor((enteredAt + KST_OFFSET_MS) / DAY_MS) + 1;
+        return (
+            maxDaily <= DAY_MS / 1000 &&
+            watchedSeconds <= dayCount * (DAY_MS / 1000) &&
+            watchedSeconds - total <= rounding
+        );
+    }
+
+    function rangeTotals(ranges) {
+        const exact = mergeSessionWatchRanges(ranges);
+        const byDate = {};
+        for (const range of exact) addWatchRangeToRangesByDate(byDate, range);
+        return { seconds: sumWatchRanges(exact, 0), daily: sumWatchRangesByDate(byDate, 0) };
+    }
+
+    function incompatibleRangeGrowth(before, incoming, mergedRanges) {
+        const a = rangeTotals(before.watchedRanges || []);
+        const b = rangeTotals(incoming.watchedRanges || []);
+        const merged = rangeTotals(mergedRanges);
+        // Legacy ranges may already contain pauses. Compare growth against the original ranges
+        // and the absolute counters, allowing one second for rounded counters.
+        if (
+            merged.seconds >
+            Math.max(a.seconds, b.seconds) + Math.abs(before.watchedSeconds - incoming.watchedSeconds) + 1
+        )
+            return true;
+        for (const [date, seconds] of Object.entries(merged.daily)) {
+            if (
+                seconds >
+                Math.max(a.daily[date] || 0, b.daily[date] || 0) +
+                    Math.abs((before.dailySeconds?.[date] || 0) - (incoming.dailySeconds?.[date] || 0)) +
+                    1
+            )
+                return true;
+        }
+        return false;
+    }
+
     // 세션 하나의 검증된 구간과 그 날짜별 조각은 이미 오름차순이고 겹치지 않는다.
     // 세션 경계로 자를 때 생길 수 있는 소수 밀리초도 mergeWatchRanges와 같이 반올림한다.
     function sumSessionRanges(ranges) {
@@ -746,7 +810,7 @@
                 affected.add(index.get(key).id);
                 index.delete(key);
             }
-            const id = normalizeChzzkChannelId(entry?.channelId);
+            const id = watchHistoryStorage.channelKey(normalizeChzzkChannelId(entry?.channelId));
             if (!id) continue;
             const { ranges, residualSeconds } = getEntryWatchTimeParts(entry, entry.sessionDetails);
             if (!Number.isFinite(residualSeconds) || (!ranges.length && !residualSeconds)) continue;
@@ -790,6 +854,29 @@
             at < Date.UTC(10000, 0, 1) - KST_OFFSET_MS
             ? at
             : 0;
+    }
+
+    // 방송 API가 주는 초·밀리초 시각도 형식 1이 읽을 수 있는 같은 순간의 ISO 문자열로 바꾼다.
+    function normalizeWatchOpenDate(value, now = Date.now()) {
+        const text = String(value ?? "");
+        if (/^\d{10,13}$/.test(text)) {
+            const at = parseChzzkDate(text);
+            return normalizeWatchMetadataTime(at?.getTime(), now) ? at.toISOString() : "";
+        }
+        const day = text.match(/^\d{4}-\d{2}-\d{2}/)?.[0];
+        if (!day) return "";
+        const utc = Date.parse(day + "T00:00:00Z");
+        if (
+            !Number.isFinite(utc) ||
+            new Date(utc).toISOString().slice(0, 10) !== day ||
+            utc < KST_OFFSET_MS ||
+            utc - KST_OFFSET_MS > now + MAX_FUTURE_WATCH_SKEW_MS
+        )
+            return "";
+        const dated = /^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?$/.test(text)
+            ? text.replace(" ", "T") + "+09:00"
+            : text;
+        return normalizeWatchMetadataTime(Date.parse(dated), now) ? text : "";
     }
 
     // 보관된 제목은 새로 관측한 제목이 아니다. 접두사와 시각 미상(0)을 그대로 유지한다.
@@ -1247,13 +1334,18 @@
         return history;
     }
 
-    function combineWatchHistory(base, recent) {
+    function combineWatchHistory(base, recent, checkReplacement) {
         if (base?.database) throw new Error("Watch history database required");
         if (recent == null || !base || recent.baseUpdatedAt !== base.updatedAt) {
             if (base?.recentRequired) throw new Error("Missing recent watch history");
             return base;
         }
         if (!validRecentHistory(recent)) throw new Error("Invalid recent watch history");
+        if (checkReplacement) {
+            for (const [id, row] of Object.entries(recent.entries)) {
+                checkReplacement(base.entries?.[id], row);
+            }
+        }
         return mergeWatchEntries(base, recent);
     }
 
@@ -1301,6 +1393,34 @@
         onResume: onWatchHistoryResume,
         channelKey(value) {
             return typeof value === "string" && /^[0-9a-f]{32}$/i.test(value) ? value.toLowerCase() : value;
+        },
+        // 방송 본문이 삭제돼도 늦은 요청을 막기 위한 별칭은 남아 있다.
+        // 같은 방송 번호로 다른 채널을 등록하면 이 별칭까지 다른 방송에 연결된다.
+        aliasChannelConflict(aliases, recordId, channelId, sources) {
+            if (!recordId?.startsWith("live:")) return false;
+            const channel = watchHistoryStorage.channelKey(channelId);
+            for (const sourceId of sources ?? Object.keys(aliases)) {
+                const alias = aliases[sourceId];
+                const target = typeof alias === "string" ? alias : alias?.targetRecordId;
+                if (
+                    target === recordId &&
+                    sourceId.startsWith("channel:") &&
+                    watchHistoryStorage.channelKey(sourceId.split(":")[1]) !== channel
+                )
+                    return true;
+            }
+            return false;
+        },
+        liveIdConflict(recordId, ...entries) {
+            let known = recordId?.startsWith("live:") ? recordId.slice(5) : "";
+            if (known && !/^[A-Za-z0-9_-]+$/.test(known)) return true;
+            for (const entry of entries) {
+                const id = String(entry?.liveId ?? "").trim();
+                if (!/^[A-Za-z0-9_-]+$/.test(id)) continue;
+                if (known && id !== known) return true;
+                known = id;
+            }
+            return false;
         },
         readType: "cheese-spanner:watch-history-read",
         database: "cheese-spanner:watch-history:v1",
@@ -1528,6 +1648,9 @@
         mergeDailySeconds,
         mergeDailySecondsMax,
         mergeWatchRanges,
+        mergeSessionWatchRanges,
+        consistentSessionTime,
+        incompatibleRangeGrowth,
         normalizeDailySeconds,
         normalizeChzzkChannelId,
         normalizeChzzkImageUrl,
@@ -1541,6 +1664,7 @@
         storedTitleHistory,
         storedTitleRow,
         normalizeWatchMetadataTime,
+        normalizeWatchOpenDate,
         normalizeSessionWatchRanges,
         pad2,
         parseChzzkDate,

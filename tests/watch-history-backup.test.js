@@ -583,3 +583,14 @@ test("old optional metadata cannot block export of valid watch sessions", () => 
     assert.equal(exported.titleHistory[0].title, row.titleHistory[0].title);
     assert.equal(exported.watch.sessionDetails[0].id, row.sessionDetails[0].id);
 });
+
+test("a v1 opening date keeps its original whitespace across validation and repeated exports", () => {
+    const { api, history } = backupFixture();
+    const original = "2026-09-27 11:00:00 ";
+    history.entries["live:100"].liveOpenDate = original;
+    const backup = api.createBackup(history, { extensionVersion: "1.5.2", now: NOW });
+    const file = api.parseBackup(JSON.stringify(backup), { now: NOW });
+    assert.equal(file.records[0].liveOpenDate, original);
+    file.records[0].liveOpenDate = "2026-02-30 11:00:00 ";
+    rejects(api, file);
+});

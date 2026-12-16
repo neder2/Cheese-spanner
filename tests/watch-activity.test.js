@@ -1187,10 +1187,13 @@ async function liveHistoryFixture(t, { detail, pausedVideo = false, failDetail =
         row.textContent = text;
         dom.window.document.querySelector("[class*='_wrapper_']").appendChild(row);
     };
-    f.refresh = async () => {
+    f.startRefresh = () => {
         const callback = refreshCallback;
         refreshCallback = null;
-        callback();
+        return callback();
+    };
+    f.refresh = async () => {
+        await f.startRefresh();
         await waitForCondition(() => refreshCallback !== null);
     };
     f.settle = async () => {
@@ -1602,3 +1605,329 @@ test("collector checks activity owner, time and kind against the identity before
     await waitForCondition(() => f.captured.length === 1);
     assert.equal(f.captured[0].value.id, `viewer:${NOW + 200}:1`);
 });
+
+test("live history accepts hex channel case differences in live-detail without changing the route identity", async (t) => {
+    const f = await liveHistoryFixture(t, {
+        detail: liveDetail({ channel: { channelId: LIVE_CHANNEL.toUpperCase(), channelName: "A채널" } }),
+    });
+    f.appendChat("같은 채널");
+    await f.settle();
+    assert.deepEqual(f.activityTexts("live:100"), ["같은 채널"]);
+    assert.equal(f.entries()["live:100"].channelId, LIVE_CHANNEL);
+});
+
+function holdHistoryReplies(f) {
+    const send = f.chrome.runtime.sendMessage;
+    const pending = [];
+    f.chrome.runtime.sendMessage = (message, reply) => {
+        if (message.type !== store.MESSAGE_TYPE) return send(message, reply);
+        send(message, (response) => pending.push(() => reply(response)));
+    };
+    return pending;
+}
+
+function dispatchTransition(f, type, persisted) {
+    const { window } = f.dom;
+    window.dispatchEvent(new window.PageTransitionEvent(type, { persisted }));
+}
+
+test("terminal pagehide sends the closed absolute session and pending chat before earlier replies", async (t) => {
+    const f = await liveHistoryFixture(t, { detail: liveDetail(), pausedVideo: true });
+    const pending = holdHistoryReplies(f);
+    f.paused = false;
+    f.watch(60);
+    await waitForCondition(() => pending.length === 1);
+    f.elapsed += 10000;
+    f.appendChat("탭을 닫기 전");
+    await f.settle();
+    assert.equal(f.mutations().length, 1);
+    dispatchTransition(f, "pagehide", false);
+    const entry = f.entries()["live:100"];
+    assert.equal(entry.watchedSeconds, 70);
+    assert.equal(entry.sessionDetails.length, 1);
+    assert.equal(entry.sessionDetails[0].closed, true);
+    assert.equal(entry.sessionDetails[0].leftAt, NOW + 70000);
+    assert.deepEqual(f.activityTexts("live:100"), ["탭을 닫기 전"]);
+    await waitForCondition(() => pending.length === 2);
+    for (const reply of pending.reverse()) reply();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(f.mutations().length, 2);
+});
+
+test("terminal pagehide saves chat while a chat-only write is pending without adding watch time", async (t) => {
+    const f = await liveHistoryFixture(t, { detail: liveDetail(), pausedVideo: true });
+    const pending = holdHistoryReplies(f);
+    f.appendChat("먼저 전송");
+    await waitForCondition(() => pending.length === 1);
+    f.elapsed += 1000;
+    f.appendChat("응답 대기 중");
+    await f.settle();
+    dispatchTransition(f, "pagehide", false);
+    assert.deepEqual(f.activityTexts("live:100").sort(), ["먼저 전송", "응답 대기 중"].sort());
+    assert.equal(f.entries()["live:100"].watchedSeconds, 0);
+    assert.equal(f.entries()["live:100"].activityDaily[DAY].chatCount, 2);
+    assert.deepEqual(
+        f.mutations().map(({ operation }) => operation.kind),
+        ["appendActivities", "appendActivities"]
+    );
+});
+
+test("back-forward cache resumes one session without counting time while frozen", async (t) => {
+    const f = await liveHistoryFixture(t, { detail: liveDetail(), pausedVideo: true });
+    f.paused = false;
+    f.watch(60);
+    await waitForCondition(() => f.entries()["live:100"]?.watchedSeconds === 60);
+    dispatchTransition(f, "pagehide", true);
+    assert.equal(f.entries()["live:100"].sessionDetails[0].closed, false);
+    f.elapsed += 180000;
+    dispatchTransition(f, "pageshow", true);
+    f.watch(10);
+    await waitForCondition(() => f.entries()["live:100"]?.watchedSeconds > 60);
+    dispatchTransition(f, "pagehide", false);
+    const entry = f.entries()["live:100"];
+    assert.equal(entry.watchedSeconds, 70);
+    assert.equal(entry.sessionDetails.length, 1);
+    assert.equal(entry.sessionDetails[0].closed, true);
+    assert.equal(entry.sessionDetails[0].watchedRanges.length, 2);
+});
+
+test("chat received before a delayed metadata refresh never attaches to a stale broadcast", async (t) => {
+    const f = await liveHistoryFixture(t, { detail: liveDetail(), pausedVideo: true });
+    f.appendChat("이전 방송");
+    await waitForCondition(() => f.activityTexts("live:100").length === 1);
+    f.elapsed += 180000;
+    f.detail = liveDetail({ liveId: "101", liveTitle: "다음 방송" });
+    f.appendChat("타이머 재개 직전");
+    await f.settle();
+    assert.deepEqual(f.activityTexts("live:100"), ["이전 방송"]);
+    await f.refresh();
+    f.elapsed += 1000;
+    f.appendChat("현재 방송");
+    await waitForCondition(() => f.activityTexts("live:101").includes("현재 방송"));
+    assert.deepEqual(f.activityTexts("live:100"), ["이전 방송"]);
+    assert.deepEqual(f.activityTexts("live:101"), ["현재 방송"]);
+});
+
+test("a same-channel broadcast switch does not collect the previous chat again when the server clock leads", async (t) => {
+    const f = await liveHistoryFixture(t, { detail: liveDetail(), pausedVideo: true });
+    f.appendChat("지난 방송의 행");
+    await waitForCondition(() => f.activityTexts("live:100").length === 1);
+    f.detail = liveDetail({ liveId: "101", liveTitle: "연속 방송" });
+    await f.refresh();
+    await waitForCondition(() => f.identityRequests >= 2);
+    await f.settle();
+    f.elapsed += 1000;
+    f.appendChat("연속 방송의 행");
+    await waitForCondition(() => f.activityTexts("live:101").includes("연속 방송의 행"));
+    assert.deepEqual(f.activityTexts("live:100"), ["지난 방송의 행"]);
+    assert.deepEqual(f.activityTexts("live:101"), ["연속 방송의 행"]);
+});
+
+test("closing a new route drains the previous session still waiting for its first reply", async (t) => {
+    const f = await liveHistoryFixture(t, { detail: liveDetail(), pausedVideo: true });
+    const pending = holdHistoryReplies(f);
+    f.paused = false;
+    f.watch(60);
+    await waitForCondition(() => pending.length === 1);
+    f.elapsed += 10000;
+    f.appendChat("이전 채널 마지막 행");
+    await f.settle();
+    f.detail = liveDetail({ liveId: "200", channel: { channelId: OTHER_CHANNEL, channelName: "B채널" } });
+    f.dom.window.history.pushState({}, "", `/live/${OTHER_CHANNEL}`);
+    f.dom.window.dispatchEvent(
+        new f.dom.window.CustomEvent("cheese-spanner:routechange", {
+            detail: { href: f.dom.window.location.href, source: "test" },
+        })
+    );
+    await waitForCondition(() => f.identityRequests === 2);
+    dispatchTransition(f, "pagehide", false);
+    const entry = f.entries()["live:100"];
+    assert.equal(entry.watchedSeconds, 70);
+    assert.equal(entry.sessionDetails[0].closed, true);
+    assert.deepEqual(f.activityTexts("live:100"), ["이전 채널 마지막 행"]);
+    assert.deepEqual(Object.keys(f.entries()), ["live:100"]);
+});
+
+test("terminal pagehide preserves the final watch and confirmed chat during provisional promotion", async (t) => {
+    const f = await liveHistoryFixture(t, { detail: liveDetail(), pausedVideo: true, failDetail: true });
+    const pending = holdHistoryReplies(f);
+    f.paused = false;
+    f.watch(60);
+    await waitForCondition(() => pending.length === 1);
+    assert.match(f.mutations()[0].operation.recordId, /^channel:/);
+    f.failDetail = false;
+    const refresh = f.startRefresh();
+    await waitForCondition(() => pending.length === 2);
+    assert.equal(f.mutations()[1].operation.kind, "migrateRecordId");
+    f.elapsed += 10000;
+    f.appendChat("방송 확인 뒤 마지막 채팅");
+    await f.settle();
+    dispatchTransition(f, "pagehide", false);
+    const entry = f.entries()["live:100"];
+    assert.equal(entry.watchedSeconds, 70);
+    assert.equal(entry.sessionDetails.length, 1);
+    assert.equal(entry.sessionDetails[0].closed, true);
+    assert.deepEqual(f.activityTexts("live:100"), ["방송 확인 뒤 마지막 채팅"]);
+    assert.deepEqual(Object.keys(f.entries()), ["live:100"]);
+    const sent = f.mutations().length;
+    pending[1]();
+    await refresh;
+    assert.equal(f.mutations().length, sent);
+});
+
+function holdNextLiveDetail(f) {
+    const original = f.dom.window.fetch;
+    let resolve;
+    const held = new Promise((done) => {
+        resolve = done;
+    });
+    let pending = false;
+    f.dom.window.fetch = async (...args) => {
+        if (!String(args[0]).includes("live-detail")) return original(...args);
+        f.dom.window.fetch = original;
+        const response = await original(...args);
+        pending = true;
+        await held;
+        return response;
+    };
+    return { release: resolve, ready: () => pending };
+}
+test("a short back-forward cache visit waits for a fresh broadcast identity before attaching chats", async (t) => {
+    const f = await liveHistoryFixture(t, { detail: liveDetail(), pausedVideo: true });
+    f.appendChat("전환하기 전");
+    await waitForCondition(() => f.activityTexts("live:100").length === 1);
+    dispatchTransition(f, "pagehide", true);
+    f.elapsed += 5000;
+    f.detail = liveDetail({ liveId: "101", liveTitle: "새 방송" });
+    const check = holdNextLiveDetail(f);
+    dispatchTransition(f, "pageshow", true);
+    await waitForCondition(check.ready);
+    f.appendChat("기존 방송이 끝난 뒤");
+    await f.settle();
+    check.release();
+    await waitForCondition(() => f.identityRequests === 2);
+    f.elapsed += 1000;
+    f.appendChat("새 방송 확인 뒤");
+    await waitForCondition(() => f.activityTexts("live:101").includes("새 방송 확인 뒤"));
+    assert.deepEqual(f.activityTexts("live:100"), ["전환하기 전"]);
+    assert.deepEqual(f.activityTexts("live:101"), ["새 방송 확인 뒤"]);
+});
+
+test("a live-detail reply delayed across suspension cannot renew an outdated confirmation", async (t) => {
+    const f = await liveHistoryFixture(t, { detail: liveDetail(), pausedVideo: true });
+    f.appendChat("처음 방송");
+    await waitForCondition(() => f.activityTexts("live:100").length === 1);
+    const check = holdNextLiveDetail(f);
+    const pending = f.startRefresh();
+    await waitForCondition(check.ready);
+    f.elapsed += 180000;
+    f.detail = liveDetail({ liveId: "101", liveTitle: "다음 방송" });
+    check.release();
+    await pending;
+    f.appendChat("절전 모드 직후");
+    await f.settle();
+    assert.deepEqual(f.activityTexts("live:100"), ["처음 방송"]);
+    await waitForCondition(() => f.identityRequests === 2);
+    f.elapsed += 1000;
+    f.appendChat("확인 후");
+    await waitForCondition(() => f.activityTexts("live:101").includes("확인 후"));
+    assert.deepEqual(f.activityTexts("live:101"), ["확인 후"]);
+});
+
+for (const boundary of ["emptied", "detached video"]) {
+    test(
+        "a same-channel " + boundary + " cannot attach new activities to the previous broadcast before rechecking",
+        async (t) => {
+            const f = await liveHistoryFixture(t, { detail: liveDetail(), pausedVideo: true });
+            f.appendChat("바뀌기 전");
+            await waitForCondition(() => f.activityTexts("live:100").length === 1);
+            f.elapsed += 5000;
+            f.detail = liveDetail({ liveId: "101", liveTitle: "다음 방송" });
+            const video = f.dom.window.document.querySelector("video");
+            if (boundary === "emptied") video.dispatchEvent(new f.dom.window.Event("emptied"));
+            else video.remove();
+            f.appendChat("플레이어 교체 직후");
+            await f.settle();
+            assert.deepEqual(f.activityTexts("live:100"), ["바뀌기 전"]);
+            await waitForCondition(() => f.identityRequests === 2);
+            await f.settle();
+            f.elapsed += 1000;
+            f.appendChat("다시 확인한 뒤");
+            await waitForCondition(() => f.activityTexts("live:101").includes("다시 확인한 뒤"));
+            assert.deepEqual(f.activityTexts("live:101"), ["다시 확인한 뒤"]);
+        }
+    );
+}
+
+test("a burst of source resets discards an outstanding lookup and rechecks the same live only once", async (t) => {
+    const f = await liveHistoryFixture(t, { detail: liveDetail(), pausedVideo: true });
+    f.paused = false;
+    f.watch(60);
+    await waitForCondition(() => f.entries()["live:100"]?.watchedSeconds === 60);
+    f.detail = liveDetail({ liveId: "101", liveTitle: "먼저 시작한 요청" });
+    const held = holdNextLiveDetail(f);
+    const old = f.startRefresh();
+    await waitForCondition(held.ready);
+    f.detail = liveDetail();
+    let requests = 0;
+    const fetch = f.dom.window.fetch;
+    f.dom.window.fetch = (url, ...args) => {
+        if (String(url).includes("live-detail")) requests++;
+        return fetch(url, ...args);
+    };
+    const video = f.dom.window.document.querySelector("video");
+    for (let i = 0; i < 25; i++) video.dispatchEvent(new f.dom.window.Event("emptied"));
+    await waitForCondition(() => requests === 1);
+    held.release();
+    await old;
+    await f.settle();
+    assert.equal(f.entries()["live:100"].watchedSeconds, 60);
+    // The playing video advances for one more second before the chat flush.
+    f.elapsed += 1000;
+    f.appendChat("동일 방송으로 재확인");
+    await waitForCondition(() => f.activityTexts("live:100").length === 1);
+    assert.equal(f.entries()["live:100"].sessionDetails.length, 1);
+    assert.equal(f.entries()["live:100"].watchedSeconds, 61);
+    assert.deepEqual(Object.keys(f.entries()), ["live:100"]);
+    assert.equal(requests, 1);
+});
+
+for (const delayed of [false, true]) {
+    test(
+        "a rewind across KST midnight keeps both days with " +
+            (delayed ? "a pending write at pagehide" : "intermediate saves"),
+        async (t) => {
+            const f = await liveHistoryFixture(t, { detail: liveDetail(), pausedVideo: true });
+            const pending = delayed ? holdHistoryReplies(f) : null;
+            f.paused = false;
+            f.watch(60);
+            await waitForCondition(() => f.entries()["live:100"]?.watchedSeconds === 60);
+            if (delayed) await waitForCondition(() => pending.length === 1);
+            const before = f.entries()["live:100"].sessionDetails[0];
+            const rewind = Date.parse("2026-09-17T23:58:55+09:00");
+            f.dom.window.Date.now = () => rewind + f.elapsed - 60_000;
+            f.watch(60);
+            if (!delayed) await waitForCondition(() => f.entries()["live:100"]?.watchedSeconds === 120);
+            f.watch(20);
+            if (!delayed) await waitForCondition(() => f.entries()["live:100"]?.watchedSeconds === 140);
+            dispatchTransition(f, "pagehide", false);
+            if (delayed) {
+                await waitForCondition(() => pending.length === 2);
+                for (const reply of pending.reverse()) reply();
+            }
+            const entry = f.entries()["live:100"];
+            assert.equal(entry.watchedSeconds, 140);
+            assert.deepEqual({ ...entry.dailySeconds }, { "2026-09-17": 65, [DAY]: 75 });
+            assert.equal(entry.sessionDetails.length, 1);
+            const after = entry.sessionDetails[0];
+            assert.equal(after.id, before.id);
+            assert.equal(after.enteredAt, rewind);
+            assert.equal(after.leftAt, before.leftAt);
+            assert.equal(after.closed, true);
+            assert.deepEqual(
+                after.watchedRanges.map((row) => row.endAt - row.startAt),
+                [80_000, 60_000]
+            );
+        }
+    );
+}

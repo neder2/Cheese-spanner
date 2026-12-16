@@ -115,7 +115,7 @@
 
     // 최신 줄에 확인 시각만 더할 때는 이전 제목을 읽지 않는다. 같은 방송에서 방제가 바뀐
     // 경우에만 앞선 줄을 복원해, 마지막으로 확인한 시각까지 넣은 뒤 기존 병합 규칙을 적용한다.
-    async function loadChangedTitles(store, items) {
+    async function loadChangedTitles(store, items, token) {
         const byChannel = new Map(items.map((item) => [item.channelId, item]));
         const changes = store.entries.filter((entry) => {
             if (!entry.archive) return false;
@@ -123,10 +123,17 @@
             return item?.liveId === entry.liveId && item.title !== entry.titleHistory.at(-1).title;
         });
         if (!changes.length) return store;
-        const archives = await storageGet(chrome.storage.local, changes.map(model.archiveKey));
+        const archives = await storageGet(chrome.storage.local, changes.map(model.archiveKey)).catch(() => null);
         const restored = new Map();
         for (const entry of changes) {
-            const full = model.joinArchive(entry, archives[model.archiveKey(entry)]);
+            if (token !== generation) return null;
+            const key = model.archiveKey(entry);
+            // 묶음 읽기가 실패한 경우에만 바뀐 위치별로 한 번씩 확인한다.
+            const data =
+                !archives && changes.length > 1
+                    ? await storageGet(chrome.storage.local, key).catch(() => null)
+                    : archives;
+            const full = model.joinArchive(entry, data?.[key]);
             // 복원하지 못한 방송은 archive를 그대로 남겨 병합에서 그 제목만 보류한다.
             if (full) restored.set(entry, full);
         }
@@ -154,7 +161,8 @@
         if (token !== generation) return;
         if (response && isAuthStatus(response.status)) paused.tabRetryAt = now + AUTH_RETRY_MS;
         // 탭에서 목록을 받지 못하면(탭 없음·스크립트 실패·네트워크 오류·5xx·로그인 필요) 같은 실행에서 워커 경로를 써요.
-        if (response?.status !== 200 && (force || store.retryAt <= now)) {
+        const useWorker = response?.status !== 200 && (force || store.retryAt <= now);
+        if (useWorker) {
             response = await readViaWorker();
             if (token !== generation) return;
             if (isAuthStatus(response.status)) paused.retryAt = now + AUTH_RETRY_MS;
@@ -162,7 +170,7 @@
         const pausedNow = Object.keys(paused).length > 0;
 
         const items = response?.status === 200 ? model.parseFollowingLives(response.json) : null;
-        const current = items && (await loadChangedTitles(store, items));
+        const current = items && (await loadChangedTitles(store, items, token));
         if (token !== generation) return;
         if (!current) {
             const clamped = store.retryAt !== saved.retryAt || store.tabRetryAt !== saved.tabRetryAt;
@@ -175,9 +183,12 @@
             legacyTitle: (title, channelName) => cleanEntryTitle(title, channelName, { suffix: "legacy" }),
         });
         if (token !== generation) return;
-        // 라이브가 하나도 없고 지우거나 새로 둘 대기 시각도 없으면 쓰지 않아요. 라이브 중이면 마지막 확인 시각을 갱신해요.
-        if (!items.length && !saved.retryAt && !saved.tabRetryAt && !pausedNow) return;
-        await storageSet(chrome.storage.local, model.storageUpdate(saved, { ...next, ...paused }));
+        // 다른 경로의 성공으로 아직 남은 로그인 대기를 해제하지 않는다.
+        if (store.tabRetryAt > now) next.tabRetryAt = store.tabRetryAt;
+        if (!useWorker && store.retryAt > now) next.retryAt = store.retryAt;
+        Object.assign(next, paused);
+        if (!items.length && saved.retryAt === next.retryAt && saved.tabRetryAt === next.tabRetryAt) return;
+        await storageSet(chrome.storage.local, model.storageUpdate(saved, next));
     }
 
     function refresh({ pollNow = false } = {}) {

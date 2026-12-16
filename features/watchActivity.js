@@ -45,6 +45,7 @@
         let retiredIds = new Set();
         let baselineAt = 0;
         let baselineChannelId = "";
+        let baselineSessionId = "";
         // Every message identity in the log at the move is retired whoever wrote it, so the previous channel's
         // messages stay out by identity even when React redraws them as new nodes before the next account check
         // answers, and even when that check confirms a different account than the one the rows were read for.
@@ -268,10 +269,13 @@
             if (!enabled) return;
             config = { ...next, since: Math.max(next.since || 0, Date.now()) };
             configKey = key;
-            if (config.channelId !== baselineChannelId) {
+            // 같은 채널의 다음 방송에서도 이전 행이 그대로 남는다. 서버 시각이 조금만 앞서도
+            // since만으로는 구별할 수 없어 세션이 바뀌면 이미 본 메시지와 현재 행을 함께 제외한다.
+            if (config.channelId !== baselineChannelId || config.sessionId !== baselineSessionId) {
                 // The first channel of the document has no previous channel whose rows could be left in the log.
                 const moved = Boolean(baselineChannelId);
                 baselineChannelId = config.channelId;
+                baselineSessionId = config.sessionId;
                 // Carried oldest first, so the limit drops earlier channels' identities before the last channel's.
                 const carried = [...retiredIds, ...observedOtherIds, ...observedOwnIds];
                 retiredIds = new Set();

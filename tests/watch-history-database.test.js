@@ -1236,6 +1236,9 @@ test("lossy migration leaves nested details and deletion barriers in local stora
         (row) => (row.sessionDetails = { broken: row.sessionDetails }),
         (row) => (row.sessionDetails[0].watchedRanges[0].endAt = 0),
         (row) => (row.sessionDetails[0].dailySeconds.invalid = 7),
+        (row) => (row.sessionDetails[0].dailySeconds.invalid = 0),
+        (row) => (row.dailySeconds["2026-02-30"] = 0),
+        (row) => row.sessionDetails[0].watchedRanges[0].startAt--,
         (row) => (row.retiredSessionCheckpoints = [{ watchedSeconds: 30 }]),
         (row) => (row.activities[0].kind = "invalid"),
         (row) => (row.activities[0].text = "a".repeat(401)),
@@ -1479,4 +1482,743 @@ test("partial deletion chooses the latest 20 distinct surviving titles after sor
         Array.from(row.titleHistory, (item) => item.title),
         Array.from({ length: 20 }, (_, i) => "제목 " + (i + 3))
     );
+});
+
+for (const scenario of [
+    "zero days",
+    "touching",
+    "overlapping and unordered",
+    "one millisecond gap",
+    "spaces in titles",
+]) {
+    test("equivalent legacy watch data migrates with " + scenario, async () => {
+        const { store, backup, merger } = load();
+        const source = store.applyMutation(null, snapshot({ activities: [chat(1)] }), NOW).history;
+        const entry = source.entries["live:100"];
+        const session = entry.sessionDetails[0];
+        const endAt = session.leftAt;
+        if (scenario === "spaces in titles") {
+            entry.title = session.title = "  방송  ";
+        } else if (scenario === "zero days") {
+            entry.dailySeconds["2026-09-27"] = 0;
+            session.dailySeconds["2026-09-27"] = 0;
+        } else {
+            session.watchedRanges = [
+                { startAt: ENTERED, endAt: ENTERED + 30000 },
+                { startAt: ENTERED + 30000, endAt: endAt - 1 },
+            ];
+            if (scenario === "one millisecond gap") session.watchedRanges[1].startAt++;
+            if (scenario === "overlapping and unordered") {
+                session.watchedRanges[1].startAt--;
+                session.watchedRanges.reverse();
+            }
+        }
+        const file = backup.createBackup(source, { extensionVersion: "1.5.2", now: NOW });
+        const restored = merger.mergeBackup(undefined, file, { now: NOW }).history;
+        const h = openWorker();
+        h.local[h.storage.key] = plain(restored);
+        const migrated = (await h.read()).entries[entry.id];
+        assert.equal(migrated.title, entry.title);
+        assert.equal(migrated.sessionDetails[0].title, session.title);
+        assert.deepEqual(plain(migrated.dailySeconds), { "2026-09-28": 60 });
+        assert.deepEqual(plain(migrated.sessionDetails[0].dailySeconds), plain(migrated.dailySeconds));
+        assert.deepEqual(
+            plain(migrated.sessionDetails[0].watchedRanges),
+            scenario === "one millisecond gap"
+                ? plain(session.watchedRanges)
+                : [{ startAt: ENTERED, endAt: session.watchedRanges.length === 1 ? endAt : endAt - 1 }]
+        );
+        const next = h.restart();
+        assert.equal((await next.send(request("export"))).ok, true);
+        const preview = await next.send(request("preview", { backup: file }));
+        assert.equal(preview.result.summary.unchanged, 1);
+        assert.equal((await next.mutate(snapshot({ seconds: 90 }))).status, "applied");
+        assert.equal((await next.read()).entries[entry.id].watchedSeconds, 90);
+    });
+}
+
+async function legacyWithRecent() {
+    const legacy = harness();
+    const { key, recentKey } = legacy.context.CheeseSpanner.utils.watchHistoryStorage;
+    const entries = oldRows(129);
+    const history = load().store.applyMutation(
+        { entries },
+        snapshot({ activities: [chat(1), chat(2, "donation")] }),
+        NOW
+    ).history;
+    Object.assign(history.entries["live:100"], {
+        liveOpenDate: "2026-09-28 11:40:00",
+        thumbnailUrl: "https://livecloud-thumb.naver.net/broadcast/test.jpg",
+        videoNo: "123",
+        titleHistory: [{ title: "기존 제목", firstSeenAt: ENTERED, lastSeenAt: NOW - 1 }],
+    });
+    legacy.local[key] = plain(history);
+    await legacy.context.enqueueWatchHistoryMutation(snapshot({ seconds: 90 }));
+    assert.equal(legacy.local[recentKey].entries["live:100"].watchedSeconds, 90);
+    return legacy.local;
+}
+
+test("recent updates retain prior details and totals on restart", async () => {
+    const h = openWorker({ local: await legacyWithRecent() });
+    await h.read();
+    const after = (await h.restart().read()).entries["live:100"];
+    assert.equal(after.watchedSeconds, 90);
+    assert.equal(after.sessionDetails.length, 1);
+    assert.equal(after.activities.length, 2);
+    assert.equal(after.activityDaily["2026-09-28"].donationCheese, 1000);
+});
+
+for (const [label, damage] of [
+    ["missing activities", (row) => delete row.activities],
+    ["missing session details", (row) => delete row.sessionDetails],
+    [
+        "id alone",
+        (row) => {
+            for (const key of Object.keys(row)) if (key !== "id") delete row[key];
+        },
+    ],
+    ["empty activity list", (row) => (row.activities = [])],
+    ["missing donation", (row) => row.activities.pop()],
+    ["missing activity counts", (row) => delete row.activityDaily],
+    ["missing watch time", (row) => delete row.watchedSeconds],
+    ["reduced watch time", (row) => (row.watchedSeconds = 1)],
+    ["missing daily totals", (row) => (row.dailySeconds = {})],
+    ["missing interval", (row) => (row.sessionDetails[0].watchedRanges = [])],
+    ["clipped first millisecond", (row) => row.sessionDetails[0].watchedRanges[0].startAt++],
+    ["substituted session", (row) => (row.sessionDetails[0].id = "different")],
+    ["substituted channel", (row) => (row.channelId = "different")],
+    ["missing live id", (row) => delete row.liveId],
+    ["missing channel name", (row) => delete row.channelName],
+    ["missing opening time", (row) => delete row.liveOpenDate],
+    ["missing thumbnail", (row) => delete row.thumbnailUrl],
+    ["missing legacy replay number", (row) => delete row.videoNo],
+    ["missing first title observation", (row) => delete row.titleHistory[0].firstSeenAt],
+    ["missing last title observation", (row) => delete row.titleHistory[0].lastSeenAt],
+]) {
+    test("an incomplete recent replacement leaves both keys intact with " + label, async () => {
+        const h = openWorker({ local: await legacyWithRecent() });
+        const { recentKey } = h.storage;
+        damage(h.local[recentKey].entries["live:100"]);
+        const before = plain(h.local);
+        await assert.rejects(h.read(), { code: "MIGRATION_BLOCKED" });
+        const restarted = h.restart();
+        await assert.rejects(restarted.mutate(snapshot()), { code: "MIGRATION_BLOCKED" });
+        assert.deepEqual(h.local, before);
+        const fallback = harness({ local: h.local });
+        await assert.rejects(fallback.context.enqueueWatchHistoryMutation(snapshot({ seconds: 100 })));
+        assert.deepEqual(h.local, before);
+    });
+}
+
+test("hex channel case changes allow session growth, activity, alias migration and backup without changing identity", async () => {
+    const h = openWorker();
+    const lower = "ab".repeat(16);
+    const upper = lower.toUpperCase();
+    const source = "channel:" + "aB".repeat(16) + ":provisional:session-a";
+    const update = (channelId, details = {}) => {
+        const op = snapshot(details);
+        op.entry.channelId = channelId;
+        return h.mutate(op);
+    };
+    await update(upper);
+    assert.equal((await update(lower, { seconds: 90, activities: [chat(1)] })).status, "applied");
+    assert.equal((await update(lower, { id: source, sessionId: "other" })).status, "applied");
+    assert.equal(
+        (await h.mutate({ kind: "migrateRecordId", sourceRecordId: source, targetRecordId: "live:100" })).status,
+        "applied"
+    );
+    assert.equal((await update(lower, { id: source, sessionId: "other", seconds: 70 })).status, "applied");
+    assert.equal((await update("cd".repeat(16), { seconds: 100 })).reason, "channel-mismatch");
+    const next = h.restart();
+    const saved = (await next.read()).entries["live:100"];
+    assert.equal(saved.watchedSeconds, 160);
+    assert.equal(saved.activities.length, 1);
+    const exported = await next.send(request("export"));
+    assert.equal(exported.ok, true);
+    const target = openWorker();
+    const file = exported.result.backup;
+    const preview = await target.send(request("preview", { backup: file }));
+    assert.equal(preview.ok, true);
+    assert.equal(
+        (await target.send(request("import", { backup: file, confirmationToken: preview.result.confirmationToken })))
+            .result.status,
+        "applied"
+    );
+    const other = openWorker();
+    const mixed = snapshot();
+    mixed.entry.channelId = "Channel-a";
+    await other.mutate(mixed);
+    assert.equal((await other.mutate(snapshot())).reason, "channel-mismatch");
+});
+
+test("recent storage can roll off the oldest of 201 ranges without filling gaps", async () => {
+    const legacy = harness();
+    const { key, recentKey } = legacy.context.CheeseSpanner.utils.watchHistoryStorage;
+    const history = load().store.applyMutation({ entries: oldRows(129) }, rollingSnapshot(200), NOW).history;
+    legacy.local[key] = plain(history);
+    await legacy.context.enqueueWatchHistoryMutation(rollingSnapshot(201));
+    const saved = legacy.local[recentKey].entries["live:100"];
+    assert.equal(saved.sessionDetails[0].watchedRanges.length, 200);
+    const h = openWorker({ local: legacy.local });
+    const moved = (await h.read()).entries["live:100"];
+    assert.deepEqual(plain(moved.sessionDetails[0].watchedRanges), rollingSnapshot(201).session.watchedRanges);
+});
+
+test("recent storage can retire the oldest of 301 sessions without losing its totals", async () => {
+    const legacy = harness();
+    const { key, recentKey } = legacy.context.CheeseSpanner.utils.watchHistoryStorage;
+    const details = Array.from(
+        { length: 300 },
+        (_, i) => snapshot({ sessionId: "old-" + i, enteredAt: ENTERED - 600000 + i * 1000 }).session
+    );
+    const before = {
+        ...oldRows(1)[0],
+        id: "live:100",
+        firstWatchedAt: details[0].enteredAt,
+        lastWatchedAt: details.at(-1).leftAt,
+        watchedSeconds: 18000,
+        sessions: 300,
+        dailySeconds: { "2026-09-28": 18000 },
+        sessionDetails: details,
+    };
+    legacy.local[key] = {
+        entries: Object.fromEntries([...oldRows(129), before].map((row) => [row.id, row])),
+        updatedAt: NOW - 1,
+    };
+    await legacy.context.enqueueWatchHistoryMutation(snapshot());
+    assert.equal(legacy.local[recentKey].entries[before.id].sessionDetails.length, 300);
+    const h = openWorker({ local: legacy.local });
+    const moved = (await h.read()).entries[before.id];
+    assert.equal(moved.watchedSeconds, 18060);
+    assert.equal(moved.retiredSessionCheckpoints.length, 1);
+    assert.equal(moved.retiredSessionCheckpoints[0].id, details[0].id);
+});
+
+for (const [label, damage] of [
+    ["intact", null],
+    ["closed state", (row) => delete row.sessionDetails.find((s) => s.id === "session-a").closed],
+    ["session title", (row) => delete row.sessionDetails.find((s) => s.id === "session-a").title],
+    ["replay video", (row) => delete row.replayVideoNo],
+    ["title history", (row) => delete row.titleHistory],
+    ["restore scope", (row) => delete row.backupRestore],
+    ["empty restore scopes", (row) => (row.backupRestore.scopes = [])],
+]) {
+    test("a recent update to a restored broadcast checks metadata with " + label, async () => {
+        const { store, backup, merger } = load();
+        const id = "live:100";
+        const original = store.applyMutation({}, snapshot({ activities: [chat(1)] }), NOW).history;
+        original.entries[id].titleHistory = ["채널 - 최초 방송"];
+        original.entries[id].replayVideoNo = "12345";
+        const file = backup.createBackup(original, { now: NOW, extensionVersion: "1.5.2" });
+        const base = store.normalizeStoredHistory({ entries: oldRows(129), tombstones: { [id]: ENTERED + 5000 } });
+        const restored = merger.mergeBackup(base, file, { now: NOW + 1 }).history;
+        const legacy = harness();
+        const { key, recentKey } = legacy.context.CheeseSpanner.utils.watchHistoryStorage;
+        legacy.local[key] = plain(restored);
+        const op = snapshot({ sessionId: "later", enteredAt: ENTERED + 10000 });
+        assert.equal((await legacy.context.enqueueWatchHistoryMutation(op)).status, "applied");
+        const recent = legacy.local[recentKey].entries[id];
+        assert.equal(recent.backupRestore.scopes.length, 1);
+        const h = openWorker({ local: legacy.local });
+        if (damage) {
+            damage(recent);
+            const before = plain(h.local);
+            await assert.rejects(h.read(), { code: "MIGRATION_BLOCKED" });
+            assert.deepEqual(h.local, before);
+        } else {
+            const saved = (await h.read()).entries[id];
+            assert.equal(saved.sessionDetails.length, 2);
+            assert.equal(saved.sessionDetails.find((s) => s.id === "session-a").closed, true);
+            assert.equal(saved.replayVideoNo, "12345");
+            assert.equal(saved.titleHistory[0].title, "채널 - 최초 방송");
+            assert.deepEqual(plain(saved.backupRestore), plain(restored.entries[id].backupRestore));
+        }
+    });
+}
+
+test("a full recent title list can roll over to the next title", async () => {
+    const legacy = harness();
+    const { key, recentKey } = legacy.context.CheeseSpanner.utils.watchHistoryStorage;
+    const history = load().store.applyMutation({ entries: oldRows(129) }, snapshot(), NOW).history;
+    const titles = Array.from({ length: 20 }, (_, i) => ({
+        title: "제목 " + i,
+        firstSeenAt: ENTERED + i,
+        lastSeenAt: ENTERED + i,
+    }));
+    history.entries["live:100"].titleHistory = titles;
+    legacy.local[key] = plain(history);
+    const op = snapshot({ seconds: 90 });
+    op.entry.titleHistory = [{ title: "바뀐 제목", firstSeenAt: ENTERED + 30000, lastSeenAt: ENTERED + 30000 }];
+    await legacy.context.enqueueWatchHistoryMutation(op);
+    assert.equal(legacy.local[recentKey].entries["live:100"].titleHistory.length, 20);
+    const moved = (await openWorker({ local: legacy.local }).read()).entries["live:100"];
+    assert.deepEqual(plain(moved.titleHistory), [...titles.slice(1), ...op.entry.titleHistory]);
+});
+
+for (const timing of ["before", "after"]) {
+    test(
+        "a provisional save " + timing + " live deletion cannot restore the deleted broadcast at first link",
+        async () => {
+            const h = openWorker();
+            const sourceRecordId = "channel:channel-a:provisional:b";
+            const targetRecordId = "live:100";
+            const link = { kind: "migrateRecordId", sourceRecordId, targetRecordId };
+            const old = snapshot({ id: sourceRecordId, sessionId: "b", seconds: 30 });
+            await h.mutate(snapshot({ activities: [chat(1)] }));
+            if (timing === "before") await h.mutate(old);
+            await h.mutate({ kind: "deleteEntries", entryIds: [targetRecordId], cutoffAt: NOW });
+            if (timing === "after") await h.mutate(old);
+            const linked = h.restart();
+            await linked.mutate(link);
+            const saved = await linked.restart().read();
+            assert.deepEqual(Object.keys(saved.entries), []);
+            assert.equal(saved.tombstones[targetRecordId], NOW);
+            for (const id of [sourceRecordId, targetRecordId]) {
+                assert.equal((await linked.mutate(snapshot({ id, sessionId: "b", seconds: 100 }))).reason, "deleted");
+            }
+            await linked.mutate(snapshot({ sessionId: "fresh", enteredAt: NOW + 1, seconds: 15 }));
+            await linked.mutate(link);
+            const fresh = (await linked.restart().read()).entries[targetRecordId];
+            assert.equal(fresh.watchedSeconds, 15);
+            assert.deepEqual(plain(fresh.sessionDetails.map((row) => row.id)), ["fresh"]);
+        }
+    );
+}
+
+test("tombstone compaction cannot delete a live entry or donations during a later unrelated link", async () => {
+    const h = openWorker();
+    const sourceRecordId = "channel:channel-a:provisional:b";
+    const targetRecordId = "live:100";
+    await h.mutate(snapshot({ activities: [chat(1, "donation")] }));
+    await h.mutate({
+        kind: "deleteEntries",
+        entryIds: Array.from({ length: 2000 }, (_, i) => "live:gone-" + i),
+        cutoffAt: NOW - 40000,
+    });
+    await h.mutate({ kind: "deleteEntries", entryIds: ["live:gone-last"], cutoffAt: NOW - 20000 });
+    const s = h.restart();
+    assert.equal((await s.read()).compactedSessionBarrierAt, NOW - 40000);
+    await s.mutate(snapshot({ id: sourceRecordId, sessionId: "b", enteredAt: NOW + 1, seconds: 10 }));
+    await s.mutate({ kind: "migrateRecordId", sourceRecordId, targetRecordId });
+    const moved = (await s.restart().read()).entries[targetRecordId];
+    assert.equal(moved.watchedSeconds, 70);
+    assert.equal(moved.activities[0].id, chat(1, "donation").id);
+    assert.equal(moved.activityDaily["2026-09-28"].donationCheese, 1000);
+    assert.equal((await s.mutate(snapshot({ id: "live:gone-0" }))).reason, "deleted");
+});
+
+for (const mode of ["migration", "backup"]) {
+    test("adjacent valid ranges spanning the per-range limit survive " + mode + " and the next save", async () => {
+        const { store, backup } = load();
+        const source = store.applyMutation({}, snapshot(), NOW).history;
+        const row = source.entries["live:100"];
+        const session = row.sessionDetails[0];
+        const day = 86400000;
+        const start = ENTERED - 367 * day;
+        row.firstWatchedAt = session.enteredAt = start;
+        session.watchedRanges = [
+            { startAt: start, endAt: start + 366 * day },
+            { startAt: start + 366 * day, endAt: session.leftAt },
+        ];
+        const file = backup.createBackup(source, { extensionVersion: "1.5.2", now: NOW });
+        const h = openWorker();
+        if (mode === "migration") h.local[h.storage.key] = plain(source);
+        else {
+            const preview = await h.send(request("preview", { backup: file }));
+            assert.equal(preview.ok, true);
+            assert.equal(
+                (await h.send(request("import", { backup: file, confirmationToken: preview.result.confirmationToken })))
+                    .result.status,
+                "applied"
+            );
+        }
+        const saved = (await h.read()).entries[row.id];
+        assert.deepEqual(plain(saved.sessionDetails[0].watchedRanges), plain(session.watchedRanges));
+        const repeated = await h.send(request("preview", { backup: file }));
+        assert.equal(repeated.result.summary.unchanged, 1);
+        const final = h.restart();
+        const op = snapshot({ seconds: 60 });
+        op.entry.firstWatchedAt = op.session.enteredAt = start;
+        op.session.watchedRanges = plain(session.watchedRanges);
+        await final.mutate(op);
+        const exported = await final.restart().send(request("export"));
+        assert.equal(exported.ok, true);
+        assert.deepEqual(
+            plain(exported.result.backup.records[0].watch.sessionDetails[0].watchedRanges),
+            plain(session.watchedRanges)
+        );
+    });
+}
+
+test("a confirmed broadcast ID cannot be replaced by a conflicting session, chat or alias", async () => {
+    const h = openWorker();
+    const sourceRecordId = "channel:channel-a:provisional:b";
+    const targetRecordId = "live:100";
+    const watch = snapshot({ activities: [chat(1)] });
+    watch.entry.liveId = "333";
+    for (const kind of ["upsertSessionSnapshot", "appendActivities"]) {
+        const result = await h.send(mutation({ ...watch, kind }), h.live);
+        assert.equal(result.ok, true);
+        assert.equal(result.result.reason, "live-mismatch");
+    }
+    assert.deepEqual(Object.keys((await h.read()).entries), []);
+    const source = snapshot({ id: sourceRecordId, sessionId: "b", seconds: 45 });
+    source.entry.liveId = "333";
+    await h.mutate(source);
+    await h.mutate(snapshot({ activities: [chat(2, "donation")] }));
+    const stored = plain(await h.read());
+    const next = h.restart();
+    const conflicting = snapshot({ id: sourceRecordId, sessionId: "b", seconds: 60 });
+    conflicting.entry.liveId = "100";
+    assert.equal((await next.mutate(conflicting)).reason, "live-mismatch");
+    const link = { kind: "migrateRecordId", sourceRecordId, targetRecordId };
+    assert.equal((await next.mutate(link)).reason, "live-mismatch");
+    assert.deepEqual(plain(await next.restart().read()), stored);
+    assert.equal((await next.mutate({ ...link, targetRecordId: "live:333" })).status, "applied");
+    const final = (await next.restart().read()).entries;
+    assert.equal(final["live:333"].watchedSeconds, 45);
+    assert.equal(final[targetRecordId].watchedSeconds, 60);
+    assert.equal(final[targetRecordId].activities[0].id, chat(2, "donation").id);
+});
+
+for (const legacyIsLive of [true, false]) {
+    test(
+        "an undated legacy aggregate survives a link without deletion barriers on the " +
+            (legacyIsLive ? "live" : "provisional") +
+            " side",
+        async () => {
+            const h = openWorker();
+            const sourceRecordId = "channel:channel-a:provisional:b";
+            const targetRecordId = "live:100";
+            const id = legacyIsLive ? targetRecordId : sourceRecordId;
+            h.local[h.storage.key] = {
+                entries: { [id]: { id, channelId: "channel-a", watchedSeconds: 7200, sessions: 2 } },
+            };
+            await h.mutate(legacyIsLive ? snapshot({ id: sourceRecordId, sessionId: "b", seconds: 45 }) : snapshot());
+            const link = { kind: "migrateRecordId", sourceRecordId, targetRecordId };
+            await h.mutate(link);
+            await h.restart().mutate(link);
+            const merged = (await h.restart().read()).entries[targetRecordId];
+            assert.equal(merged.watchedSeconds, 7200 + (legacyIsLive ? 45 : 60));
+            assert.equal(merged.sessions, 3);
+            assert.equal(merged.sessionDetails.length, 1);
+        }
+    );
+}
+
+for (const removed of [false, true]) {
+    test(
+        "an uncertain compacted deletion keeps the provisional row separate when the live entry was " +
+            (removed ? "deleted" : "retained"),
+        async () => {
+            const h = openWorker();
+            const sourceRecordId = "channel:channel-a:provisional:b";
+            const targetRecordId = "live:100";
+            await h.mutate(snapshot({ id: sourceRecordId, sessionId: "b", seconds: 45 }));
+            await h.mutate(snapshot({ activities: [chat(1, "donation")] }));
+            if (removed) await h.mutate({ kind: "deleteEntries", entryIds: [targetRecordId], cutoffAt: NOW - 30000 });
+            await h.mutate({
+                kind: "deleteEntries",
+                entryIds: Array.from({ length: 2000 }, (_, i) => "live:gone-" + i),
+                cutoffAt: NOW - 20000,
+            });
+            await h.mutate({ kind: "deleteEntries", entryIds: ["live:gone-last"], cutoffAt: NOW - 10000 });
+            const before = plain(await h.read());
+            assert.ok(before.compactedSessionBarrierAt > ENTERED);
+            assert.equal(before.tombstones[targetRecordId], undefined);
+            const worker = h.restart();
+            const link = { kind: "migrateRecordId", sourceRecordId, targetRecordId };
+            assert.equal((await worker.mutate(link)).reason, "ambiguous-history");
+            assert.deepEqual(plain(await worker.restart().read()), before);
+            assert.equal(
+                (await worker.mutate(snapshot({ id: sourceRecordId, sessionId: "b", seconds: 65 }))).reason,
+                "deleted"
+            );
+            assert.equal(
+                (await worker.mutate(snapshot({ sessionId: "new", enteredAt: NOW + 1, seconds: 10 }))).status,
+                "applied"
+            );
+            const final = await worker.restart().read();
+            assert.equal(final.entries[sourceRecordId].watchedSeconds, 45);
+            assert.equal(final.entries[targetRecordId].watchedSeconds, removed ? 10 : 70);
+        }
+    );
+}
+
+function watchLocalChanges(h) {
+    const listeners = new Set();
+    h.context.chrome.storage.local.onChanged = {
+        addListener(fn) {
+            listeners.add(fn);
+        },
+        removeListener(fn) {
+            listeners.delete(fn);
+        },
+    };
+    return {
+        count: () => listeners.size,
+        fire: (key) => {
+            for (const fn of [...listeners]) fn({ [key]: { newValue: h.local[key] } });
+        },
+    };
+}
+
+test("a burst of failed migrations reads the damaged source once and retries immediately on either key change", async () => {
+    const h = openWorker();
+    const { key, recentKey } = h.storage;
+    const changes = watchLocalChanges(h);
+    const row = { ...oldRows(1)[0], activities: { broken: true } };
+    h.local[key] = { updatedAt: 3, entries: {}, recentRequired: true };
+    h.local[recentKey] = { baseUpdatedAt: 3, updatedAt: 4, entries: { [row.id]: row } };
+    const input = plain(h.local);
+    for (const expectedReads of [1, 2]) {
+        const results = await Promise.all(
+            Array.from({ length: 12 }, (_, i) => (i % 2 ? h.send(h.query()) : h.send(request("export"))))
+        );
+        for (const result of results) assert.equal(result.code ?? result.error?.code, "MIGRATION_BLOCKED");
+        assert.equal(h.counts().reads, expectedReads);
+        assert.equal(changes.count(), 1);
+        changes.fire("unrelated");
+        await assert.rejects(h.mutate(snapshot()), { code: "MIGRATION_BLOCKED" });
+        assert.equal(h.counts().reads, expectedReads);
+        assert.equal(h.counts().writes, 0);
+        assert.deepEqual(h.local, input);
+        changes.fire(expectedReads === 1 ? key : recentKey);
+        assert.equal(changes.count(), 0);
+    }
+    row.activities = [chat(1)];
+    const repaired = await h.read();
+    assert.equal(h.counts().reads, 3);
+    assert.equal(repaired.entries[row.id].activities[0].id, row.activities[0].id);
+    assert.equal(h.local[key].database, h.storage.database);
+    assert.equal(changes.count(), 0);
+});
+
+test("migration backoff expires on missed events and clock rollback without caching transient storage errors", async () => {
+    const h = openWorker();
+    const changes = watchLocalChanges(h);
+    h.local[h.storage.key] = { entries: { bad: { id: "bad" } } };
+    h.failRead();
+    await assert.rejects(h.read(), { message: "read failed" });
+    assert.equal(changes.count(), 0);
+    await assert.rejects(h.read(), { code: "MIGRATION_BLOCKED" });
+    await assert.rejects(h.read(), { code: "MIGRATION_BLOCKED" });
+    assert.equal(h.counts().reads, 2);
+    h.setNow(NOW - 1000);
+    await assert.rejects(h.read(), { code: "MIGRATION_BLOCKED" });
+    assert.equal(h.counts().reads, 3);
+    assert.equal(changes.count(), 1);
+    h.setNow(NOW + 30000);
+    h.local[h.storage.key] = { entries: oldRows(2) };
+    assert.equal(Object.keys((await h.read()).entries).length, 2);
+    assert.equal(h.counts().reads, 4);
+    assert.equal(changes.count(), 0);
+});
+
+test("ranking combines overlapping sessions for mixed-case hex IDs across incremental changes and restarts", async () => {
+    const h = openWorker();
+    const lower = "ab".repeat(16);
+    const ranked = async (worker) =>
+        plain((await worker.send({ ...worker.query(), view: "ranking" }, worker.live)).history.seconds);
+    const store = async (id, channelId, enteredAt, seconds) => {
+        const op = snapshot({ id, sessionId: id, enteredAt, seconds });
+        op.entry.channelId = channelId;
+        await h.mutate(op);
+    };
+    await store("live:first", lower.toUpperCase(), ENTERED, 60);
+    assert.deepEqual(await ranked(h), [[lower, 60]]);
+    await store("live:second", lower, ENTERED + 30000, 60);
+    assert.deepEqual(await ranked(h), [[lower, 90]]);
+    assert.deepEqual(await ranked(h.restart()), [[lower, 90]]);
+    await h.mutate({ kind: "deleteEntries", entryIds: ["live:second"], cutoffAt: NOW });
+    assert.deepEqual(await ranked(h), [[lower, 60]]);
+    assert.equal((await h.read()).entries["live:first"].channelId, lower.toUpperCase());
+});
+
+test("a delayed history lookup cannot overwrite a newer replay number or save to another broadcast", async () => {
+    const h = openWorker();
+    const channelId = "ab".repeat(16);
+    const op = snapshot();
+    op.entry.channelId = channelId;
+    await h.mutate(op);
+    const setLink = (videoNo, expected) =>
+        h.send(mutation({ kind: "setReplayVideoNo", recordId: op.recordId, videoNo, expected }));
+    const expected = { channelId: channelId.toUpperCase(), liveId: "100" };
+    for (const bad of [
+        { ...expected, liveId: "500" },
+        { ...expected, channelId: "cd".repeat(16) },
+    ]) {
+        const response = await setLink("1234", bad);
+        assert.equal(response.result.reason, "record-changed");
+        assert.equal((await h.read()).entries[op.recordId].replayVideoNo, undefined);
+    }
+    assert.equal((await setLink("5678", expected)).result.status, "applied");
+    const before = plain(await h.read());
+    assert.equal((await setLink("1234", expected)).result.reason, "record-changed");
+    assert.deepEqual(plain(await h.restart().read()), before);
+    assert.equal((await setLink("5678", expected)).result.status, "unchanged");
+});
+
+test("a retained alias cannot redirect another channel after deletion, including through a file", async () => {
+    const { store, backup } = load();
+    const h = openWorker();
+    const sourceRecordId = "channel:channel-a:provisional:b";
+    const targetRecordId = "live:100";
+    await h.mutate(snapshot({ id: sourceRecordId, sessionId: "b" }));
+    await h.mutate({ kind: "migrateRecordId", sourceRecordId, targetRecordId });
+    await h.mutate({ kind: "deleteEntries", entryIds: [targetRecordId], cutoffAt: NOW });
+    const next = h.restart();
+    const before = plain(await next.read());
+    for (const channelId of ["channel-b", ""]) {
+        const fresh = snapshot({ sessionId: "c", enteredAt: NOW + 10, seconds: 10 });
+        fresh.entry.channelId = channelId;
+        assert.equal((await next.mutate(fresh)).reason, "channel-mismatch");
+        const src = store.applyMutation({}, fresh, NOW + 11000).history;
+        const file = backup.createBackup(src, { extensionVersion: "1.5.2", now: NOW + 11000 });
+        const preview = await next.send(request("preview", { backup: file }));
+        assert.equal(preview.result.items[0].reason, "identity-conflict");
+        assert.deepEqual(plain(await next.read()), before);
+    }
+    assert.equal((await next.mutate(snapshot({ sessionId: "c", enteredAt: NOW + 10, seconds: 10 }))).status, "applied");
+    const exported = await next.restart().send(request("export"));
+    assert.equal(exported.ok, true);
+    assert.equal(exported.result.backup.recordAliases.length, 1);
+});
+
+test("a missing channel can be filled from a retained provisional record but never from its tombstone", async () => {
+    for (const deleted of [false, true]) {
+        const h = openWorker();
+        const sourceRecordId = "channel:channel-a:provisional:b";
+        const targetRecordId = "live:100";
+        const old = snapshot();
+        old.entry.channelId = "";
+        await h.mutate(old);
+        await h.mutate(snapshot({ id: sourceRecordId, sessionId: "b", seconds: 30 }));
+        if (deleted) await h.mutate({ kind: "deleteEntries", entryIds: [sourceRecordId], cutoffAt: NOW });
+        const result = await h.mutate({ kind: "migrateRecordId", sourceRecordId, targetRecordId });
+        assert.equal(result.status, deleted ? "ignored" : "applied");
+        const out = await h.restart().send(request("export"));
+        assert.equal(out.ok, true);
+        assert.equal(out.result.backup.records[0].channelId, deleted ? "" : "channel-a");
+        assert.equal(out.result.backup.recordAliases.length, deleted ? 0 : 1);
+    }
+});
+
+test("recent title rotation retains new observations after the oldest title rolls off", async () => {
+    const legacy = harness();
+    const { key, recentKey } = legacy.context.CheeseSpanner.utils.watchHistoryStorage;
+    const history = load().store.applyMutation({ entries: oldRows(129) }, snapshot(), NOW).history;
+    history.entries["live:100"].titleHistory = Array.from({ length: 20 }, (_, i) => ({
+        title: "방송 " + i,
+        firstSeenAt: ENTERED + i,
+        lastSeenAt: ENTERED + i + 1,
+    }));
+    legacy.local[key] = plain(history);
+    const updated = snapshot({ seconds: 90 });
+    updated.entry.titleHistory = [{ title: "방송 20", firstSeenAt: NOW - 10, lastSeenAt: NOW }];
+    updated.entry.channelName = "변경한 채널명";
+    await legacy.context.enqueueWatchHistoryMutation(updated);
+    assert.ok(legacy.local[recentKey]);
+    const current = openWorker({ local: legacy.local });
+    const row = (await current.read()).entries["live:100"];
+    assert.equal(row.channelName, "변경한 채널명");
+    assert.equal(row.titleHistory.length, 20);
+    assert.equal(row.titleHistory[0].title, "방송 1");
+    assert.equal(row.titleHistory.at(-1).title, "방송 20");
+});
+
+test("migration refuses conflicting broadcast identities and truncated metadata before replacing the original", async () => {
+    const { store } = load();
+    const source = store.applyMutation(null, snapshot({ activities: [chat(1)] }), NOW).history;
+    for (const damage of [
+        (row) => (row.title = "x".repeat(501)),
+        (row) => (row.channelId = "bad channel id"),
+        (row) => (row.liveId = "999"),
+        (row) => (row.liveUrl = "https://chzzk.naver.com/live/channel-b"),
+        (row, history) => (history.entries = { "live:999": row }),
+        (row, history) => {
+            row.id = "channel:channel-b:provisional:tab-b";
+            row.liveId = "";
+            history.entries = { [row.id]: row };
+        },
+    ]) {
+        const worker = openWorker();
+        const raw = plain(source);
+        damage(raw.entries["live:100"], raw);
+        worker.local[worker.storage.key] = plain(raw);
+        await assert.rejects(worker.read(), { code: "MIGRATION_BLOCKED" }, String(damage));
+        await assert.rejects(worker.restart().mutate(snapshot()));
+        assert.deepEqual(worker.local, { [worker.storage.key]: raw });
+        assert.equal(worker.counts().writes, 0);
+    }
+});
+
+test("legacy epoch dates, equivalent channel URLs and unkeyed rows retain their meaning after migration and restore", async () => {
+    const { store, backup } = load();
+    const worker = openWorker();
+    const source = store.applyMutation({}, snapshot(), NOW).history;
+    const entry = source.entries["live:100"];
+    const channel = "aB".repeat(16);
+    entry.liveOpenDate = ENTERED;
+    entry.channelId = channel;
+    entry.liveUrl = "https://chzzk.naver.com/live/" + channel.toUpperCase() + "/?from=history";
+    source.entries = { legacyIndex: entry };
+    worker.local[worker.storage.key] = plain(source);
+    const before = backup.createBackup(source, { extensionVersion: "1.5.2", now: NOW });
+    assert.equal(before.records[0].liveUrl, "https://chzzk.naver.com/live/" + channel);
+    assert.equal(Date.parse(before.records[0].liveOpenDate), ENTERED);
+    assert.equal((await worker.read()).entries[entry.id].liveOpenDate, ENTERED);
+    const exported = await worker.restart().send(request("export"));
+    assert.equal(exported.ok, true);
+    assert.deepEqual(plain(exported.result.backup.records), plain(before.records));
+    const target = openWorker();
+    const file = exported.result.backup;
+    const preview = await target.send(request("preview", { backup: file }));
+    assert.equal(preview.ok, true);
+    const restored = await target.send(
+        request("import", { backup: file, confirmationToken: preview.result.confirmationToken })
+    );
+    assert.equal(restored.result.status, "applied");
+    assert.equal(Date.parse((await target.restart().read()).entries[entry.id].liveOpenDate), ENTERED);
+});
+
+test("unusable opening dates cannot poison a whole export or erase a known date on a later snapshot", async () => {
+    const h = openWorker();
+    const saved = "2026-09-28 11:40:00";
+    const op = snapshot();
+    op.entry.liveOpenDate = saved;
+    await h.mutate(op);
+    for (const [index, value] of [
+        "0000-00-00 00:00:00",
+        "2026-02-30 10:00:00",
+        "3000-01-01 00:00:00",
+        "n/a",
+    ].entries()) {
+        const update = snapshot({ seconds: 61 + index });
+        update.entry.liveOpenDate = value;
+        await h.mutate(update);
+        const newRecord = snapshot({ id: "live:bad-" + index });
+        newRecord.entry.liveOpenDate = value;
+        await h.mutate(newRecord);
+    }
+    for (const [i, value] of [String(ENTERED), String(ENTERED / 1000)].entries()) {
+        const next = snapshot({ id: "live:epoch-" + i });
+        next.entry.liveOpenDate = value;
+        await h.mutate(next);
+    }
+    const pending = snapshot({ id: "channel:channel-a:provisional:session-a" });
+    delete pending.entry.channelId;
+    await h.mutate(pending);
+    const bad = await h.mutate(snapshot({ id: "live:100:extra" }));
+    assert.equal(bad.status, "ignored");
+    const records = (await h.restart().send(request("export"))).result.backup.records;
+    assert.equal(records.length, 8);
+    const row = records.find((r) => r.id === "live:100");
+    assert.equal(row.liveOpenDate, saved);
+    assert.equal(row.watch.watchedSeconds, 64);
+    assert.equal(records.find((r) => r.id === pending.recordId).channelId, "channel-a");
+    for (const record of records) {
+        if (record.id.startsWith("live:epoch-")) assert.equal(Date.parse(record.liveOpenDate), ENTERED);
+        if (record.id.startsWith("live:bad-")) assert.equal(record.liveOpenDate, "");
+    }
 });

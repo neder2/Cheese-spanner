@@ -3,6 +3,8 @@
     "use strict";
     const backup = globalThis.CheeseSpannerWatchHistoryBackup;
     const { LIMITS } = backup;
+    const { incompatibleRangeGrowth } = globalThis.CheeseSpanner.utils;
+    const { channelKey, liveIdConflict, aliasChannelConflict } = globalThis.CheeseSpanner.utils.watchHistoryStorage;
     const DEFAULT_MAX_STORAGE_BYTES = 10 * 1024 * 1024;
     const clone = (value) => JSON.parse(JSON.stringify(value));
     const number = (value) => Number(value) || 0;
@@ -51,10 +53,17 @@
         return rows.slice().sort((a, b) => a.id.localeCompare(b.id));
     }
     function watchValue(watch) {
+        // 이관·복원 시 생략한 0초 날짜와 합친 구간만 다른 파일은 재적용하지 않는다.
+        const comparable = (row) => ({
+            ...row,
+            dailySeconds: positiveMap(row.dailySeconds),
+            ...(row.watchedRanges ? { watchedRanges: mergeRanges(row.watchedRanges, []) } : {}),
+        });
         return {
             ...watch,
-            sessionDetails: watch.sessionDetails === null ? null : sorted(watch.sessionDetails),
-            retiredSessionCheckpoints: sorted(watch.retiredSessionCheckpoints),
+            dailySeconds: positiveMap(watch.dailySeconds),
+            sessionDetails: watch.sessionDetails === null ? null : sorted(watch.sessionDetails).map(comparable),
+            retiredSessionCheckpoints: sorted(watch.retiredSessionCheckpoints).map(comparable),
             retiredSessionStartedAtBarrier: 0,
         };
     }
@@ -87,47 +96,9 @@
     }
 
     function mergeRanges(a, b) {
-        const rows = [...a, ...b].sort((x, y) => x.startAt - y.startAt || x.endAt - y.endAt);
-        const out = [];
-        for (const row of rows) {
-            const last = out[out.length - 1];
-            if (last && row.startAt <= last.endAt && row.endAt - last.startAt <= 366 * 86400000)
-                last.endAt = Math.max(last.endAt, row.endAt);
-            else out.push({ ...row });
-        }
+        const out = globalThis.CheeseSpanner.utils.mergeSessionWatchRanges([...a, ...b]);
         if (out.length > LIMITS.watchedRanges) fail("LIMIT_EXCEEDED");
         return out;
-    }
-
-    function rangeTotals(ranges) {
-        const utils = globalThis.CheeseSpanner.utils;
-        const exact = utils.mergeWatchRanges(ranges, 0);
-        const byDate = {};
-        for (const range of exact) utils.addWatchRangeToRangesByDate(byDate, range);
-        return { seconds: utils.sumWatchRanges(exact, 0), daily: utils.sumWatchRangesByDate(byDate, 0) };
-    }
-
-    function incompatibleRangeGrowth(before, incoming, mergedRanges) {
-        const a = rangeTotals(before.watchedRanges || []);
-        const b = rangeTotals(incoming.watchedRanges || []);
-        const merged = rangeTotals(mergedRanges);
-        // Legacy ranges may already contain pauses. Compare growth against the original ranges
-        // and the absolute counters, allowing one second for rounded counters.
-        if (
-            merged.seconds >
-            Math.max(a.seconds, b.seconds) + Math.abs(before.watchedSeconds - incoming.watchedSeconds) + 1
-        )
-            return true;
-        for (const [date, seconds] of Object.entries(merged.daily)) {
-            if (
-                seconds >
-                Math.max(a.daily[date] || 0, b.daily[date] || 0) +
-                    Math.abs((before.dailySeconds[date] || 0) - (incoming.dailySeconds[date] || 0)) +
-                    1
-            )
-                return true;
-        }
-        return false;
     }
 
     function mergeWatch(current, incoming) {
@@ -245,7 +216,7 @@
     }
 
     function mergeProjection(current, incoming, now) {
-        if (current.channelId && incoming.channelId && current.channelId !== incoming.channelId)
+        if (current.channelId && incoming.channelId && channelKey(current.channelId) !== channelKey(incoming.channelId))
             return { reason: "identity-conflict" };
         const chat = mergeChat(current.chat, incoming.chat);
         if (chat.reason) return chat;
@@ -299,6 +270,25 @@
         return backup.projectStoredRecord({ ...raw, id, liveId: id.startsWith("live:") ? id.slice(5) : "" }, { now });
     }
 
+    // 파일의 별칭은 삭제 전 임시 기록 전체에 대한 복원 허가가 아니다. 이미 승인한
+    // 복원 범위와 파일만으로 같은 시청·채팅이 남을 때에만 뒤늦은 연결을 허용한다.
+    function aliasRestoresExtra(history, key, incoming, merged, now) {
+        if (key === incoming.id) return false;
+        const barrier = deletionBarrier(history, [key, incoming.id]);
+        if (!barrier) return false;
+        const source = history.entries[key];
+        const retained = globalThis.CheeseSpannerWatchHistoryStore.retainEntryForMigration(source, barrier);
+        if (retained === source) return false;
+        const allowed = retained
+            ? mergeProjection(projection(retained, incoming.id, now), incoming, now).value
+            : incoming;
+        return (
+            !allowed ||
+            !equal(watchValue(allowed.watch), watchValue(merged.watch)) ||
+            !equal(chatValue(allowed.chat), chatValue(merged.chat))
+        );
+    }
+
     function hasDonations(raw) {
         return (
             (raw.activities || []).some((row) => row.kind === "donation") ||
@@ -308,12 +298,38 @@
         );
     }
 
-    function toStored(record, previous) {
+    // 파일 형식에는 은퇴 체크포인트의 구간이 없다. 검증된 방송 안에서만 같은
+    // 세션을 찾아 로컬 구간을 보존하고, 파일의 삭제 복원 범위에는 추가하지 않는다.
+    function retainCheckpointRanges(watch, sources) {
+        let sessions;
+        for (const entry of sources) {
+            for (const saved of entry?.retiredSessionCheckpoints || []) {
+                if (saved.watchedRanges == null) continue;
+                if (!Array.isArray(saved.watchedRanges)) return false;
+                sessions ??= new Map(knownSessions(watch).map((row) => [row.id, row]));
+                const row = sessions.get(String(saved.id));
+                if (!row || row.enteredAt !== (number(saved.enteredAt) || number(saved.startedAt))) return false;
+                if (!row.watchedRanges?.length) {
+                    row.watchedRanges = clone(saved.watchedRanges);
+                } else if (saved.watchedRanges.length) {
+                    const merged = mergeRanges(row.watchedRanges, saved.watchedRanges);
+                    if (incompatibleRangeGrowth(saved, row, merged)) return false;
+                    row.watchedRanges = merged;
+                }
+            }
+        }
+        return true;
+    }
+
+    function toStored(record, previous, sources = [previous]) {
         const out = { ...(previous || {}), ...record };
+        // 임시 ID 파일에는 liveId가 없지만 로컬에서 연결 대기 중인 방송 번호는 유지한다.
+        if (record.id.startsWith("channel:") && previous?.liveId) out.liveId = previous.liveId;
         delete out.watch;
         delete out.chat;
         Object.assign(out, clone(record.watch));
         if (record.watch.sessionDetails === null) delete out.sessionDetails;
+        if (!retainCheckpointRanges(out, sources)) return null;
         const donations = (previous?.activities || []).filter((row) => row.kind === "donation");
         out.activities = [
             ...donations,
@@ -616,8 +632,17 @@
             ...current.chat.messages.map((row) => row.at)
         );
         const out = toStored(current, retained || cutoffs);
+        if (!out) fail();
         out.backupRestore = { scopes };
         return out;
+    }
+
+    // 세션·활동 갱신은 기존 복원 범위를 현재 보관 한도에 맞게 줄일 수만 있다.
+    function keepsRestoreScopes(before, after) {
+        if (!after.backupRestore) return false;
+        const expected = { ...after, backupRestore: before.backupRestore };
+        compactRestoreScope(expected);
+        return equal(expected.backupRestore.scopes, restoreScopes(after));
     }
 
     function compactRestoreScope(entry) {
@@ -642,6 +667,16 @@
         entry.backupRestore = { scopes };
     }
 
+    function groupByTarget(values, targetOf) {
+        const groups = new Map();
+        for (const value of values) {
+            const target = targetOf(value);
+            if (!groups.has(target)) groups.set(target, []);
+            groups.get(target).push(value);
+        }
+        return groups;
+    }
+
     function mergeBackup(
         rawHistory,
         rawBackup,
@@ -661,33 +696,46 @@
         if (Object.keys(history.entries).length !== rawEntries.length) fail();
         history.recordAliases = history.recordAliases || {};
         const canonicalIds = file.records.map((row) => resolve(history, row.id));
+        // 파일의 별칭 출처는 파일 안의 방송 ID와 겹칠 수 없고 대상 ID도 유일해야 한다.
+        // 병합 전에 한 번씩 묶어 각 방송에서 원본과 별칭 전체를 다시 훑지 않는다.
+        const fileIds = groupByTarget(canonicalIds, (id) => id);
+        const fileAliases = groupByTarget(file.recordAliases, (alias) => alias.targetRecordId);
+        const localIds = groupByTarget(Object.keys(history.entries), (id) => resolve(history, id));
+        const localAliases = groupByTarget(Object.keys(history.recordAliases), (sourceId) =>
+            resolve(history, sourceId)
+        );
         const items = [];
         let changed = false;
         for (let index = 0; index < file.records.length; index++) {
             const record = file.records[index];
             const id = canonicalIds[index];
-            const aliases = file.recordAliases.filter((row) => row.targetRecordId === record.id);
-            let reason = !id || canonicalIds.filter((value) => value === id).length > 1 ? "identity-conflict" : null;
+            const aliases = fileAliases.get(record.id) || [];
+            let reason = !id || fileIds.get(id).length > 1 ? "identity-conflict" : null;
             const related = new Set([record.id, id, ...aliases.map((row) => row.sourceRecordId)]);
             for (const alias of aliases) {
                 const target = resolve(history, alias.sourceRecordId);
                 if (target !== alias.sourceRecordId && target !== id) reason = "identity-conflict";
             }
-            for (const key of Object.keys(history.entries)) if (resolve(history, key) === id) related.add(key);
+            for (const key of localIds.get(id) || []) related.add(key);
             const currentIds = [...related].filter((key) => Object.hasOwn(history.entries, key));
-            if (currentIds.some((key) => key !== id && hasDonations(history.entries[key])))
+            if (
+                currentIds.some(
+                    (key) =>
+                        liveIdConflict(id, history.entries[key]) || (key !== id && hasDonations(history.entries[key]))
+                )
+            )
                 reason = "identity-conflict";
             let value = clone(record);
             if (id && id !== record.id) {
                 value.id = id;
                 value.liveId = id.startsWith("live:") ? id.slice(5) : "";
             }
-            const currentProjection =
-                currentIds.length === 1 ? projection(history.entries[currentIds[0]], id, now) : null;
+            let currentProjection;
             if (!reason) {
                 const currentProjections = currentIds.map((currentId) =>
                     projection(history.entries[currentId], id, now)
                 );
+                if (currentIds.length === 1) currentProjection = currentProjections[0];
                 // A verified alias identifies the broadcast, not the origin of already compacted totals.
                 // Equal numbers on two different stored rows cannot prove that their residuals are duplicates.
                 if (
@@ -697,25 +745,51 @@
                     )
                 )
                     reason = "ambiguous-history";
-                for (const current of currentProjections) {
+                for (const [index, current] of currentProjections.entries()) {
                     if (reason) break;
+                    if (
+                        (record.id !== id || currentIds[index] !== id || currentIds.length > 1) &&
+                        current.replayVideoNo &&
+                        value.replayVideoNo &&
+                        current.replayVideoNo !== value.replayVideoNo
+                    ) {
+                        reason = "identity-conflict";
+                        break;
+                    }
                     const result = mergeProjection(current, value, now);
                     if (result.reason) {
                         reason = result.reason;
                         break;
                     }
+                    if (aliasRestoresExtra(history, currentIds[index], value, result.value, now)) {
+                        reason = "ambiguous-history";
+                        break;
+                    }
                     value = result.value;
                 }
             }
+            if (
+                !reason &&
+                !history.entries[id]?.channelId &&
+                aliasChannelConflict(history.recordAliases, id, value.channelId, localAliases.get(id) || [])
+            )
+                reason = "identity-conflict";
             const aliasChanges = aliases.some((alias) => resolve(history, alias.sourceRecordId) !== id);
-            const disposition = reason
-                ? "skipped"
-                : !currentIds.length
-                  ? "added"
-                  : currentIds.length === 1 && currentIds[0] === id && equal(currentProjection, value) && !aliasChanges
-                    ? "unchanged"
-                    : "updated";
-            const applies = disposition === "added" || disposition === "updated";
+            const unchanged =
+                !reason &&
+                currentIds.length === 1 &&
+                currentIds[0] === id &&
+                !aliasChanges &&
+                equal(currentProjection, value);
+            let stored;
+            if (!reason && !unchanged) {
+                const sources = currentIds.map((key) => history.entries[key]);
+                const previous = history.entries[id] || (sources.length === 1 ? sources[0] : null);
+                stored = toStored(value, previous, sources);
+                if (!stored) reason = "identity-conflict";
+            }
+            const disposition = reason ? "skipped" : unchanged ? "unchanged" : currentIds.length ? "updated" : "added";
+            const applies = Boolean(stored);
             const restoresDeleted = applies && restoredByBarrier(history, record, [...related]);
             items.push({
                 recordId: record.id,
@@ -726,9 +800,8 @@
                 reason,
             });
             if (!applies) continue;
-            const previous = history.entries[id] || (currentIds.length === 1 ? history.entries[currentIds[0]] : null);
             let restoredScopes = mergeRestoreScopes(...currentIds.map((key) => history.entries[key]));
-            history.entries[id] = toStored(value, previous);
+            history.entries[id] = stored;
             if (restoresDeleted) {
                 const incomingScope = scopeForFile(record, deletionBarrier(history, [...related]), now);
                 // A file may cover the complete watch snapshot while containing only some current chats,
@@ -803,6 +876,7 @@
         mergeBackup,
         restoreAfterBarrier,
         compactRestoreScope,
+        keepsRestoreScopes,
         mergeRestoreScopes,
         DEFAULT_MAX_STORAGE_BYTES,
     });

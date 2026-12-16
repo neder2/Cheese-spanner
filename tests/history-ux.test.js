@@ -2037,3 +2037,131 @@ test("an inferred title cannot duplicate a prefixed stored spelling or displace 
         Array.from({ length: 20 }, (_, i) => "기존 제목 " + i)
     );
 });
+
+test("a full title history still matches the displayed current title and the oldest stored title", async (t) => {
+    const titles = Array.from({ length: 20 }, (_, i) => `구형 방제 ${i + 1}회`);
+    const { dom, document, row } = await openHistory(t, (history) => {
+        const current = history.entries["live:alpha"];
+        current.channelName = "채널";
+        current.title = "채널 - 마지막 방송";
+        current.titleHistory = titles;
+    });
+    const search = document.getElementById("historySearch");
+    for (const query of ["마지막 방송", titles[0], titles.at(-1)]) {
+        search.value = query;
+        dispatch(dom, search, "input");
+        assert.ok(row("live:alpha"), query);
+        assert.equal(row("live:beta"), undefined);
+    }
+    const [{ entry }] = dom.window.getVisibleRows();
+    assert.deepEqual(
+        Array.from(dom.window.getEntryTitleRows(entry), (item) => item.title),
+        titles
+    );
+});
+
+for (const [reason, listPatch, detailPatch] of [
+    ["different list channel", { channel: { channelId: "cd".repeat(16) } }, {}],
+    ["different detail channel", {}, { channelId: "cd".repeat(16) }],
+    ["different detail video", {}, { videoNo: 6543 }],
+    ["an upload in the detail", {}, { videoType: "UPLOAD" }],
+]) {
+    test("replay lookup rejects a matching live ID with " + reason + " before opening or saving", async (t) => {
+        const candidate = { videoNo: 4321, videoType: "REPLAY", liveId: "777", channel: { channelId: REPLAY_CHANNEL } };
+        const f = await openReplayLookup(t, (url) => ({
+            ok: true,
+            json: async () => ({
+                code: 200,
+                content: url.includes("/videos?")
+                    ? { data: [{ ...candidate, ...listPatch }] }
+                    : { ...candidate, ...detailPatch },
+            }),
+        }));
+        f.link().click();
+        await waitForCondition(() => f.opened[0]?.closed || f.opened[0]?.location.href);
+        assert.equal(f.opened[0].location.href, "");
+        assert.equal(f.opened[0].closed, true);
+        assert.equal(
+            f.chrome.testState.runtimeMessages.some((m) => m.operation?.kind === "setReplayVideoNo"),
+            false
+        );
+    });
+}
+
+test("a replay lookup completed after another tab replaced the record never opens or saves the previous link", async (t) => {
+    const video = { videoNo: 4321, videoType: "REPLAY", liveId: "777" };
+    let finish;
+    const f = await openReplayLookup(t, (url) =>
+        url.includes("/videos?")
+            ? { ok: true, json: async () => ({ content: { data: [video] } }) }
+            : url.endsWith("/videos/4321")
+              ? new Promise((resolve) => {
+                    finish = resolve;
+                })
+              : { ok: true, json: async () => ({ content: {} }) }
+    );
+    f.link().click();
+    await waitForCondition(() => finish);
+    const replacement = {
+        ...f.chrome.testState.local[STORAGE_KEY].entries["live:alpha"],
+        channelId: "ab".repeat(16),
+        title: "교체된 방송",
+        liveId: "888",
+        replayVideoNo: "999",
+    };
+    f.chrome.testState.local[STORAGE_KEY].entries["live:alpha"] = replacement;
+    await f.dom.window.loadHistory();
+    assert.equal(f.link().href, "https://chzzk.naver.com/video/999");
+    finish({ ok: true, json: async () => ({ content: video }) });
+    await waitForCondition(() => f.opened[0]?.closed || f.opened[0]?.location.href);
+    assert.equal(f.opened[0].location.href, "");
+    assert.equal(f.opened[0].closed, true);
+    assert.equal(
+        f.chrome.testState.runtimeMessages.some((m) => m.operation?.kind === "setReplayVideoNo"),
+        false
+    );
+    assert.equal(f.chrome.testState.local[STORAGE_KEY].entries["live:alpha"].replayVideoNo, "999");
+});
+
+test("ranking counts one hex channel across mixed-case views and includes activity-only donation totals", async (t) => {
+    const f = await openHistory(
+        t,
+        (history) => {
+            history.entries["live:alpha"].channelId = REPLAY_CHANNEL;
+            history.entries["live:beta"].channelId = REPLAY_CHANNEL.toUpperCase();
+            const donation = entry("live:gift", "활동만", "2026-09-12", 0);
+            donation.channelId = REPLAY_CHANNEL.toUpperCase();
+            donation.activityDaily = { "2026-09-12": { donationCheese: 1500, donationCount: 1, chatCount: 0 } };
+            history.entries["live:gift"] = donation;
+        },
+        3
+    );
+    f.document.getElementById("rankingViewTab").click();
+    const list = f.document.querySelectorAll("#channelRanking li");
+    assert.equal(list.length, 1);
+    assert.equal(list[0].dataset.channelId, REPLAY_CHANNEL);
+    assert.match(list[0].textContent, /2개 방송/);
+    assert.match(list[0].textContent, /1,500치즈/);
+    assert.match(list[0].textContent, /15분/);
+});
+
+test("history shows a legacy aggregate and checkpoint even with an empty active session list", async (t) => {
+    const f = await openHistory(t);
+    const raw = entry("live:retired", "이전 합계", "2026-09-10", 600);
+    raw.sessionDetails = [];
+    raw.retiredSessionCheckpoints = [
+        {
+            id: "old",
+            enteredAt: raw.firstWatchedAt,
+            leftAt: raw.lastWatchedAt,
+            watchedSeconds: 600,
+            dailySeconds: raw.dailySeconds,
+            closed: true,
+            checkpointedAt: raw.lastWatchedAt,
+        },
+    ];
+    const visible = f.dom.window.normalizeHistory({ entries: [raw] });
+    assert.equal(visible.length, 1);
+    assert.equal(visible[0].watchedSeconds, 600);
+    assert.equal(visible[0].dailySeconds["2026-09-10"], 600);
+});
