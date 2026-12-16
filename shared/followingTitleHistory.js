@@ -230,6 +230,12 @@
                 titlesChanged = true;
                 continue;
             }
+            if (previous.archive && previous.titleHistory.at(-1).title !== item.title) {
+                // 방송은 확인했으므로 보관 순위는 유지한다. 이전 줄을 복원하지 못한 채 새 줄을
+                // 쓰거나, 이미 바뀐 마지막 제목의 확인 시각을 연장하지 않는다.
+                previous.updatedAt = at;
+                continue;
+            }
             if (fromLegacyStore) adoptLegacyTitle(previous, item, legacyTitle);
             const last = previous.titleHistory[previous.titleHistory.length - 1];
             if (last.title === item.title) {

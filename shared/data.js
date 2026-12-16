@@ -792,6 +792,37 @@
             : 0;
     }
 
+    // 보관된 제목은 새로 관측한 제목이 아니다. 접두사와 시각 미상(0)을 그대로 유지한다.
+    function storedTitleRow(row, now) {
+        const title = typeof row === "string" ? row : (row?.title ?? row?.name ?? row?.value);
+        const firstSeenAt = normalizeWatchMetadataTime(row?.firstSeenAt ?? row?.seenAt ?? row?.createdAt, now);
+        const last = row?.lastSeenAt ?? row?.updatedAt;
+        const lastSeenAt = last === 0 ? 0 : Math.max(firstSeenAt, normalizeWatchMetadataTime(last, now));
+        return { title, firstSeenAt, lastSeenAt };
+    }
+
+    function storedTitleHistory(value, now = Infinity) {
+        if (!Array.isArray(value)) return [];
+        const rows = [];
+        for (const item of value.slice(-20)) {
+            const row = storedTitleRow(item, now);
+            if (typeof row.title !== "string" || !row.title) continue;
+            row.title = row.title.slice(0, MAX_TITLE_LENGTH);
+            rows.push(row);
+        }
+        return rows;
+    }
+
+    // 원문끼리는 합치지 않는다. 현재 제목과 세션에서 추론한 줄은 원문과 겹치지 않는 경우에만 보충한다.
+    function displayTitleHistory(value, inferred, channelName) {
+        const stored = storedTitleHistory(value, Date.now());
+        if (!stored.length) return inferred;
+        if (stored.length === 20 || !inferred.length) return stored;
+        const known = new Set(stored.map((row) => cleanEntryTitle(row.title, channelName)));
+        const extra = inferred.filter((row) => !known.has(row.title)).slice(stored.length - 20);
+        return extra.length ? stored.concat(extra).sort((a, b) => a.firstSeenAt - b.firstSeenAt) : stored;
+    }
+
     function normalizeTitleHistory(value, channelName = "", maxSize = 20, now = Date.now()) {
         const rows = Array.isArray(value) ? value.slice(-MAX_TITLE_HISTORY_INPUT) : [];
         const byTitle = new Map();
@@ -1265,9 +1296,12 @@
 
     // 통지 재발행이 복귀 조회의 응답보다 먼저 올 수 있다. 그 조회가 진행 중인
     // 동안만 보관하고, 같은 범위·기준 시각에서 필요한 커밋까지 포함할 때만 공유한다.
-    let resumeRead;
+    const resumeReads = new Map();
     const watchHistoryStorage = Object.freeze({
         onResume: onWatchHistoryResume,
+        channelKey(value) {
+            return typeof value === "string" && /^[0-9a-f]{32}$/i.test(value) ? value.toLowerCase() : value;
+        },
         readType: "cheese-spanner:watch-history-read",
         database: "cheese-spanner:watch-history:v1",
         key: WATCH_HISTORY_KEY,
@@ -1331,25 +1365,24 @@
             if (view) message.view = view;
             if (channelId) message.channelId = channelId;
             const required = revision ?? watchHistoryStorage.signal(changes)?.updatedAt;
-            const previous = resumeRead;
-            if (
-                !resume &&
-                required > 0 &&
-                previous?.since === since &&
-                previous.view === view &&
-                previous.channelId === channelId
-            ) {
-                const result = await previous.request.catch(() => null);
+            const readKey = resume || resumeReads.size ? JSON.stringify([since, view, channelId]) : null;
+            const previous = !resume && required > 0 && resumeReads.get(readKey);
+            if (previous) {
+                const result = await previous.catch(() => null);
                 if (result?.ok && result.history?.updatedAt >= required) return result.history;
             }
             const request = runtimeSendMessage(message);
-            if (resume) resumeRead = { since, view, channelId, request };
+            if (resume) resumeReads.set(readKey, request);
             try {
                 const response = await request;
-                if (!response?.ok || !response.history) throw new Error("Watch history read failed");
+                if (!response?.ok || !response.history) {
+                    const error = new Error("Watch history read failed");
+                    if (response?.code === "MIGRATION_BLOCKED") error.code = response.code;
+                    throw error;
+                }
                 return response.history;
             } finally {
-                if (resumeRead?.request === request) resumeRead = undefined;
+                if (resume && resumeReads.get(readKey) === request) resumeReads.delete(readKey);
             }
         },
     });
@@ -1504,6 +1537,9 @@
         normalizeCompact,
         normalizeForMatch,
         normalizeTitleHistory,
+        displayTitleHistory,
+        storedTitleHistory,
+        storedTitleRow,
         normalizeWatchMetadataTime,
         normalizeSessionWatchRanges,
         pad2,

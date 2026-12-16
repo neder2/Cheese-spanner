@@ -72,7 +72,7 @@ function fixture({
     window.eval(
         `${source.slice(0, end)}window.hooks = {
             calculateStats, calculateCalendarMonth, applyOptions, loadingTokens, calendarLoadingTokens,
-            ensureWatchHistoryLoaded,
+            ensureWatchHistoryLoaded, getChannelIdFromUrl,
             fetchVideoPageCached: repository.fetchVideoPageCached,
             getChannelWatchSeconds: () => getChannelWatchSeconds(${JSON.stringify(CHANNEL)}),
             configure(options) { featureOptions = CheeseSpannerSettings.normalizeOptions(options); },
@@ -93,6 +93,31 @@ function fixture({
 function flush(ms = 0) {
     return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+test("monthly calendar matches mixed-case hex routes and records without folding other channel ids", (t) => {
+    const { window, hooks } = fixture();
+    t.after(() => window.close());
+    const model = window.CheeseSpanner.monthlyBroadcastModel;
+    const upper = CHANNEL.toUpperCase();
+    window.history.pushState({}, "", `/${upper}/videos`);
+    assert.equal(hooks.getChannelIdFromUrl(), CHANNEL);
+    const record = { id: "live:1", channelId: upper, replayVideoNo: "12", watchedSeconds: 180 };
+    const entries = model.normalizeWatchHistory({
+        entries: [
+            record,
+            { ...record, id: "live:2", channelId: "d".repeat(32) },
+            { ...record, id: "live:3", channelId: "Legacy" },
+        ],
+    });
+    const start = { duration: 600, videoNos: ["12"] };
+    for (const id of [CHANNEL, upper]) {
+        assert.equal(model.getChannelWatchSeconds(entries, id), 180);
+        assert.equal(model.getStartWatchInfo(entries, id, start).seconds, 180);
+    }
+    assert.equal(model.getChannelWatchSeconds(entries, "legacy"), 0);
+    assert.equal(model.getStartWatchInfo(entries, "Legacy", start).seconds, 180);
+    assert.equal(record.channelId, upper);
+});
 
 // R2-117
 test("monthly calendar off→on re-reads watch history that changed while the display was off", async (t) => {

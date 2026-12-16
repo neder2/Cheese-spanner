@@ -202,7 +202,7 @@
             return null;
         }
 
-        return channelId;
+        return watchHistoryStorage.channelKey(channelId);
     }
 
     function isChannelRoute() {

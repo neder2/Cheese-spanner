@@ -502,20 +502,28 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
     }
 
     function stop() {
+        if (disposed) return;
         disposed = true;
+        unbindOptions?.();
+        window.removeEventListener("pagehide", handlePageHide);
+        window.removeEventListener("pageshow", handlePageShow);
         stopUI();
     }
 
-    root.chatInputAutoHide = { stop };
-    window.addEventListener("pagehide", () => {
+    function handlePageHide() {
         hidden = true;
         stopUI();
-    });
-    window.addEventListener("pageshow", () => {
+    }
+
+    function handlePageShow() {
         hidden = false;
         start();
-    });
-    bindFeatureOptions((next) => {
+    }
+
+    root.chatInputAutoHide = { stop };
+    window.addEventListener("pagehide", handlePageHide);
+    window.addEventListener("pageshow", handlePageShow);
+    const unbindOptions = bindFeatureOptions((next) => {
         if (disposed) return;
         const rewardChanged = options.rewardAutoCollectEnabled !== next.rewardAutoCollectEnabled;
         options = next;

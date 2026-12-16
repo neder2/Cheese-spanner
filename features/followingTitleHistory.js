@@ -142,22 +142,25 @@
         if (revision !== storeRevision) return;
         const live = getLiveRouteChannelId();
         const entries = normalizeStore(raw).entries.filter((entry) => !live || entry.channelId === live);
-        const needed = entries.filter((entry) => entry.archive && !archives.has(archiveKey(entry)));
-        const loaded = needed.length ? await storageGet(storage, needed.map(archiveKey)) : {};
-        if (revision !== storeRevision) return;
         const used = new Map();
         const current = new Map();
-        for (const entry of entries) {
-            if (!entry.archive) {
-                current.set(entry.channelId, entry);
-                continue;
-            }
-            const key = archiveKey(entry);
-            const archive = loaded[key] || archives.get(key);
+        const needed = [];
+        function useArchive(entry, archive) {
             const full = joinArchive(entry, archive);
-            if (!full) continue;
+            if (!full) return false;
             current.set(entry.channelId, full);
-            used.set(key, archive);
+            used.set(archiveKey(entry), archive);
+            return true;
+        }
+        // 목록 변경만 도착한 경우에도 같은 위치의 다른 방송·이력 번호를 다시 읽는다.
+        for (const entry of entries) {
+            if (!entry.archive) current.set(entry.channelId, entry);
+            else if (!useArchive(entry, archives.get(archiveKey(entry)))) needed.push(entry);
+        }
+        if (needed.length) {
+            const loaded = await storageGet(storage, needed.map(archiveKey));
+            if (revision !== storeRevision) return;
+            for (const entry of needed) useArchive(entry, loaded[archiveKey(entry)]);
         }
         archives = used;
         storeEntries = current;

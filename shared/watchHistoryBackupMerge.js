@@ -228,6 +228,7 @@
     }
 
     function mergeTitles(current, incoming) {
+        if (equal(current, incoming)) return current;
         const titles = new Map(current.map((row) => [row.title, { ...row }]));
         for (const row of incoming) {
             const old = titles.get(row.title);
@@ -327,16 +328,16 @@
             if (!out.activityDaily[date])
                 out.activityDaily[date] = { chatCount: count, donationCount: 0, donationCheese: 0 };
         }
+        out.activityCutoffAt = number(previous?.activityCutoffAt);
         out.chatCutoffAt = Math.max(number(previous?.chatCutoffAt ?? previous?.activityCutoffAt), record.chat.cutoffAt);
         return out;
     }
 
-    function capacity(history, maxStorageBytes, extendedRangeBudget) {
+    function checkCounts(history) {
         const entries = Object.values(history.entries);
         if (entries.length > LIMITS.records || Object.keys(history.recordAliases || {}).length > LIMITS.recordAliases)
             fail("LIMIT_EXCEEDED");
         let activities = 0;
-        let extended = 0;
         for (const entry of entries) {
             for (const [key, max] of [
                 ["sessionDetails", LIMITS.sessionDetails],
@@ -352,11 +353,18 @@
             )
                 fail("LIMIT_EXCEEDED");
             activities += entry.activities?.length || 0;
-            if (extendedRangeBudget)
+        }
+        if (activities > LIMITS.messagesTotal) fail("LIMIT_EXCEEDED");
+    }
+
+    function checkStorageBytes(history, maxStorageBytes, extendedRangeBudget) {
+        let extended = 0;
+        if (extendedRangeBudget) {
+            for (const entry of Object.values(history.entries))
                 extended += globalThis.CheeseSpanner.utils.watchHistoryStorage.extendedRangeBytes(entry);
         }
         const bytes = backup.byteLength(JSON.stringify(history)) - Math.min(extended, extendedRangeBudget);
-        if (activities > LIMITS.messagesTotal || bytes > maxStorageBytes) fail("LIMIT_EXCEEDED");
+        if (bytes > maxStorageBytes) fail("LIMIT_EXCEEDED");
     }
 
     function deletionBarrier(history, relatedIds) {
@@ -637,12 +645,12 @@
     function mergeBackup(
         rawHistory,
         rawBackup,
-        { now = Date.now(), maxStorageBytes = DEFAULT_MAX_STORAGE_BYTES, extendedRangeBudget = 0 } = {}
+        { now = Date.now(), maxStorageBytes = DEFAULT_MAX_STORAGE_BYTES, extendedRangeBudget = 0, prepareHistory } = {}
     ) {
         const file = backup.validateBackup(rawBackup, { now });
         if (rawHistory !== undefined && (!rawHistory || typeof rawHistory !== "object" || Array.isArray(rawHistory)))
             fail();
-        const history = clone(rawHistory || {});
+        let history = clone(rawHistory || {});
         const rawEntries =
             history.entries === undefined
                 ? []
@@ -757,7 +765,11 @@
         if (changed) {
             history.version = Math.max(number(history.version), 3);
             history.updatedAt = Math.max(now, number(history.updatedAt) + 1);
-            capacity(history, maxStorageBytes, extendedRangeBudget);
+            // 정규화로 초과분이 잘리기 전에 건수를 확인한다. 바이트는 미리보기와
+            // 승인 모두 워커가 실제로 쓸 형식으로 계산한다.
+            checkCounts(history);
+            if (prepareHistory) history = prepareHistory(history);
+            checkStorageBytes(history, maxStorageBytes, extendedRangeBudget);
         }
         const summary = {
             ...backup.summarizeBackup(file),

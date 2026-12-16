@@ -374,6 +374,37 @@ test("VOD previous-title panel stays open and focused while an unrelated watch-h
     assert.equal(document.activeElement, button, "keyboard focus stays on the toggle");
 });
 
+test("VOD previous titles match mixed-case hex channel IDs and survive a failed refresh", async () => {
+    const channelId = "ab".repeat(16);
+    const record = previousBroadcastRecord({ channelId, replayVideoNo: VIDEO_NO });
+    const { chrome, document } = await createFixture({
+        detail: {
+            ...B_DETAIL,
+            channelId: channelId.toUpperCase(),
+            videoTitle: record.title,
+            liveOpenDate: record.liveOpenDate,
+        },
+        watchHistory: [record],
+    });
+    await waitForCondition(() => document.getElementById(TOGGLE_ID));
+    const button = document.getElementById(TOGGLE_ID);
+    button.click();
+    await waitForCondition(() => button.getAttribute("aria-expanded") === "true");
+    const key = "betterChzzkLiveWatchHistory";
+    const marker = { database: "cheese-spanner:watch-history:v1", updatedAt: 21 };
+    chrome.storage.local.data[key] = marker;
+    let reads = 0;
+    chrome.runtime.sendMessage = (_message, reply) => {
+        reads++;
+        queueMicrotask(() => reply({ ok: false }));
+    };
+    for (const listener of chrome.testState.storageChangeListeners) listener({ [key]: { newValue: marker } }, "local");
+    await waitForCondition(() => reads === 1);
+    await wait(300);
+    assert.equal(document.getElementById(TOGGLE_ID), button);
+    assert.equal(document.getElementById(PANEL_ID).hidden, false);
+});
+
 test("VOD previous-title panel still clears when the re-read no longer finds the record", async () => {
     // Contrast: keeping the rows during a re-read must not resurrect a deleted record afterwards.
     const startMs = Date.parse("2026-10-25T12:00:00+09:00");
@@ -738,4 +769,30 @@ test("VOD previous-title panel follows its toggle below the header and closes on
     const css = document.getElementById("cheese-spanner-vod-broadcast-clock-style").textContent;
     const zIndex = Number(css.match(/#cheese-spanner-vod-title-history-panel\{[^}]*z-index:(\d+);/)?.[1]);
     assert.ok(zIndex < 1000, `panel z-index ${zIndex} paints over CHZZK's floating player`);
+});
+
+test("VOD previous titles keep legacy prefixes and show an unknown time without inferring a duplicate", async () => {
+    const record = {
+        id: "live:own",
+        ...SAME_CHANNEL,
+        replayVideoNo: VIDEO_NO,
+        title: "방송",
+        titleHistory: ["같은 채널 - 방송", "방송"],
+    };
+    const { document } = await createFixture({
+        detail: { ...SAME_CHANNEL, videoTitle: "다시보기", liveOpenDate: "2026-10-25 12:00:00", duration: 3600 },
+        watchHistory: [record],
+    });
+    await waitForCondition(() => document.getElementById(TOGGLE_ID));
+    document.getElementById(TOGGLE_ID).click();
+    await waitForCondition(() => document.getElementById(PANEL_ID)?.hidden === false);
+    const panel = document.getElementById(PANEL_ID);
+    assert.deepEqual(
+        Array.from(panel.querySelectorAll(".bcbc-title-history-title"), (el) => el.textContent),
+        record.titleHistory
+    );
+    assert.deepEqual(
+        Array.from(panel.querySelectorAll(".bcbc-title-history-time"), (el) => el.textContent),
+        ["기록 시각 없음", "기록 시각 없음"]
+    );
 });

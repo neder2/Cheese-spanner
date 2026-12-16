@@ -181,8 +181,11 @@
             .slice(-TITLE_HISTORY_MAX);
     }
 
-    function mergeTitleHistory(existing, incoming, channelName) {
-        const rows = [...normalizeTitleHistory(existing, channelName), ...normalizeTitleHistory(incoming, channelName)];
+    function mergeTitleHistory(existing, incoming) {
+        return collectTitles([...utils.storedTitleHistory(existing), ...utils.storedTitleHistory(incoming)]);
+    }
+
+    function collectTitles(rows) {
         const byTitle = new Map();
         for (const row of rows) {
             const previous = byTitle.get(row.title);
@@ -474,11 +477,17 @@
         };
     }
 
-    function normalizeRetiredSessionCheckpoints(value, { retainOverflow = false } = {}) {
+    function normalizeRetiredSessionCheckpoints(value, { retainOverflow = false, retiring = false } = {}) {
         const byId = new Map();
         for (const rawCheckpoint of Array.isArray(value) ? value : []) {
             const checkpoint = cloneRetiredSessionCheckpoint(rawCheckpoint);
             if (!checkpoint) continue;
+            // 구형 저장값에 남은 상세 구간은 이관 중 버리지 않는다. 새 체크포인트에는 추가하지 않는다.
+            if (!retiring && Array.isArray(rawCheckpoint.watchedRanges))
+                checkpoint.watchedRanges = normalizeSessionRanges(
+                    rawCheckpoint,
+                    Math.max(Date.now(), checkpoint.leftAt)
+                );
             byId.set(checkpoint.id, mergeRetiredSessionCheckpoint(byId.get(checkpoint.id), checkpoint));
         }
         const rows = Array.from(byId.values()).sort((a, b) => b.checkpointedAt - a.checkpointedAt);
@@ -548,7 +557,7 @@
                     retiredSessionRows.slice(HISTORY_MAX_RETIRED_SESSION_CHECKPOINTS_PER_ENTRY)
                 ),
                 title: compactString(rawEntry.title, 500),
-                titleHistory: normalizeTitleHistory(rawEntry.titleHistory, rawEntry.channelName),
+                titleHistory: utils.storedTitleHistory(rawEntry.titleHistory),
             };
             if (Array.isArray(rawEntry.sessionDetails)) {
                 entry.sessionDetails = rawEntry.sessionDetails.map(cloneSession);
@@ -818,7 +827,7 @@
             sessions: aggregateSessions.length,
             sessionDetails,
             retiredSessionCheckpoints,
-            titleHistory: mergeTitleHistory([], titleHistory, entry.channelName),
+            titleHistory: collectTitles(titleHistory),
             firstWatchedAt,
             lastWatchedAt,
             ...(entry.activityDaily
@@ -860,7 +869,7 @@
         if (patch.lastWatchedAt > 0) {
             entry.lastWatchedAt = Math.max(finiteNumber(entry.lastWatchedAt), patch.lastWatchedAt);
         }
-        entry.titleHistory = mergeTitleHistory(entry.titleHistory, patch.titleHistory, entry.channelName);
+        entry.titleHistory = mergeTitleHistory(entry.titleHistory, patch.titleHistory);
     }
 
     function mergeStoredSession(previous, incoming) {
@@ -976,7 +985,7 @@
             allSessions
                 .filter((session) => !retainedIds.has(session.id))
                 .map((session) => ({ ...session, checkpointedAt: now })),
-            { retainOverflow: true }
+            { retainOverflow: true, retiring: true }
         );
         const retiredSessionCheckpoints = retiredSessionRows.slice(
             0,
@@ -1018,11 +1027,7 @@
                 ),
                 retiredSessionRows.slice(HISTORY_MAX_RETIRED_SESSION_CHECKPOINTS_PER_ENTRY)
             ),
-            titleHistory: mergeTitleHistory(
-                sourceEntry.titleHistory,
-                targetEntry?.titleHistory,
-                newer.channelName || older.channelName
-            ),
+            titleHistory: mergeTitleHistory(sourceEntry.titleHistory, targetEntry?.titleHistory),
             firstWatchedAt: firstWatchedValues.length ? Math.min(...firstWatchedValues) : 0,
             lastWatchedAt: Math.max(sourceLastWatchedAt, targetLastWatchedAt),
         };

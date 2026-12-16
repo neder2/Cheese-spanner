@@ -2407,6 +2407,31 @@ test("a detached live aside releases its collection UI before the next same-chan
     assert.deepEqual(collectedTexts(document), ["그대로인 공지", "그대로인 공지"]);
 });
 
+test("context loss at a late chat bridge event detaches bridge and page listeners", async (t) => {
+    const { dom, chrome } = createPageDom(managerChat("운영자", "첫 공지", "first"));
+    t.after(() => closeChatToolsDom(dom));
+    const w = dom.window;
+    chrome.runtime.id = "a".repeat(32);
+    const added = t.mock.method(w, "addEventListener");
+    loadChatTools(dom);
+    await waitForCondition(() => moderatorRows(w.document).length === 1);
+    const removed = t.mock.method(w, "removeEventListener");
+    const bridge = "cheese-spanner:chat-timestamp-page-ready";
+    chrome.runtime.id = undefined;
+    w.dispatchEvent(new w.Event(bridge));
+    assert.equal(w.document.querySelector(".bcct-moderator-box"), null);
+    for (const event of [bridge, "cheese-spanner:chat-list-layout-page-ready", "pagehide", "pageshow"]) {
+        const registration = added.mock.calls.find(({ arguments: [type, , options] }) => type === event && !options);
+        assert.ok(registration, event);
+        assert.ok(
+            removed.mock.calls.some(
+                ({ arguments: [type, listener] }) => type === event && listener === registration.arguments[1]
+            ),
+            event
+        );
+    }
+});
+
 test("an invalidated extension document releases chat filters, timers and collection without reactivation", async (t) => {
     const viewer = (id) =>
         `<div class="chat-row" data-chat-id="${id}"><span class="nickname">시청자</span><span class="message">숨길단어</span></div>`;

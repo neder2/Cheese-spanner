@@ -148,7 +148,7 @@
         ensureStorageInvalidation();
         // 상세에 채널 ID가 없던 전체 조회는 어느 채널에도 쓸 수 있다. 한 채널만
         // 읽었다면 다른 채널로 옮길 때 이전 요청과 변경 시각을 함께 버린다.
-        const channel = /^[0-9a-f]{32}$/i.test(channelId) ? channelId : "";
+        const channel = /^[0-9a-f]{32}$/i.test(channelId) ? watchHistoryStorage.channelKey(channelId) : "";
         if (watchHistoryChannel && watchHistoryChannel !== channel) {
             watchHistoryGeneration++;
             watchHistorySnapshot = null;

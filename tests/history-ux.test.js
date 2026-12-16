@@ -263,6 +263,41 @@ for (const clearAll of [false, true]) {
     });
 }
 
+test("starting a deletion retires both an earlier read and a queued notice before the writer replies", async (t) => {
+    const { dom, chrome, row } = await openHistory(t, (history) => {
+        history.updatedAt = 10;
+    });
+    const w = dom.window;
+    const { database, readType } = w.CheeseSpanner.utils.watchHistoryStorage;
+    const marker = { database, updatedAt: 11 };
+    chrome.testState.local[STORAGE_KEY] = marker;
+    const reads = [];
+    let finish;
+    chrome.runtime.sendMessage = (message, reply) => {
+        if (message.type === readType) reads.push(reply);
+        else finish = reply;
+    };
+    const stale = w.loadHistory({ silent: true });
+    await waitForCondition(() => reads.length === 1);
+    const original = row("live:alpha");
+    for (const notify of chrome.testState.storageChangeListeners)
+        notify({ [STORAGE_KEY]: { newValue: marker } }, "local");
+    const deletion = w.deleteEntriesByIds(["live:alpha"]);
+    reads[0]({
+        ok: true,
+        history: { updatedAt: 11, entries: { "live:alpha": entry("live:alpha", "이전 조회", "2026-09-10", 123) } },
+    });
+    assert.equal(await stale, false);
+    assert.equal(reads.length, 1, "the queued reload waits for the delete acknowledgement");
+    assert.equal(row("live:alpha"), original);
+    finish({ ok: true, result: { status: "applied" } });
+    await waitForCondition(() => reads.length === 2);
+    reads[1]({ ok: true, history: { updatedAt: 12, partial: true, entries: { "live:alpha": null } } });
+    assert.equal(await deletion, true);
+    assert.equal(row("live:alpha"), undefined);
+    assert.ok(row("live:beta"));
+});
+
 test("a read started before local deletion cannot restore the deleted row on a missed notice", async (t) => {
     const { dom, chrome, row } = await openHistory(t);
     const local = chrome.storage.local;
@@ -283,6 +318,32 @@ test("a read started before local deletion cannot restore the deleted row on a m
     assert.equal(chrome.testState.local[STORAGE_KEY].entries["live:alpha"], undefined);
     assert.equal(row("live:alpha"), undefined);
     assert.equal(dom.window.getUniqueWatchSecondsForScope(), 1200);
+});
+
+test("a suspended history normalization cannot publish while the delete response is still pending", async (t) => {
+    const { dom, chrome, row } = await openHistory(t);
+    const w = dom.window;
+    const original = row("live:alpha");
+    chrome.testState.local[STORAGE_KEY] = denseHistory();
+    let resume;
+    w.scheduler = { yield: () => new Promise((resolve) => (resume = resolve)) };
+    const stale = w.loadHistory({ silent: true });
+    await waitForCondition(() => resume);
+    let finish;
+    chrome.runtime.sendMessage = (_message, reply) => {
+        finish = reply;
+    };
+    w.confirm = () => true;
+    const deletion = w.clearHistory();
+    w.scheduler.yield = async () => {};
+    resume();
+    assert.equal(await stale, false);
+    assert.equal(row("live:alpha"), original);
+    assert.equal(w.getUniqueWatchSecondsForScope(), 1800);
+    chrome.testState.local[STORAGE_KEY] = { updatedAt: 56, entries: {} };
+    finish({ ok: true, result: { status: "applied" } });
+    assert.equal(await deletion, true);
+    assert.equal(w.getUniqueWatchSecondsForScope(), 0);
 });
 
 test("only slow normalization yields before publishing the calendar and a superseding deletion wins", async (t) => {
@@ -1923,4 +1984,56 @@ test("conflicting dated totals do not inflate an older all-time watch record or 
     assert.match(document.getElementById("watchPatternSummary").textContent, /시청 2분/);
     assert.match(document.getElementById("watchPatternWeekdays").textContent, /요일 미상2분 · 100%/);
     assert.match(document.getElementById("watchPatternHours").textContent, /시간대 미상2분 · 100%/);
+});
+
+test("history warns that blocked migration preserves the original and clears the notice after recovery", async (t) => {
+    const { dom, chrome, document, history } = await openHistory(t);
+    const { database } = dom.window.CheeseSpanner.utils.watchHistoryStorage;
+    chrome.testState.local[STORAGE_KEY] = { database, updatedAt: 1 };
+    chrome.runtime.sendMessage = (_, reply) => reply({ ok: false, code: "MIGRATION_BLOCKED" });
+    assert.equal(await dom.window.loadHistory(), false);
+    const message = document.getElementById("message");
+    assert.match(message.textContent, /이전.*중단.*원본.*보존/);
+    assert.match(message.textContent, /초기화.*원본/);
+    chrome.runtime.sendMessage = (_, reply) => reply({ ok: true, history });
+    assert.equal(await dom.window.loadHistory(), true);
+    assert.equal(message.classList.contains("hidden"), true);
+});
+
+test("stored title spellings and unknown timestamps survive the history page display", async (t) => {
+    const { dom } = await openHistory(t, (history) => {
+        const row = history.entries["live:alpha"];
+        row.channelName = "채널";
+        row.title = "방송";
+        row.titleHistory = ["채널 - 방송", "방송"];
+    });
+    const w = dom.window;
+    const { entry: row } = w.getVisibleRows().find(({ entry }) => entry.id === "live:alpha");
+    const panel = w.buildTitleHistoryList(row);
+    assert.deepEqual(
+        Array.from(panel.querySelectorAll(".history-title-row strong"), (el) => el.textContent),
+        ["채널 - 방송", "방송"]
+    );
+    assert.deepEqual(
+        Array.from(panel.querySelectorAll(".history-title-row span"), (el) => el.textContent),
+        ["기록 시각 없음", "기록 시각 없음"]
+    );
+});
+
+test("an inferred title cannot duplicate a prefixed stored spelling or displace a stored title", async (t) => {
+    const { dom } = await openHistory(t, (history) => {
+        const row = history.entries["live:alpha"];
+        row.channelName = "채널";
+        row.title = "채널 - 방송";
+        row.titleHistory = ["채널 - 방송"];
+        history.entries["live:beta"].titleHistory = Array.from({ length: 20 }, (_, i) => "기존 제목 " + i);
+    });
+    const rows = dom.window.getVisibleRows().map(({ entry }) => entry);
+    const titles = (id) =>
+        Array.from(dom.window.getEntryTitleRows(rows.find((row) => row.id === id)), (item) => item.title);
+    assert.deepEqual(titles("live:alpha"), ["채널 - 방송"]);
+    assert.deepEqual(
+        titles("live:beta"),
+        Array.from({ length: 20 }, (_, i) => "기존 제목 " + i)
+    );
 });

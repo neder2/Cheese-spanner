@@ -60,6 +60,7 @@
     const OPEN_PROFILE_SELECTOR = "[aria-haspopup='true'][aria-expanded='true']";
 
     const PAGE_READY_EVENT = "cheese-spanner:chat-timestamp-page-ready";
+    const LIST_LAYOUT_READY_EVENT = "cheese-spanner:chat-list-layout-page-ready";
 
     const MODERATOR_CACHE_STORAGE_KEY = "betterChzzkChatToolsModeratorCache";
 
@@ -185,6 +186,10 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         contextLost = true;
         unbindOptions?.();
         document.removeEventListener("visibilitychange", handleVisibilityChange);
+        window.removeEventListener(PAGE_READY_EVENT, handlePageReady);
+        window.removeEventListener(LIST_LAYOUT_READY_EVENT, handleListLayoutReady);
+        window.removeEventListener("pagehide", handlePageHide);
+        window.removeEventListener("pageshow", handlePageShow);
         uninstallRuntime();
         document.getElementById(WELCOME_MESSAGE_STYLE_ID)?.remove();
     });
@@ -1348,29 +1353,33 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         if (document.hidden && (isModeratorBoxEnabled() || isBlindRevealEnabled())) return;
         if (document.hidden || !observer) installRuntime();
     }
-    document.addEventListener("visibilitychange", handleVisibilityChange);
     // A late MAIN bridge upgrades collection, keyword exceptions and nickname display together.
-    window.addEventListener(PAGE_READY_EVENT, () => {
-        if (!observer || pageHidden || !isFeatureEnabled()) return;
+    function handlePageReady() {
+        if (stopIfContextLost() || !observer || pageHidden || !isFeatureEnabled()) return;
         requestFullChatScan({ reparse: true });
         syncImmediateChatRows();
         scheduleSync();
-    });
-    window.addEventListener("cheese-spanner:chat-list-layout-page-ready", () => {
-        if (observer && isKeywordFilterEnabled()) scheduleSync();
-    });
-    onReady(() => {
-        if (isFeatureEnabled()) installRuntime();
-    });
-    window.addEventListener("pagehide", (event) => {
+    }
+    function handleListLayoutReady() {
+        if (!stopIfContextLost() && observer && isKeywordFilterEnabled()) scheduleSync();
+    }
+    function handlePageHide(event) {
         pageHidden = true;
         uninstallRuntime({ preserveMessages: event.persisted === true });
-    });
-    window.addEventListener("pageshow", () => {
+    }
+    function handlePageShow() {
         pageHidden = false;
         if (!isFeatureEnabled()) return;
         if (routePath && routePath !== location.pathname) handlePageChange();
         installRuntime();
+    }
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    window.addEventListener(PAGE_READY_EVENT, handlePageReady);
+    window.addEventListener(LIST_LAYOUT_READY_EVENT, handleListLayoutReady);
+    window.addEventListener("pagehide", handlePageHide);
+    window.addEventListener("pageshow", handlePageShow);
+    onReady(() => {
+        if (isFeatureEnabled()) installRuntime();
     });
     Object.assign(namespace, {
         WELCOME_MESSAGE_STYLE_TEXT,

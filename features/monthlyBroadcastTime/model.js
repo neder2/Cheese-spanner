@@ -1,6 +1,7 @@
 /** Broadcast data normalization and calendar arithmetic; no UI or request state. */
 (() => {
     const root = (globalThis.CheeseSpanner = globalThis.CheeseSpanner || {});
+    const { channelKey } = root.utils.watchHistoryStorage;
     const {
         pickArray,
         pickChzzkVideoNo,
@@ -447,7 +448,7 @@
                 const lastWatchedAt = Math.max(storedLastWatchedAt, sessionLastWatchedAt);
                 return {
                     id: normSpace(row.id),
-                    channelId: normSpace(row.channelId),
+                    channelId: channelKey(normSpace(row.channelId)),
                     liveId: normSpace(row.liveId),
                     replayVideoNo: normSpace(row.replayVideoNo),
                     title: normSpace(row.title),
@@ -539,10 +540,11 @@
         const duration = Math.max(0, Number(start?.duration) || 0);
         if (!channelId || !start || duration <= 0) return null;
 
+        const key = channelKey(channelId);
         const seen = new Set();
         let watchedSeconds = 0;
         for (const entry of watchHistoryEntries) {
-            if (entry.channelId !== channelId || seen.has(entry.id)) continue;
+            if (entry.channelId !== key || seen.has(entry.id)) continue;
             if (entry.watchedSeconds < MINUTE_SECONDS) continue;
             const score = getWatchMatchScore(entry, start);
             if (score < 60) continue;
@@ -560,8 +562,9 @@
 
     function getChannelWatchSeconds(watchHistoryEntries, channelId) {
         if (!channelId) return 0;
+        const key = channelKey(channelId);
         return watchHistoryEntries.reduce((sum, entry) => {
-            if (entry.channelId !== channelId) return sum;
+            if (entry.channelId !== key) return sum;
             return sum + Math.max(0, Number(entry.watchedSeconds) || 0);
         }, 0);
     }

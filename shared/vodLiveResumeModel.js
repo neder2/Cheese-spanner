@@ -19,6 +19,7 @@
         parseChzzkDate,
         pickString,
         pickVideoStartDateText,
+        watchHistoryStorage,
     } = root.utils || {};
 
     const SAME_BROADCAST_OPEN_TOLERANCE_MS = 60 * 1000;
@@ -40,6 +41,11 @@
         return Number.isFinite(parsed) && parsed >= 0 ? parsed : NaN;
     }
 
+    function normalizeHistoryChannel(value) {
+        const id = typeof normalizeChzzkChannelId === "function" ? normalizeChzzkChannelId(value) : value;
+        return watchHistoryStorage.channelKey(id);
+    }
+
     function getDetailChannelId(detail) {
         const raw = pickString(
             detail?.channelId,
@@ -47,7 +53,7 @@
             detail?.channel?.id,
             detail?.channel?.channelNo
         );
-        return typeof normalizeChzzkChannelId === "function" ? normalizeChzzkChannelId(raw) : raw;
+        return normalizeHistoryChannel(raw);
     }
 
     function getDetailLiveId(detail) {
@@ -130,6 +136,7 @@
     }
 
     function extractHistoryEntries(rawHistory, { onlyChannel, matches } = {}) {
+        onlyChannel = watchHistoryStorage.channelKey(onlyChannel);
         const source = rawHistory && typeof rawHistory === "object" ? rawHistory : {};
         const rawEntries = Array.isArray(source.entries)
             ? source.entries
@@ -141,9 +148,7 @@
         for (const row of rawEntries) {
             if (!row || typeof row !== "object") continue;
             const id = pickString(row.id);
-            const rawChannelId = pickString(row.channelId);
-            const channelId =
-                typeof normalizeChzzkChannelId === "function" ? normalizeChzzkChannelId(rawChannelId) : rawChannelId;
+            const channelId = normalizeHistoryChannel(pickString(row.channelId));
             if (!id || !channelId || (onlyChannel && channelId !== onlyChannel)) continue;
 
             const rawReplayNo = pickString(row.replayVideoNo, row.videoNo, row.videoId);

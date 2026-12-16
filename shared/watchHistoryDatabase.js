@@ -129,7 +129,17 @@
         return row;
     }
 
+    // 색인은 원본 대소문자를 유지한다. 소문자와 다른 32자리 키만 별도로 세어
+    // 채널 조회 때 다른 방송의 본문을 읽거나 전체 색인을 순회하지 않는다.
+    function accountChannel(head, id, sign) {
+        if (storage.channelKey(id) === id) return;
+        const counts = head.mixedChannels;
+        counts[id] = (counts[id] || 0) + sign;
+        if (!counts[id]) delete counts[id];
+    }
+
     function account(head, row, sign) {
+        accountChannel(head, row.entry.channelId, sign);
         head.count += sign;
         head.activities += sign * (row.entry.activities?.length || 0);
         head.rowBytes += sign * row.bytes;
@@ -183,6 +193,109 @@
         return history;
     }
 
+    // 일반 쓰기는 오래된 값과 기본값을 정리하지만, 원본을 교체하는 이관은
+    // 빠진 항목·변경된 값이 하나라도 있으면 멈춘다. 배열 순서가 바뀌는 항목은 ID로 대조한다.
+    function requirePreserved(condition) {
+        if (!condition) throw new Error("Incomplete legacy watch history");
+    }
+
+    function checkValues(source, target) {
+        if (
+            source === target ||
+            (typeof target === "number" &&
+                typeof source === "string" &&
+                /^\d+$/.test(source) &&
+                Number(source) === target)
+        )
+            return;
+        requirePreserved(source && target && typeof source === "object" && typeof target === "object");
+        requirePreserved(Array.isArray(source) === Array.isArray(target));
+        if (Array.isArray(source)) requirePreserved(source.length === target.length);
+        for (const key of Object.keys(source)) {
+            requirePreserved(Object.hasOwn(target, key));
+            checkValues(source[key], target[key]);
+        }
+    }
+
+    function checkRows(source, target) {
+        if (source === undefined) return;
+        requirePreserved(Array.isArray(source) && source.length === target?.length);
+        const rows = new Map(target.map((row) => [row.id, row]));
+        for (const row of source) {
+            requirePreserved(typeof row?.id === "string" && row.id && rows.has(row.id));
+            const saved = rows.get(row.id);
+            rows.delete(row.id);
+            checkValues(row, saved);
+        }
+    }
+
+    function checkMigration(source, history) {
+        if (!source) return;
+        for (const key of ["updatedAt", "clearedAt", "compactedSessionBarrierAt", "tombstones", "donationImport"]) {
+            if (Object.hasOwn(source, key)) checkValues(source[key], history[key]);
+        }
+        if (source.sessionResetAt !== undefined)
+            requirePreserved(history.compactedSessionBarrierAt >= Number(source.sessionResetAt));
+        if (source.recordAliases !== undefined) {
+            requirePreserved(
+                source.recordAliases && typeof source.recordAliases === "object" && !Array.isArray(source.recordAliases)
+            );
+            for (const [id, alias] of Object.entries(source.recordAliases)) {
+                const saved = history.recordAliases[id];
+                if (typeof alias === "string") requirePreserved(alias === saved?.targetRecordId);
+                else checkValues(alias, saved);
+            }
+        }
+        for (const entry of Object.values(source.entries || {})) {
+            const saved = history.entries[entry.id];
+            requirePreserved(saved);
+            if (entry.sessionDetails !== null) checkRows(entry.sessionDetails, saved.sessionDetails);
+            checkRows(entry.retiredSessionCheckpoints, saved.retiredSessionCheckpoints);
+            checkRows(entry.activities, saved.activities);
+            for (const key of [
+                "dailySeconds",
+                "activityDaily",
+                "activityCutoffAt",
+                "chatCutoffAt",
+                "retiredSessionStartedAtBarrier",
+            ]) {
+                if (Object.hasOwn(entry, key)) checkValues(entry[key], saved[key]);
+            }
+            if (entry.titleHistory !== undefined) {
+                requirePreserved(
+                    Array.isArray(entry.titleHistory) && entry.titleHistory.length === saved.titleHistory.length
+                );
+                entry.titleHistory.forEach((row, index) => {
+                    const title = typeof row === "string" ? row : (row.title ?? row.name ?? row.value);
+                    const stored = saved.titleHistory[index];
+                    requirePreserved(stored.title === title);
+                    checkValues(row.firstSeenAt ?? row.seenAt ?? row.createdAt ?? 0, stored.firstSeenAt);
+                    checkValues(row.lastSeenAt ?? row.updatedAt ?? stored.firstSeenAt, stored.lastSeenAt);
+                });
+            }
+        }
+    }
+
+    async function migrate(db, base, recent, previous) {
+        let history;
+        try {
+            const source = storage.combine(base, recent);
+            history = normalizedSnapshot(source);
+            checkMigration(source, history);
+            if (previous) {
+                // 이전 워커가 IDB 커밋 뒤 표시를 남기기 전에 끝났다면 기존 사본도 대조한다.
+                const copied = await transact(db, "readonly", (meta, rows) => readSnapshot(meta, rows, 0, "writer"));
+                checkValues(history, copied);
+                return previous;
+            }
+        } catch (cause) {
+            const error = new Error("Legacy watch history migration blocked", { cause });
+            error.code = "MIGRATION_BLOCKED";
+            throw error;
+        }
+        return replaceSnapshot(db, history, await sourceFingerprint(base, recent));
+    }
+
     async function sourceFingerprint(base, recent) {
         const bytes = new TextEncoder().encode(JSON.stringify([base, recent]));
         const hash = await globalThis.crypto.subtle.digest("SHA-256", bytes);
@@ -200,6 +313,7 @@
                 count: 0,
                 activities: 0,
                 sequence: 0,
+                mixedChannels: {},
                 rowBytes: 0,
                 changes: [],
             };
@@ -236,16 +350,22 @@
     }
 
     async function readRows(rows, ids, head, channelId, includeUnknown = false) {
+        const channels = channelId ? [channelId] : [];
+        if (channelId) {
+            for (const key of Object.keys(head.mixedChannels)) {
+                if (storage.channelKey(key) === channelId) channels.push(key);
+            }
+            if (includeUnknown) channels.push("");
+        }
         // 다른 채널의 큰 방송은 행을 역직렬화하기 전에 제외한다. readSnapshot은
         // 이 채널에서 빠진 ID를 포함해 원래의 변경 목록 전부에 null을 남긴다.
         if (channelId && ids?.length) {
             const index = rows.index("channel");
-            const matches = new Set(await request(index.getAllKeys(channelId)));
-            if (includeUnknown) for (const id of await request(index.getAllKeys(""))) matches.add(id);
+            const matches = new Set((await Promise.all(channels.map((key) => request(index.getAllKeys(key))))).flat());
             ids = ids.filter((id) => matches.has(id));
         }
         // 대량 선택 삭제는 개별 조회 수천 건을 피한다. 선택 직후 생긴 방송은 건드리지 않는다.
-        if (ids?.length > MAX_CHANGED_IDS && ids.length >= head.count) {
+        if (ids?.length > MAX_CHANGED_IDS && ids.length >= head.count / 2) {
             if (!head.count) return [];
             const wanted = new Set(ids);
             const all = await request(rows.getAll());
@@ -253,9 +373,9 @@
             return all.filter(({ entry }) => wanted.has(entry.id)).map(unpackRow);
         }
         if (ids) return (await Promise.all(ids.map((id) => request(rows.get(id))))).filter(Boolean).map(unpackRow);
-        const all = await request(channelId ? rows.index("channel").getAll(channelId) : rows.getAll());
-        // 채널 ID가 없던 옛 기록도 다시보기 번호와 방송 시각·이름으로 매칭할 수 있다.
-        if (channelId && includeUnknown) all.push(...(await request(rows.index("channel").getAll(""))));
+        const all = channelId
+            ? (await Promise.all(channels.map((key) => request(rows.index("channel").getAll(key))))).flat()
+            : await request(rows.getAll());
         if (!channelId && all.length !== head.count) throw new Error("Incomplete watch history database");
         return all.sort((a, b) => a.order - b.order).map(unpackRow);
     }
@@ -521,12 +641,19 @@
         }
         const selected = await readRows(rows, change?.readIds, head, channelId, scope === "vod");
         if (scope === "calendar") {
-            const entries = selected.map(({ entry }) => entry).filter((entry) => entry.channelId === channelId);
+            const entries = selected
+                .map(({ entry }) => entry)
+                .filter((entry) => storage.channelKey(entry.channelId) === channelId);
             for (const summary of projectCalendar({ entries })) result.entries[summary.id] = summary;
             return result;
         }
         for (const { entry } of selected) {
-            if (channelId && entry.channelId !== channelId && !(scope === "vod" && !entry.channelId)) continue;
+            if (
+                channelId &&
+                storage.channelKey(entry.channelId) !== channelId &&
+                !(scope === "vod" && !entry.channelId)
+            )
+                continue;
             result.entries[entry.id] = content ? contentEntry(entry, scope) : entry;
         }
         return result;
@@ -591,8 +718,7 @@
                 });
                 if (!head) {
                     if (marker || (!base && recent)) throw new Error("Missing watch history database or base");
-                    const history = normalizedSnapshot(storage.combine(base, recent));
-                    head = await replaceSnapshot(db, history, await sourceFingerprint(base, recent));
+                    head = await migrate(db, base, recent);
                 } else if (
                     marker
                         ? base.updatedAt > head.updatedAt
@@ -601,6 +727,21 @@
                 ) {
                     // 구버전에서 다시 쓴 이력과 이관 직전의 원본은 다르다. 어느 쪽도 덮어쓰지 않는다.
                     throw new Error("Conflicting watch history copies");
+                } else if (!marker && (base || recent)) {
+                    await migrate(db, base, recent, head);
+                }
+                if (!head.mixedChannels) {
+                    // 채널별 키를 세기 전의 DB는 기존 색인의 키만 한 번 확인한다.
+                    await transact(db, "readwrite", async (meta, rows) => {
+                        const current = await request(meta.get("head"));
+                        current.mixedChannels = {};
+                        const keys = rows.index("channel").openKeyCursor();
+                        for (let cursor = await request(keys); cursor; cursor = await request(keys)) {
+                            accountChannel(current, cursor.key, 1);
+                            cursor.continue();
+                        }
+                        meta.put(current, "head");
+                    });
                 }
                 // 이관 도중 종료됐다면, 디스크에 먼저 반영한 한 벌만 사용한다. 이전 키에서 삭제 전
                 // 행을 재수입하지 않는다. 전환 표시가 실패하면 이전 키를 남기고 일반 쓰기를 보류한다.
@@ -620,6 +761,7 @@
             },
             async read({ since = 0, scope = "writer", channelId } = {}) {
                 const db = await connect();
+                channelId = storage.channelKey(channelId);
                 if (scope === "ranking") {
                     ranking = await transact(db, "readonly", (meta, rows) =>
                         readRanking(meta, rows, ranking, lastDeletion)
@@ -652,8 +794,10 @@
                 }
                 return result;
             },
-            async replace(raw) {
-                const head = await replaceSnapshot(await connect(), normalizedSnapshot(raw));
+            // 백업 컨트롤러가 용량 검사까지 마친 같은 객체를 큐 안에서 전달한다.
+            prepareSnapshot: normalizedSnapshot,
+            async replace(history) {
+                const head = await replaceSnapshot(await connect(), history);
                 ranking = null;
                 lastChannel = null;
                 lastDeletion = null;

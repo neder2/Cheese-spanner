@@ -817,13 +817,15 @@
         const videoNo = currentVideoNo;
         const token = metadataToken;
         getWatchHistorySnapshot(getDetailChannelId(currentDetail))
-            .catch(() => null)
             .then((snapshot) => {
                 if (revision !== historyRevision || token !== metadataToken || currentVideoNo !== videoNo) return;
                 if (snapshot?.entries && currentHistorySnapshot?.entries === snapshot.entries) return;
                 currentHistorySnapshot = snapshot;
                 pinCalculation = null;
                 scheduleSync();
+            })
+            .catch(() => {
+                // 조회 실패는 삭제 확인이 아니다. 다음 변경·복귀 조회가 성공할 때까지 기존 핀을 유지한다.
             });
     }
 

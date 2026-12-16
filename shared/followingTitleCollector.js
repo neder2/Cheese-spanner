@@ -127,9 +127,10 @@
         const restored = new Map();
         for (const entry of changes) {
             const full = model.joinArchive(entry, archives[model.archiveKey(entry)]);
-            if (!full) throw new Error("Missing previous broadcast titles");
-            restored.set(entry, full);
+            // 복원하지 못한 방송은 archive를 그대로 남겨 병합에서 그 제목만 보류한다.
+            if (full) restored.set(entry, full);
         }
+        if (changes.length === items.length && !restored.size) return null;
         return { ...store, entries: store.entries.map((entry) => restored.get(entry) || entry) };
     }
 
@@ -161,15 +162,15 @@
         const pausedNow = Object.keys(paused).length > 0;
 
         const items = response?.status === 200 ? model.parseFollowingLives(response.json) : null;
-        if (!items) {
+        const current = items && (await loadChangedTitles(store, items));
+        if (token !== generation) return;
+        if (!current) {
             const clamped = store.retryAt !== saved.retryAt || store.tabRetryAt !== saved.tabRetryAt;
             if (clamped || pausedNow) {
                 await storageSet(chrome.storage.local, model.storageUpdate(saved, { ...store, ...paused }));
             }
             return;
         }
-        const current = await loadChangedTitles(store, items);
-        if (token !== generation) return;
         const { store: next } = model.applyPoll(current, items, Date.now(), {
             legacyTitle: (title, channelName) => cleanEntryTitle(title, channelName, { suffix: "legacy" }),
         });

@@ -1228,3 +1228,255 @@ test("interleaved sessions, replay links, activities and barriers match the full
         }
     }
 });
+
+test("lossy migration leaves nested details and deletion barriers in local storage", async () => {
+    const { store } = load();
+    const source = store.applyMutation(null, snapshot({ activities: [chat(1)] }), NOW).history;
+    for (const breakData of [
+        (row) => (row.sessionDetails = { broken: row.sessionDetails }),
+        (row) => (row.sessionDetails[0].watchedRanges[0].endAt = 0),
+        (row) => (row.sessionDetails[0].dailySeconds.invalid = 7),
+        (row) => (row.retiredSessionCheckpoints = [{ watchedSeconds: 30 }]),
+        (row) => (row.activities[0].kind = "invalid"),
+        (row) => (row.activities[0].text = "a".repeat(401)),
+        (row) => (row.activityDaily.invalid = { chatCount: 1 }),
+        (row) => (row.chatCutoffAt = "bad"),
+        (_, history) => (history.tombstones["live:123"] = "invalid"),
+        (_, history) => (history.recordAliases["channel:old"] = { targetRecordId: "live:123" }),
+        (_, history) => (history.clearedAt = "invalid"),
+    ]) {
+        const h = openWorker();
+        const raw = plain(source);
+        breakData(raw.entries["live:100"], raw);
+        h.local[h.storage.key] = plain(raw);
+        await assert.rejects(h.read(), { code: "MIGRATION_BLOCKED" }, String(breakData));
+        assert.deepEqual(plain(await h.send(h.query())), { ok: false, code: "MIGRATION_BLOCKED" });
+        assert.deepEqual(plain(await h.send(h.query(), h.live)), { ok: false });
+        await assert.rejects(h.restart().mutate(snapshot()));
+        assert.deepEqual(h.local, { [h.storage.key]: raw });
+        assert.equal(h.counts().writes, 0);
+    }
+});
+
+for (const path of ["migration", "restore"]) {
+    test("legacy titles retain their original text, order and unknown timestamps on " + path, async () => {
+        const h = openWorker();
+        const { store, backup } = load();
+        const source = store.applyMutation(null, snapshot(), NOW).history;
+        source.entries["live:100"].titleHistory = ["채널 - 방송", "방송"];
+        const file = backup.createBackup(source, { extensionVersion: "1.5.2", now: NOW });
+        const restore = async () => {
+            const preview = await h.send(request("preview", { backup: file }));
+            assert.equal(preview.ok, true);
+            const result = await h.send(
+                request("import", { backup: file, confirmationToken: preview.result.confirmationToken })
+            );
+            assert.equal(result.ok, true);
+            return result.result.status;
+        };
+        if (path === "migration") h.local[h.storage.key] = plain(source);
+        else assert.equal(await restore(), "applied");
+        const titles = plain(file.records[0].titleHistory);
+        assert.equal(titles.length, 2);
+        assert.deepEqual(plain((await h.read()).entries["live:100"].titleHistory), titles);
+        assert.equal(await restore(), "unchanged");
+        await h.mutate(snapshot({ seconds: 80 }));
+        const exported = await h.restart().send(request("export"));
+        assert.deepEqual(plain(exported.result.backup.records[0].titleHistory), titles);
+    });
+}
+
+test("restore preview measures the exact persisted bytes before asking for confirmation", async () => {
+    const { store, backup, merger } = load();
+    const source = store.applyMutation(null, snapshot(), NOW).history;
+    const file = backup.createBackup(source, { extensionVersion: "1.5.2", now: NOW });
+    const limit = 10 * 1024 * 1024;
+    const base = store.normalizeStoredHistory({ extra: "" });
+    const merged = merger.mergeBackup(base, file, { now: NOW }).history;
+    const bytes = Buffer.byteLength(JSON.stringify(store.normalizeStoredHistory(merged)));
+    for (const extra of [1, 0]) {
+        const h = openWorker();
+        h.local[h.storage.key] = { ...base, extra: "x".repeat(limit - bytes + extra) };
+        await h.read();
+        const start = h.counts().writes;
+        const preview = await h.send(request("preview", { backup: file }));
+        assert.equal(h.counts().writes, start);
+        if (extra) {
+            assert.equal(preview.ok, false);
+            assert.equal(preview.error.code, "LIMIT_EXCEEDED");
+        } else {
+            assert.equal(preview.ok, true);
+            const result = await h.send(
+                request("import", { backup: file, confirmationToken: preview.result.confirmationToken })
+            );
+            assert.equal(result.result.status, "applied");
+            assert.equal(Buffer.byteLength(JSON.stringify(await h.restart().read())), limit);
+        }
+    }
+});
+
+test("a damaged recent row blocks the transition and backup without exposing the source to content", async () => {
+    const h = openWorker();
+    const { key, recentKey } = h.storage;
+    h.local[key] = { entries: {}, updatedAt: 3, recentRequired: true };
+    const row = { ...oldRows(1)[0], activities: { unexpected: true } };
+    h.local[recentKey] = { baseUpdatedAt: 3, updatedAt: 4, entries: { [row.id]: row } };
+    const source = plain(h.local);
+    const response = await h.send(request("export"));
+    assert.equal(response.error.code, "MIGRATION_BLOCKED");
+    assert.match(response.error.message, /원본.*보존/);
+    assert.deepEqual(plain(await h.send(h.query(), h.live)), { ok: false });
+    assert.deepEqual(h.local, source);
+    row.activities = [chat(1)];
+    const repaired = await h.read();
+    assert.equal(repaired.entries[row.id].activities[0].id, row.activities[0].id);
+    assert.equal(h.local[key].database, h.storage.database);
+});
+
+test("an interrupted transition rechecks the copy before replacing the original", async (t) => {
+    const h = openWorker();
+    const { store } = load();
+    const history = plain(store.applyMutation(null, snapshot(), NOW).history);
+    h.local[h.storage.key] = plain(history);
+    h.failWrite();
+    await assert.rejects(h.read(), { message: "write failed" });
+    const getAll = fakeIDB.IDBObjectStore.prototype.getAll;
+    t.mock.method(fakeIDB.IDBObjectStore.prototype, "getAll", function (...args) {
+        const req = getAll.apply(this, args);
+        if (this.name === "broadcasts")
+            req.addEventListener("success", () => delete req.result[0].entry.sessionDetails);
+        return req;
+    });
+    await assert.rejects(h.restart().read(), { code: "MIGRATION_BLOCKED" });
+    assert.deepEqual(h.local, { [h.storage.key]: history });
+});
+
+test("mixed-case channel index reads preserve raw IDs and isolate unrelated full and partial rows", async (t) => {
+    const h = openWorker();
+    const lower = "ab".repeat(16);
+    const mixed = "aB".repeat(16);
+    const other = "1".repeat(32);
+    const entries = oldRows(3).map((entry, i) => ({ ...entry, channelId: [lower, mixed, other][i] }));
+    h.local[h.storage.key] = { entries, updatedAt: 10 };
+    await h.read();
+    const calls = trackDatabase(t);
+    const read = async (worker, channelId, since = 0, view) => {
+        const response = await worker.send({ ...h.query(since), channelId, ...(view ? { view } : {}) }, worker.live);
+        assert.equal(response.ok, true);
+        return plain(response.history);
+    };
+    const first = await read(h, lower.toUpperCase());
+    assert.deepEqual(Object.keys(first.entries), [entries[0].id, entries[1].id]);
+    const restarted = h.restart();
+    const vod = await read(restarted, lower, 0, "vod");
+    assert.deepEqual(Object.keys(vod.entries), Object.keys(first.entries));
+    const update = snapshot({ id: entries[1].id });
+    update.entry.channelId = mixed;
+    await restarted.mutate(update);
+    const delta = await read(restarted, lower, first.updatedAt);
+    assert.equal(delta.entries[entries[1].id].channelId, lower);
+    assert.equal(
+        calls.some(([name, op]) => name === "broadcasts" && op === "getAll"),
+        false
+    );
+    assert.equal((await restarted.read()).entries[entries[1].id].channelId, mixed);
+    await restarted.mutate({ kind: "deleteEntries", entryIds: [entries[1].id], cutoffAt: NOW });
+    assert.equal((await read(restarted, lower, delta.updatedAt)).entries[entries[1].id], null);
+});
+
+test("a selection of all but one broadcast batches reads and preserves the unselected row", async (t) => {
+    const h = openWorker();
+    const entries = oldRows(2000);
+    h.local[h.storage.key] = { entries, updatedAt: 10 };
+    await h.read();
+    const calls = trackDatabase(t);
+    await h.mutate({ kind: "deleteEntries", entryIds: entries.slice(1).map((row) => row.id), cutoffAt: NOW });
+    const reads = calls.filter(([name, op]) => name === "broadcasts" && ["get", "getAll", "clear"].includes(op));
+    assert.deepEqual(
+        reads.map(([, op]) => op),
+        ["getAll"]
+    );
+    assert.deepEqual(Object.keys((await h.read()).entries), [entries[0].id]);
+});
+
+test("existing databases rebuild channel variants once from index keys without reading broadcasts", async (t) => {
+    const h = openWorker();
+    const put = fakeIDB.IDBObjectStore.prototype.put;
+    const mock = t.mock.method(fakeIDB.IDBObjectStore.prototype, "put", function (value, key) {
+        if (this.name === "meta" && key === "head") {
+            value = { ...value };
+            delete value.mixedChannels;
+        }
+        return put.call(this, value, key);
+    });
+    const channelId = "aB".repeat(16);
+    const entries = oldRows(2).map((entry) => ({ ...entry, channelId }));
+    h.local[h.storage.key] = { entries, updatedAt: 10 };
+    await h.read();
+    mock.mock.restore();
+    const calls = trackDatabase(t);
+    const next = h.restart();
+    const query = { ...next.query(), channelId: channelId.toLowerCase() };
+    const first = await next.send(query, next.live);
+    assert.deepEqual(
+        Object.keys(first.history.entries),
+        entries.map(({ id }) => id)
+    );
+    assert.equal(
+        calls.some(([name]) => name === "broadcasts"),
+        false
+    );
+    assert.equal(calls.filter(([name, op]) => name === "meta" && op === "put").length, 1);
+    await next.mutate({ kind: "deleteEntries", entryIds: [entries[0].id], cutoffAt: NOW });
+    calls.length = 0;
+    const again = next.restart();
+    const second = await again.send(query, again.live);
+    assert.deepEqual(Object.keys(second.history.entries), [entries[1].id]);
+    assert.equal(
+        calls.some(([, op]) => op === "put"),
+        false
+    );
+});
+
+test("preview refuses chat overflow before normalization can trim an existing donation", async () => {
+    const h = openWorker();
+    const { store, backup } = load();
+    await h.mutate(snapshot({ activities: [chat(1, "donation")] }));
+    const before = plain(await h.read());
+    const incoming = store.applyMutation(
+        null,
+        snapshot({ activities: Array.from({ length: 500 }, (_, i) => chat(i + 2)) }),
+        NOW
+    ).history;
+    const file = backup.createBackup(incoming, { extensionVersion: "1.5.2", now: NOW });
+    assert.equal(file.records[0].chat.messages.length, 500);
+    const preview = await h.send(request("preview", { backup: file }));
+    assert.equal(preview.error.code, "LIMIT_EXCEEDED");
+    assert.deepEqual(plain(await h.restart().read()), before);
+});
+
+test("old checkpoint intervals survive migration and the next ordinary write", async () => {
+    const h = openWorker();
+    const checkpoint = { ...snapshot({ sessionId: "retired" }).session, checkpointedAt: NOW };
+    h.local[h.storage.key] = {
+        entries: [{ id: "live:100", channelId: "channel-a", retiredSessionCheckpoints: [checkpoint] }],
+    };
+    await h.mutate(snapshot());
+    const after = await h.restart().read();
+    assert.deepEqual(plain(after.entries["live:100"].retiredSessionCheckpoints), [checkpoint]);
+});
+
+test("partial deletion chooses the latest 20 distinct surviving titles after sorting", async () => {
+    const h = openWorker();
+    for (let i = 0; i < 23; i++) {
+        const op = snapshot({ sessionId: "s" + i, enteredAt: ENTERED + i * 1000 });
+        op.session.title = "제목 " + i;
+        await h.mutate(op);
+    }
+    await h.mutate({ kind: "deleteEntries", entryIds: ["live:100"], cutoffAt: ENTERED });
+    const row = (await h.read()).entries["live:100"];
+    assert.deepEqual(
+        Array.from(row.titleHistory, (item) => item.title),
+        Array.from({ length: 20 }, (_, i) => "제목 " + (i + 3))
+    );
+});

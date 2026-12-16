@@ -85,7 +85,7 @@ const {
     normalizeChzzkLiveUrl,
     normalizeDailySeconds,
     normalizeForMatch,
-    normalizeTitleHistory,
+    displayTitleHistory,
     normalizeWatchMetadataTime,
     normalizeSessionWatchRanges,
     parseChzzkDate,
@@ -254,12 +254,12 @@ async function sendWatchHistoryMutation(operation) {
 }
 
 function getEntryTitleRows(entry) {
-    const target = {
-        channelName: entry?.channelName || "",
-        titleHistory: normalizeTitleHistory(entry?.titleHistory, entry?.channelName),
-    };
-    addTitleHistory(target, entry?.title, entry?.firstWatchedAt || entry?.lastWatchedAt);
-    return target.titleHistory || [];
+    const rows = entry?.titleHistory || [];
+    if (rows.length) return rows;
+    const title = cleanEntryTitle(entry?.title, entry?.channelName);
+    if (!title || title === "제목 없는 라이브") return rows;
+    const at = entry?.firstWatchedAt || entry?.lastWatchedAt || 0;
+    return [{ title, firstSeenAt: at, lastSeenAt: at }];
 }
 
 function getEntryTitles(entry) {
@@ -499,7 +499,7 @@ function prepareHistoryRows(rows) {
                 liveId: pickString(row.liveId),
                 replayVideoNo: getReplayVideoNo(row),
                 title: cleanEntryTitle(pickString(row.title), channelName) || "제목 없는 라이브",
-                titleHistory: normalizeTitleHistory(row.titleHistory, channelName),
+                titleHistory: [],
                 channelName,
                 liveOpenDate: pickString(row.liveOpenDate),
                 liveUrl: buildChzzkLiveUrl(channelId) || normalizeChzzkLiveUrl(row.liveUrl),
@@ -514,13 +514,18 @@ function prepareHistoryRows(rows) {
             };
             const sourceSessionDetails = normalizeSessionDetails(row, entry);
             const uniqueTotals = getWatchTimeBreakdown(entry, sourceSessionDetails);
-            return { entry, sourceSessionDetails, uniqueTotals };
+            return {
+                entry,
+                sourceSessionDetails,
+                uniqueTotals,
+                stored: row.titleHistory,
+            };
         });
 }
 
 function finishHistoryRows(prepared) {
     return prepared
-        .map(({ entry, sourceSessionDetails, uniqueTotals }) => {
+        .map(({ entry, sourceSessionDetails, uniqueTotals, stored }) => {
             watchTimeByEntry.set(entry, uniqueTotals);
             entry.sessionDetails = mergeContinuousSessionDetails(sourceSessionDetails);
             entry.watchedSeconds = uniqueTotals.watchedSeconds;
@@ -540,6 +545,7 @@ function finishHistoryRows(prepared) {
                 addTitleHistory(entry, session.title, session.enteredAt, session.leftAt || session.enteredAt);
             }
             addTitleHistory(entry, entry.title, entry.firstWatchedAt || entry.lastWatchedAt);
+            entry.titleHistory = displayTitleHistory(stored, entry.titleHistory, entry.channelName);
             return entry;
         })
         .filter((entry) => entry.id && (entry.sessionDetails.length > 0 || hasActivityCounts(entry)))
@@ -2746,8 +2752,18 @@ async function loadHistory({ resetToLatest = false, silent = false, changes, res
         pendingDeletion = null;
         if (messageEl.dataset.type === "error" && messageEl.dataset.source === "load") hideMessage();
         return true;
-    } catch (_) {
+    } catch (error) {
         if (generation !== historyLoadGeneration) return false;
+        if (error?.code === "MIGRATION_BLOCKED") {
+            noticeEl.dataset.state = "dirty";
+            noticeEl.textContent = "기록 이전 중단";
+            showMessage(
+                "일부 시청 기록을 확인할 수 없어 이전 중단. 원본 보존 중. 확장 프로그램 삭제나 데이터 초기화 시 원본도 사라질 수 있음.",
+                "error",
+                "load"
+            );
+            return false;
+        }
         // 삭제는 이미 커밋됐다. 표시만 임시로 지우고 다음 조회는 전체 기준으로 복구한다.
         // 같은 방송에 삭제 시각 이후 세션이 있을 수 있어 이 화면을 증분 조회 기준으로 쓰지 않는다.
         const deleted = pendingDeletion;
@@ -2781,6 +2797,7 @@ function scheduleStorageChangeReload(changes) {
     queueMicrotask(() => {
         const pending = pendingHistoryChanges;
         pendingHistoryChanges = null;
+        if (historyDeletesInFlight) return;
         loadHistory({ silent: true, changes: pending });
     });
 }
@@ -2805,6 +2822,8 @@ async function deleteEntriesByIds(ids, successMessage) {
 
 async function deleteHistoryRecords(targets, successMessage) {
     const operation = targets ? { kind: "deleteEntries", entryIds: [...targets] } : { kind: "clearHistory" };
+    // 삭제 응답을 기다리는 중에도 이전 조회나 정규화가 낡은 행을 표시하지 않도록 한다.
+    historyLoadGeneration++;
     historyDeletesInFlight++;
     try {
         await sendWatchHistoryMutation({ ...operation, cutoffAt: Date.now() });

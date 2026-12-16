@@ -513,20 +513,10 @@
     }
 
     function storedTitle(value, now) {
-        if (typeof value === "string") return { title: value, firstSeenAt: 0, lastSeenAt: 0 };
-        object(value);
-        const firstSeenAt = globalThis.CheeseSpanner.utils.normalizeWatchMetadataTime(
-            value.firstSeenAt ?? value.seenAt ?? value.createdAt,
-            now
-        );
-        return {
-            title: storedString(value.title ?? value.name ?? value.value),
-            firstSeenAt,
-            lastSeenAt: Math.max(
-                firstSeenAt,
-                globalThis.CheeseSpanner.utils.normalizeWatchMetadataTime(value.lastSeenAt ?? value.updatedAt, now)
-            ),
-        };
+        if (typeof value !== "string") object(value);
+        const row = globalThis.CheeseSpanner.utils.storedTitleRow(value, now);
+        row.title = storedString(row.title);
+        return row;
     }
 
     function storedReplayVideoNo(value) {

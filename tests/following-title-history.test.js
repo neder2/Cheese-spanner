@@ -513,6 +513,67 @@ test("title slots survive reordering, use the same eviction ties as inline rows,
     assert.equal(model.joinArchive(reused[STORAGE_KEY].entries.at(-1), prior), null);
 });
 
+test("a missing or stale title slot defers only its channel and resumes when the slot is restored", async () => {
+    const model = loadModel();
+    const local = toPlain(model.storageUpdate({ entries: [] }, longStore()));
+    const [blocked, healthy] = local[STORAGE_KEY].entries;
+    const key = model.archiveKey(blocked);
+    const otherKey = model.archiveKey(healthy);
+    for (const invalid of [
+        undefined,
+        { ...local[key], revision: blocked.archive.revision + 1 },
+        { ...local[key], liveId: "old-live" },
+        { ...local[key], titleHistory: [] },
+    ]) {
+        const c = createCollector({ local });
+        await flush();
+        if (invalid) c.stores.local[key] = clone(invalid);
+        else delete c.stores.local[key];
+        c.setWorker(() => ({
+            status: 200,
+            json: listResponse([
+                liveItem(CHANNEL, blocked.liveId, "복구 뒤 수집"),
+                liveItem(OTHER_CHANNEL, healthy.liveId, "정상 수집"),
+            ]),
+        }));
+        await c.tick();
+        assert.equal(c.writes.length, 1);
+        assert.deepEqual(Object.keys(c.writes[0].values).sort(), [STORAGE_KEY, otherKey].sort());
+        assert.deepEqual(c.stores.local[key], invalid);
+        const current = c.entries.find((entry) => entry.channelId === CHANNEL);
+        assert.deepEqual(current.archive, blocked.archive);
+        assert.deepEqual(current.titleHistory, blocked.titleHistory);
+        const updated = c.entries.find((entry) => entry.channelId === OTHER_CHANNEL);
+        assert.equal(updated.titleHistory[0].title, "정상 수집");
+
+        c.stores.local[key] = clone(local[key]);
+        await c.tick();
+        const recovered = fullStore(model, c.stores.local).entries.find((entry) => entry.channelId === CHANNEL);
+        assert.deepEqual(recovered.titleHistory.at(-2), blocked.titleHistory[0]);
+        assert.equal(recovered.titleHistory.at(-1).title, "복구 뒤 수집");
+        assert.equal(recovered.titleHistory.at(-1).firstSeenAt, 10_120_000);
+    }
+});
+
+test("a currently live channel with an unreadable slot does not lose its place at capacity", async () => {
+    const model = loadModel();
+    const local = toPlain(model.storageUpdate({ entries: [] }, longStore(100)));
+    const [blocked, offline] = local[STORAGE_KEY].entries;
+    const key = model.archiveKey(blocked);
+    const c = createCollector({ local });
+    await flush();
+    c.stores.local[key].revision++;
+    c.setWorker(() => ({
+        status: 200,
+        json: listResponse([liveItem(CHANNEL, blocked.liveId, "새 방제"), liveItem("new-channel", "123", "시작")]),
+    }));
+    await c.tick();
+    assert.ok(c.entries.some((entry) => entry.channelId === "new-channel"));
+    assert.ok(!c.entries.some((entry) => entry.channelId === offline.channelId));
+    assert.deepEqual(c.entries.find((entry) => entry.channelId === CHANNEL).archive, blocked.archive);
+    assert.equal(Object.hasOwn(c.writes[0].values, key), false);
+});
+
 test("a stale or cancelled archive read cannot overwrite an existing title history", async () => {
     const model = loadModel();
     const local = toPlain(model.storageUpdate({ entries: [] }, longStore()));
@@ -1474,6 +1535,47 @@ test("a live page loads only its own older titles and reuses them on clock chang
     assert.deepEqual(chrome.testState.localWrites, []);
 });
 
+test("a list-only update reloads a cached title slot when its revision or live changes", async () => {
+    const model = loadModel();
+    const local = toPlain(
+        model.storageUpdate(
+            { entries: [] },
+            { version: 1, polledAt: Date.now(), entries: [storedEntry(["처음", "중간", "직전", "첫 번째 제목"])] }
+        )
+    );
+    const chrome = createFakeChrome({ local });
+    const { document, dom, state } = createLiveDom({ chrome });
+    const [entry] = local[STORAGE_KEY].entries;
+    const key = model.archiveKey(entry);
+    evalFeatureScripts(dom);
+    const button = () => document.querySelector("button[data-bcfth-toggle]");
+    await waitFor(button, "initial title slot was not shown");
+    button().click();
+    assert.deepEqual(livePanelTitles(document), ["처음", "중간", "직전"]);
+
+    for (const [liveId, revision, title] of [
+        ["live-1", 2, "새 이력"],
+        ["live-2", 2, "다음 방송 이력"],
+    ]) {
+        state.liveIds[CHANNEL] = liveId;
+        entry.liveId = liveId;
+        entry.archive.revision = revision;
+        chrome.testState.local[key] = {
+            channelId: CHANNEL,
+            liveId,
+            revision,
+            titleHistory: storedEntry([title]).titleHistory,
+        };
+        emitLocalChange(chrome, [entry]);
+        await waitFor(() => {
+            if (button()?.getAttribute("aria-expanded") === "false") button().click();
+            return livePanelTitles(document)[0] === title;
+        }, "the updated slot was not reloaded");
+        assert.deepEqual(livePanelTitles(document), [title]);
+    }
+    assert.deepEqual(chrome.testState.localWrites, []);
+});
+
 test("a delayed previous-title lookup cannot replace the latest live announcement", async () => {
     const model = loadModel();
     const local = toPlain(
@@ -1875,4 +1977,21 @@ test("the live title panel follows its button below the header and closes once t
     const css = document.getElementById("cheese-spanner-following-title-history-style").textContent;
     const zIndex = Number(css.match(/#cheese-spanner-following-title-history-panel\{[^}]*z-index:(\d+);/)?.[1]);
     assert.ok(zIndex < 1000, `panel z-index ${zIndex} paints over CHZZK's floating player`);
+});
+
+test("a missing archive still honors the login retry delay for the failed tab path", async () => {
+    const model = loadModel();
+    const local = toPlain(model.storageUpdate({ entries: [] }, longStore()));
+    const c = createCollector({ local, tabs: [chzzkTab()] });
+    await flush();
+    const key = model.archiveKey(c.entries[0]);
+    delete c.stores.local[key];
+    c.setTab(() => ({ status: 401 }));
+    c.setWorker(() => ({ status: 200, json: listResponse([liveItem(CHANNEL, "live-1", "새 방제")]) }));
+    await c.tick();
+    assert.ok(c.stores.local[STORAGE_KEY].tabRetryAt > 0);
+    await c.tick();
+    assert.equal(c.tabRequests.length, 1);
+    assert.deepEqual(toPlain(c.entries), local[STORAGE_KEY].entries);
+    assert.equal(c.stores.local[key], undefined);
 });

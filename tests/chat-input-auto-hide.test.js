@@ -107,6 +107,7 @@ for (const trigger of ["chat", "draft"]) {
         const runtime = f.chrome.runtime;
         const id = runtime.id;
         assert.ok(id);
+        const removed = t.mock.method(f.w, "removeEventListener");
         assert.equal(f.aside().getAttribute(ACTIVE_ATTR), "1");
         delete runtime.id;
         field.value = "작성 중";
@@ -118,6 +119,12 @@ for (const trigger of ["chat", "draft"]) {
         assert.equal(f.aside().hasAttribute(ACTIVE_ATTR), false);
         assert.equal(f.textarea(), field);
         assert.equal(field.value, "작성 중");
+        for (const event of ["pagehide", "pageshow"]) {
+            assert.ok(
+                removed.mock.calls.some(({ arguments: [type, , capture] }) => type === event && !capture),
+                event
+            );
+        }
         runtime.id = id;
         f.w.dispatchEvent(new f.w.Event("pageshow"));
         f.change({ chatInputAutoHideEnabled: false });

@@ -139,10 +139,12 @@ function clearLegacyUpdateNotice() {
     }
 }
 
-// 탭과 같은 영역 이벤트를 쓴다. 큰 원본을 처음 교체할 때 전역 이벤트까지 받지 않는다.
-startStorageChangeListener((changes) => {
-    if (changes[WATCH_HISTORY_STORAGE_KEY]) watchHistoryBase = null;
-}, "local");
+// 두 키를 사용하는 호환 경로에서만 원본 캐시를 무효화한다.
+if (!watchHistoryDatabase) {
+    startStorageChangeListener((changes) => {
+        if (changes[WATCH_HISTORY_STORAGE_KEY]) watchHistoryBase = null;
+    }, "local");
+}
 startStorageChangeListener((changes, area) => {
     void updateGuide.onOptionsChanged(changes, area);
     if (Object.hasOwn(changes, "adVideoEnabled")) reconcileAdVideoRegistration();
@@ -454,6 +456,7 @@ const watchHistoryBackup = globalThis.CheeseSpannerWatchHistoryBackupController.
     enqueue: enqueueWatchHistoryTask,
     readHistory: readWatchHistory,
     writeHistory: writeWatchHistory,
+    prepareHistory: watchHistoryDatabase?.prepareSnapshot,
     maxStorageBytes: watchHistoryDatabase ? undefined : chrome.storage.local.QUOTA_BYTES,
     extendedRangeBudget: watchHistoryDatabase ? watchHistoryStorage.extendedRangeBudget : 0,
     // The quota is shared with every other local value; the controller only measures it.
@@ -496,7 +499,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             watchHistoryDatabase.read({ since: message.since, scope, channelId: message.channelId })
         ).then(
             (history) => sendResponse({ ok: true, history }),
-            () => sendResponse({ ok: false })
+            (error) =>
+                sendResponse(
+                    page && error?.code === "MIGRATION_BLOCKED" ? { ok: false, code: error.code } : { ok: false }
+                )
         );
         return true;
     }

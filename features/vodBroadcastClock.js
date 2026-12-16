@@ -112,7 +112,7 @@
         mutationMatchesSelector,
         normalizeCompact,
         normalizeForMatch,
-        normalizeTitleHistory,
+        displayTitleHistory,
         onReady,
         pad2,
         parseChzzkDate,
@@ -274,9 +274,10 @@
                     liveOpenDate: pickString(row.liveOpenDate),
                     firstWatchedAt: Number(row.firstWatchedAt) || 0,
                     lastWatchedAt: Number(row.lastWatchedAt) || 0,
-                    titleHistory: normalizeTitleHistory(row.titleHistory, channelName),
+                    titleHistory: [],
                 };
                 addTitleHistory(entry, entry.title, entry.firstWatchedAt || entry.lastWatchedAt);
+                entry.titleHistory = displayTitleHistory(row.titleHistory, entry.titleHistory, channelName);
                 return entry;
             })
             .filter((entry) => entry.id && entry.titleHistory.length);
@@ -360,7 +361,9 @@
         const entryChannelId = pickString(entry?.channelId);
         const detailChannelId = getVideoDetailChannelId(detail);
         if (entryChannelId && detailChannelId) {
-            return entryChannelId === detailChannelId ? "same" : "different";
+            return watchHistoryStorage.channelKey(entryChannelId) === watchHistoryStorage.channelKey(detailChannelId)
+                ? "same"
+                : "different";
         }
 
         const entryChannelName = normalizeForMatch(entry?.channelName);
@@ -496,7 +499,7 @@
             entryId: best.entry.id,
             channelName: best.entry.channelName,
             replayTitle: getVideoDetailTitle(detail),
-            titleRows: normalizeTitleHistory(best.entry.titleHistory, best.entry.channelName),
+            titleRows: best.entry.titleHistory,
         };
     }
 
@@ -544,11 +547,7 @@
                 scheduleSync();
             })
             .catch(() => {
-                if (metadataToken !== token || historyInfoToken !== historyToken || currentVideoNo !== videoNo) {
-                    return;
-                }
-                currentHistoryInfo = null;
-                scheduleSync();
+                // 새 영상은 진입 때 초기화한다. 같은 영상에서 조회가 실패하면 표시 중인 방제를 유지한다.
             });
     }
 
@@ -1182,9 +1181,9 @@
         return firstText || lastText || "기록 시각 없음";
     }
 
-    function getDistinctTitleRows(rows, channelName = "") {
+    function getDistinctTitleRows(rows) {
         const byTitle = new Map();
-        for (const row of normalizeTitleHistory(rows, channelName)) {
+        for (const row of rows) {
             const key = normalizeForMatch(row.title);
             if (!key) continue;
             const existing = byTitle.get(key);
@@ -1201,7 +1200,7 @@
     }
 
     function getPreviousTitleRows() {
-        const rows = getDistinctTitleRows(currentHistoryInfo?.titleRows || [], currentHistoryInfo?.channelName);
+        const rows = getDistinctTitleRows(currentHistoryInfo?.titleRows || []);
         if (!rows.length) return [];
 
         const currentTitleNorm = normalizeForMatch(currentHistoryInfo?.replayTitle);
