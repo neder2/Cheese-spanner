@@ -12,6 +12,7 @@
         <main class="options-page">
             <svg class="icon-sprite" aria-hidden="true">
                 <symbol id="icon-play" viewBox="0 0 24 24">
+                    <circle cx="12" cy="12" r="9" />
                     <path d="m9.5 7.5 7 4.5-7 4.5z" fill="currentColor" stroke="none" />
                 </symbol>
                 <symbol id="icon-video" viewBox="0 0 24 24">
@@ -23,8 +24,7 @@
                     <path d="M12 7.5V12l3 2" />
                 </symbol>
                 <symbol id="icon-volume" viewBox="0 0 24 24">
-                    <path d="M5 10v4h3l4 3V7l-4 3z" />
-                    <path d="M15 9.5a4 4 0 0 1 0 5M17.5 7a7.2 7.2 0 0 1 0 10" />
+                    <path d="M2.5 9h4L12 4v16l-5.5-5h-4zM15.5 8a5.5 5.5 0 0 1 0 8M18.5 5a9.5 9.5 0 0 1 0 14" />
                 </symbol>
                 <symbol id="icon-activity" viewBox="0 0 24 24">
                     <path d="M3 12h4l2-6 4 12 2-6h6" />
@@ -74,9 +74,39 @@
                     <circle cx="9" cy="12" r="2" />
                     <circle cx="14" cy="17" r="2" />
                 </symbol>
-                <symbol id="icon-eye" viewBox="0 0 24 24">
-                    <path d="M3 12s3.3-5 9-5 9 5 9 5-3.3 5-9 5-9-5-9-5z" />
-                    <circle cx="12" cy="12" r="2.5" />
+                <symbol id="icon-multiview" viewBox="0 0 24 24">
+                    <rect x="2.5" y="4" width="19" height="16" rx="2" />
+                    <path d="M14 4v16m0-8h7" />
+                </symbol>
+                <symbol id="icon-ambient" viewBox="0 0 24 24">
+                    <rect x="5" y="7" width="14" height="10" rx="2" />
+                    <path d="M12 2v2m0 16v2M2 4l1.5 1.5M22 4l-1.5 1.5M2 20l1.5-1.5M22 20l-1.5-1.5M1 12h1m20 0h1" />
+                </symbol>
+                <symbol id="icon-brightness" viewBox="0 0 24 24">
+                    <circle cx="12" cy="12" r="4.5" />
+                    <path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5" />
+                </symbol>
+                <symbol id="icon-camera" viewBox="0 0 24 24">
+                    <path d="M4 7h3l2-3h6l2 3h3a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Z" />
+                    <circle cx="12" cy="13" r="3.6" />
+                </symbol>
+                <symbol id="icon-sidebar" viewBox="0 0 24 24">
+                    <rect x="2.5" y="4" width="19" height="16" rx="2" />
+                    <path d="M3 9h18M9 9v11" />
+                </symbol>
+                <symbol id="icon-monitor" viewBox="0 0 24 24">
+                    <rect x="2" y="4" width="20" height="13" rx="2" />
+                    <path d="M12 17v3m-4 0h8" />
+                </symbol>
+                <symbol id="icon-announcement" viewBox="0 0 24 24">
+                    <path d="M8 8 20 3v16L8 14H5a3 3 0 0 1 0-6h3v6m-3 0 2 7h4l-2-6" />
+                </symbol>
+                <symbol id="icon-list" viewBox="0 0 24 24">
+                    <path d="M8 6h13M8 12h13M8 18h13M3 6h.5M3 12h.5M3 18h.5" stroke-width="1.8" />
+                </symbol>
+                <symbol id="icon-preview" viewBox="0 0 24 24">
+                    <rect x="3" y="3.5" width="18" height="14" rx="2" />
+                    <path d="m12 11 4 11 1.6-4.6L22 16Z" fill="var(--surface)" />
                 </symbol>
                 <symbol id="icon-users" viewBox="0 0 24 24">
                     <circle cx="9" cy="8" r="3" />
@@ -230,8 +260,7 @@
                                 stroke-linejoin="round"
                                 aria-hidden="true"
                             >
-                                <circle cx="12" cy="12" r="9" />
-                                <path d="m10.2 8.7 5.4 3.3-5.4 3.3z" />
+                                <use href="#icon-play" />
                             </svg>
                             <span>플레이어</span>
                         </button>
@@ -280,8 +309,7 @@
                                 stroke-linejoin="round"
                                 aria-hidden="true"
                             >
-                                <circle cx="12" cy="12" r="9" />
-                                <path d="M12 7.5V12l3 2" />
+                                <use href="#icon-history" />
                             </svg>
                             <span>시청 기록</span>
                         </button>
@@ -306,9 +334,7 @@
                                 stroke-linejoin="round"
                                 aria-hidden="true"
                             >
-                                <path
-                                    d="M21 11.5a8.5 8.5 0 0 1-8.5 8.5c-1.6 0-3.1-.4-4.4-1.2L3 20l1.2-5.1A8.5 8.5 0 1 1 21 11.5z"
-                                />
+                                <use href="#icon-chat" />
                             </svg>
                             <span>채팅</span>
                         </button>
@@ -554,9 +580,7 @@
                         </summary>
                         <div class="option-group-body">
                             <label class="toggle-row">
-                                <span
-                                    ><strong>동영상 광고 차단 <span class="option-badge">실험적</span></strong></span
-                                >
+                                <span><strong>동영상 광고 차단</strong></span>
                                 <input type="checkbox" data-option="adVideoEnabled" aria-describedby="adVideoNote" />
                             </label>
                             <p id="adVideoNote" class="setting-note">
@@ -582,7 +606,7 @@
                     >
                         <summary>
                             <span class="option-group-title"
-                                ><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-play" /></svg
+                                ><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-multiview" /></svg
                                 ><span>시청 화면·멀티뷰</span></span
                             >
                         </summary>
@@ -673,7 +697,7 @@
                     >
                         <summary>
                             <span class="option-group-title"
-                                ><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-eye" /></svg
+                                ><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-ambient" /></svg
                                 ><span>앰비언트 효과</span></span
                             >
                         </summary>
@@ -712,7 +736,7 @@
                     >
                         <summary>
                             <span class="option-group-title"
-                                ><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-eye" /></svg
+                                ><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-brightness" /></svg
                                 ><span>영상 밝기</span></span
                             >
                         </summary>
@@ -755,7 +779,7 @@
                     >
                         <summary>
                             <span class="option-group-title"
-                                ><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-video" /></svg
+                                ><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-camera" /></svg
                                 ><span>화면 캡처·녹화</span></span
                             >
                         </summary>
@@ -1552,7 +1576,7 @@
                     >
                         <summary>
                             <span class="option-group-title"
-                                ><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-window" /></svg
+                                ><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-sidebar" /></svg
                                 ><span>상단·사이드바</span></span
                             >
                         </summary>
@@ -1634,7 +1658,7 @@
                     >
                         <summary>
                             <span class="option-group-title"
-                                ><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-play" /></svg
+                                ><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-monitor" /></svg
                                 ><span>플레이어 표시</span></span
                             >
                         </summary>
@@ -1663,7 +1687,7 @@
                     >
                         <summary>
                             <span class="option-group-title"
-                                ><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-window" /></svg
+                                ><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-announcement" /></svg
                                 ><span>새 기능 안내</span></span
                             >
                         </summary>
@@ -2032,7 +2056,7 @@
                     <details class="option-group" data-option-group="explore-preview">
                         <summary>
                             <span class="option-group-title">
-                                <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-eye" /></svg>
+                                <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-preview" /></svg>
                                 <span>호버 미리보기</span>
                             </span>
                         </summary>
@@ -2084,7 +2108,7 @@
                     <details class="option-group" data-option-group="explore-tools" open>
                         <summary>
                             <span class="option-group-title">
-                                <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-sliders" /></svg>
+                                <svg viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-list" /></svg>
                                 <span>검색·목록 표시</span>
                             </span>
                         </summary>

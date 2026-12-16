@@ -477,7 +477,7 @@
                     ? `${ID}-toggle`
                     : `pzp-button pzp-pc__zoom-button${vodNo ? ` ${ID}-toggle` : ""}`;
                 button.innerHTML =
-                    '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5M7 10.5h7M10.5 7v7"/></svg>';
+                    '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5M7.5 10.5h6M10.5 7.5v6"/></svg>';
                 button.addEventListener("click", onToggle);
                 if (channel) container.append(button);
                 else container.prepend(button);

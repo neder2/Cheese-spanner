@@ -613,6 +613,23 @@ test("options groups stay accessible and never disable their own master toggle",
     }
 });
 
+test("only the toolbar popup requests a fixed width across category changes", async (t) => {
+    for (const popup of [true, false]) {
+        const chrome = createFakeChrome();
+        const dom = createDom("options.html", "options.html", chrome);
+        t.after(() => dom.window.close());
+        chrome.extension = { getViews: ({ type }) => (popup && type === "popup" ? [dom.window] : []) };
+        evalRepoScript(dom, "shared", "settings.js");
+        evalRepoScript(dom, "options.js");
+        await waitForAsyncCallbacks();
+        const { document } = dom.window;
+        for (const tab of document.querySelectorAll(".tab-bar .tab")) {
+            tab.click();
+            assert.equal(document.documentElement.classList.contains("options-popup"), popup);
+        }
+    }
+});
+
 test("options retain responsive popup controls and visible keyboard focus", (t) => {
     const dom = createDom("options.html", "options.html");
     t.after(() => dom.window.close());
@@ -649,6 +666,8 @@ test("options retain responsive popup controls and visible keyboard focus", (t) 
         return result;
     }
 
+    assert.equal(declarations("html:has(> .options-body)", 420).get("scrollbar-gutter"), "stable");
+    assert.equal(declarations("html.options-popup", 320).get("width"), "320px");
     for (const width of [320, 360, 420]) {
         const tabs = declarations(".options-body .options-page .tab-bar", width);
         assert.equal(tabs.get("display"), "flex");
@@ -1500,7 +1519,7 @@ test("options descriptions, status messages and confirmations omit polite ending
     }
 });
 
-test("experimental status is a badge with unchanged text that stays inside the searchable row", (t) => {
+test("video ad blocking keeps its searchable title and description without an experimental badge", (t) => {
     const dom = createDom("options.html", "options.html");
     t.after(() => dom.window.close());
     evalRepoScript(dom, "shared", "settings.js");
@@ -1509,11 +1528,14 @@ test("experimental status is a badge with unchanged text that stays inside the s
     const input = queryOption(document, "adVideoEnabled");
     const row = input.closest(".toggle-row");
     const title = row.querySelector("strong");
-    assert.equal(title.querySelector(".option-badge")?.textContent, "실험적");
-    assert.equal(title.textContent.replace(/\s+/g, " ").trim(), "동영상 광고 차단 실험적");
+    assert.equal(row.querySelector(".option-badge"), null);
+    assert.equal(title.textContent.trim(), "동영상 광고 차단");
     assert.equal(input.getAttribute("aria-describedby"), "adVideoNote");
     const search = document.getElementById("settingsSearch");
-    for (const query of ["실험적", "동영상 광고 차단", "adVideoEnabled"]) {
+    search.value = "실험적";
+    dispatch(dom, search, "input");
+    assert.ok(input.closest(".search-miss"));
+    for (const query of ["동영상 광고 차단", "adVideoEnabled"]) {
         search.value = query;
         dispatch(dom, search, "input");
         assert.equal(input.closest(".search-miss"), null, query);

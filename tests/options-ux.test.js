@@ -20,6 +20,32 @@ async function openOptions(t, sync = { autoQualityEnabled: true, skipSeconds: 15
     return { dom, chrome, document: dom.window.document };
 }
 
+test("changing a query resets both scroll positions and wide tabs align below the sticky toolbar", async (t) => {
+    const { dom, document } = await openOptions(t);
+    const search = document.getElementById("settingsSearch");
+    const list = document.querySelector("#settingsSearchJump .search-jump-list");
+    const tops = [];
+    dom.window.scrollTo = ({ top }) => tops.push(top);
+    search.value = "채팅";
+    dispatch(dom, search, "input");
+    document.getElementById("settingsSearchJump").open = true;
+    list.scrollTop = 300;
+    dom.window.scrollY = 500;
+    search.value = "광고";
+    dispatch(dom, search, "input");
+    assert.equal(list.scrollTop, 0);
+    assert.deepEqual(tops, [0]);
+    search.value = "";
+    dispatch(dom, search, "input");
+    dom.window.innerWidth = 1280;
+    const toolbar = document.querySelector(".settings-toolbar");
+    toolbar.style.position = "sticky";
+    toolbar.getBoundingClientRect = () => ({ height: 140 });
+    document.getElementById("tab-panel-chat").getBoundingClientRect = () => ({ top: -240 });
+    document.getElementById("tab-chat").click();
+    assert.deepEqual(tops, [0, 0, 112]);
+});
+
 test("the category picker uses the real tabs, keeps the draft and stays in sync with keyboard navigation", async (t) => {
     const { dom, chrome, document } = await openOptions(t);
     const picker = document.getElementById("categoryPicker");

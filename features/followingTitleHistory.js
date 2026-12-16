@@ -27,6 +27,7 @@
         injectStyleOnce,
         isSameKstDate,
         normalizeChzzkChannelId,
+        positionAnchoredPanel,
         startPageChangeDetection,
         startStorageChangeListener,
         storageGet,
@@ -301,15 +302,14 @@
         const maxRight = Math.min(viewportWidth - margin, span.right - 6);
         const maxWidth = Math.max(220, Math.min(760, maxRight - minLeft));
         if (panel.style.maxWidth !== `${maxWidth}px`) panel.style.maxWidth = `${maxWidth}px`;
-        const panelRect = panel.getBoundingClientRect();
-        const width = Math.min(panelRect.width || 560, maxWidth);
-        const height = Math.min(panelRect.height || 160, Math.max(120, viewportHeight - margin * 2));
-        const left = Math.min(Math.max(minLeft, buttonRect.right - width), Math.max(minLeft, maxRight - width));
-        const minTop = Math.max(margin, visibleTop + 6);
-        const top = Math.min(
-            Math.max(minTop, buttonRect.bottom + 6),
-            Math.max(minTop, viewportHeight - margin - height)
-        );
+        const { left, top } = positionAnchoredPanel(panel, buttonRect, {
+            minLeft,
+            maxRight,
+            minTop: Math.max(margin, visibleTop + 6),
+            maxBottom: viewportHeight - margin,
+            fallbackWidth: Math.min(560, maxWidth),
+            alignRight: true,
+        });
         panel.style.setProperty("--bcfth-left", `${Math.round(left)}px`);
         panel.style.setProperty("--bcfth-top", `${Math.round(top)}px`);
     }

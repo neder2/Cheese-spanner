@@ -30,19 +30,20 @@
         const paths = {
             add: "M8 3v10M3 8h10",
             close: "m4 4 8 8M12 4l-8 8",
-            layout: "M2 2.5h7v11H2zM11.5 2.5H14v4h-2.5zM11.5 9.5H14v4h-2.5z",
-            align: "M2 2.5h12v3H2zM2 10.5h12v3H2zM5 8h6",
+            layout: "M4 3h16a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1ZM14 3v18m0-9h7",
+            align: "M4 4h16v6H4zM4 14h16v6H4z",
             remove: "M3 4.5h10M6 2.5h4M4 4.5l.5 9h7l.5-9M6.5 7v4M9.5 7v4",
         };
         const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg"),
             path = document.createElementNS(svg.namespaceURI, "path");
         svg.classList.add("bcmv-panel-icon");
-        svg.setAttribute("viewBox", "0 0 16 16");
+        const isLayout = kind === "layout" || kind === "align";
+        svg.setAttribute("viewBox", isLayout ? "0 0 24 24" : "0 0 16 16");
         svg.setAttribute("aria-hidden", "true");
         svg.setAttribute("focusable", "false");
         svg.setAttribute("fill", "none");
         svg.setAttribute("stroke", "currentColor");
-        svg.setAttribute("stroke-width", "1.5");
+        svg.setAttribute("stroke-width", isLayout ? "2" : "1.5");
         svg.setAttribute("stroke-linecap", "round");
         svg.setAttribute("stroke-linejoin", "round");
         path.setAttribute("d", paths[kind]);

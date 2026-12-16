@@ -19,6 +19,10 @@
  * 마지막으로 본 탭 인덱스는 window.localStorage 키 "betterChzzkOptionsLastTab"에 저장한다.
  * 옵션 묶음의 펼침/접힘 선택은 chrome.storage.local에 묶음 ID별로 자동 저장한다.
  */
+if (globalThis.chrome?.extension?.getViews?.({ type: "popup" }).includes(window)) {
+    document.documentElement.classList.add("options-popup");
+}
+
 const form = document.getElementById("optionsForm");
 const optionInputs = Array.from(document.querySelectorAll("[data-option]"));
 const optionByKey = new Map(optionInputs.map((input) => [input.dataset.option, input]));
@@ -1217,14 +1221,13 @@ function storeTabIndex(index) {
     }
 }
 
-function alignCompactTabPanel(index) {
-    const viewportWidth = window.innerWidth || document.documentElement.clientWidth;
+function alignTabPanel(index) {
     const section = tabSections[index];
-    if (!section || viewportWidth > 860 || window.scrollY <= 0 || typeof window.scrollTo !== "function") return;
+    if (!section || window.scrollY <= 0 || typeof window.scrollTo !== "function") return;
 
     const toolbar = document.querySelector(".settings-toolbar");
-    const toolbarIsSticky = viewportWidth <= 480 || (toolbar && getComputedStyle(toolbar).position === "sticky");
-    const toolbarHeight = toolbar && toolbarIsSticky ? toolbar.getBoundingClientRect().height : 0;
+    const toolbarHeight =
+        toolbar && getComputedStyle(toolbar).position === "sticky" ? toolbar.getBoundingClientRect().height : 0;
     const sectionTop = section.getBoundingClientRect().top + window.scrollY;
     window.scrollTo({ top: Math.max(0, sectionTop - toolbarHeight - 8), behavior: tabScrollBehavior() });
 }
@@ -1253,7 +1256,7 @@ function activateTab(index, { focus = false, align = false } = {}) {
     tabSections.forEach((sec, i) => sec.classList.toggle("is-active", i === index));
     revealTab(tabButtons[index], focus || align);
     storeTabIndex(index);
-    if (align) alignCompactTabPanel(index);
+    if (align) alignTabPanel(index);
 }
 
 // Measure against the full row, including the space the picker would give back.
@@ -1265,7 +1268,10 @@ function fitCategoryTabs() {
 }
 
 for (const button of tabButtons) {
-    categoryPicker.add(new Option(button.textContent.trim(), button.dataset.tab));
+    const option = new Option(button.textContent.trim(), button.dataset.tab);
+    const icon = button.querySelector("svg");
+    if (icon && globalThis.CSS?.supports("appearance", "base-select")) option.prepend(icon.cloneNode(true));
+    categoryPicker.add(option);
 }
 categoryPicker.addEventListener("change", () => {
     const index = categoryPicker.selectedIndex;
@@ -1277,16 +1283,6 @@ if (typeof ResizeObserver === "function") {
     new ResizeObserver(fitCategoryTabs).observe(tabBar);
 }
 document.fonts?.ready.then(fitCategoryTabs);
-if (typeof IntersectionObserver === "function") {
-    // Keep the full scroll range and keyboard order without showing cut-off labels at either edge.
-    const visibleTabs = new IntersectionObserver(
-        (entries) => {
-            for (const entry of entries) entry.target.classList.toggle("is-clipped", entry.intersectionRatio < 0.99);
-        },
-        { root: tabBar, threshold: 0.99 }
-    );
-    for (const button of tabButtons) visibleTabs.observe(button);
-}
 
 tabButtons.forEach((btn, i) => {
     btn.addEventListener("click", () => {
@@ -1794,13 +1790,19 @@ function clearSearch() {
     applySearch("");
 }
 
-nonDefaultOnly.addEventListener("change", () => applySearch(searchInput.value));
+function restartSearch() {
+    applySearch(searchInput.value);
+    jumpList.scrollTop = 0;
+    if (window.scrollY > 0) window.scrollTo({ top: 0, behavior: "instant" });
+}
+
+nonDefaultOnly.addEventListener("change", restartSearch);
 nonDefaultList.addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || event.isComposing || event.keyCode === 229) return;
     event.preventDefault();
     searchInput.focus();
 });
-searchInput?.addEventListener("input", () => applySearch(searchInput.value));
+searchInput?.addEventListener("input", restartSearch);
 searchInput?.addEventListener("keydown", (event) => {
     if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
     if (
@@ -1821,10 +1823,9 @@ searchInput?.addEventListener("keydown", (event) => {
     }
     if (event.key !== "Escape") return;
     event.preventDefault();
-    if (nonDefaultOnly.checked && searchInput.value) {
-        searchInput.value = "";
-        applySearch("");
-    } else clearSearch();
+    if (!searchInput.value) nonDefaultOnly.checked = false;
+    searchInput.value = "";
+    restartSearch();
 });
 
 searchJump.addEventListener("keydown", (event) => {

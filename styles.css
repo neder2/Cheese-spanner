@@ -126,12 +126,15 @@ html {
     background: var(--bg);
 }
 
-/* Give Chrome an intrinsic toolbar popup width while fitting a narrower viewport with a classic scrollbar. */
-@media (max-width: 332px) {
-    html {
-        width: 320px;
-        max-width: 100%;
-    }
+html:has(> .options-body) {
+    scrollbar-gutter: stable;
+}
+
+/* Allow room for the 12px scrollbar without letting Chrome's popup sizing shrink the content again. */
+html.options-popup {
+    width: 320px;
+    min-width: calc(320px - 12px);
+    max-width: 100%;
 }
 
 body {
@@ -2950,7 +2953,7 @@ h1 {
     cursor: pointer;
 }
 
-.tab-picker svg {
+.tab-picker > svg {
     width: 18px;
     fill: none;
     stroke: currentColor;
@@ -2969,9 +2972,87 @@ h1 {
     outline-offset: 2px;
 }
 
-.options-body .tab.is-clipped:not(:focus-visible) {
-    opacity: 0;
-    pointer-events: none;
+@supports (appearance: base-select) and selector(::picker(select)) {
+    .tab-picker select,
+    .tab-picker select::picker(select) {
+        appearance: base-select;
+    }
+
+    .tab-picker select {
+        min-width: 0;
+        padding: 0;
+        border: 0;
+        border-radius: inherit;
+        overflow: hidden;
+    }
+
+    .tab-picker:has(select:open) {
+        background: var(--surface-3);
+        border-color: var(--text-muted);
+    }
+
+    .tab-picker select:open + svg {
+        rotate: 180deg;
+    }
+
+    .tab-picker select::picker(select) {
+        position-area: bottom span-left;
+        justify-self: end;
+        width: 184px;
+        margin-block: 8px;
+        padding: 6px;
+        border: 1px solid var(--border-strong);
+        border-radius: 14px;
+        background: var(--surface);
+        color: var(--text);
+        box-shadow: var(--shadow-2);
+        overscroll-behavior: contain;
+        scrollbar-width: thin;
+        scrollbar-color: var(--border-strong) transparent;
+    }
+
+    .tab-picker option {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-height: 36px;
+        padding: 6px 10px;
+        border-radius: 8px;
+        font-size: var(--options-text-body);
+        font-weight: 500;
+        cursor: pointer;
+    }
+
+    .tab-picker option svg {
+        width: 16px;
+        height: 16px;
+        color: var(--text-muted);
+    }
+
+    .tab-picker option:hover {
+        background: var(--surface-3);
+    }
+
+    .tab-picker option:checked {
+        background: var(--accent-weak);
+        color: var(--accent-text);
+        font-weight: 700;
+    }
+
+    .tab-picker option:checked svg {
+        color: inherit;
+    }
+
+    .tab-picker option::checkmark {
+        order: 1;
+        margin-inline-start: auto;
+        color: var(--accent-text);
+    }
+
+    .tab-picker option:focus-visible {
+        outline: 2px solid var(--focus-ring);
+        outline-offset: -2px;
+    }
 }
 
 .options-body .options-page .tab {
@@ -3147,12 +3228,13 @@ h1 {
     border-top: 0;
 }
 
-.options-body .option-group-body :is(.toggle-row, .number-grid):has(+ .setting-note) {
+.options-body .option-group-body .number-grid:has(+ .setting-note) {
     padding-bottom: 4px;
 }
 
+.options-body .option-group-body .toggle-row:has(+ .setting-note),
 .options-body .zoom-controls .toggle-row:has(+ [hidden]) {
-    padding-bottom: 4px;
+    padding-block: 8px;
 }
 
 /* 비활성 줄은 내용만 흐리게 해 구분선 굵기·색을 다른 줄과 같게 둔다. */
@@ -3172,20 +3254,6 @@ h1 {
     font-size: 14px;
     font-weight: 600;
     line-height: 1.5;
-}
-
-.options-body .option-badge {
-    display: inline-block;
-    margin-left: 6px;
-    padding: 1px 6px;
-    border-radius: 6px;
-    color: var(--text-muted);
-    background: var(--surface-3);
-    font-size: 11px;
-    font-weight: 700;
-    line-height: 1.5;
-    vertical-align: 1px;
-    white-space: nowrap;
 }
 
 .options-body .toggle-row small,
@@ -3258,6 +3326,7 @@ h1 {
 /* 토글: 꺼짐은 기본 테두리색 트랙, 켜짐은 브랜드 채움 트랙. 손잡이는 테마와 무관한 흰색, 켜지면 브랜드 위 글자색이다. */
 .options-body .toggle-row input[type="checkbox"] {
     flex: none;
+    top: -1px;
     width: 40px;
     height: 24px;
     border: 0;

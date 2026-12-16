@@ -712,6 +712,22 @@ test("VOD previous-title panel follows its toggle below the header and closes on
     await waitForCondition(() => panelTop() === "150px", { message: "the panel did not follow its toggle" });
     assert.equal(panel.hidden, false);
 
+    const originalRect = panel.getBoundingClientRect;
+    panel.getBoundingClientRect = rect(300, 100, 0, 0);
+    const panelLeft = () => panel.style.getPropertyValue("--bcbc-title-history-left");
+    wrapTop = 700;
+    dom.window.dispatchEvent(new dom.window.Event("resize"));
+    await waitForCondition(() => panelTop() === "656px" && panelLeft() === "530px");
+    wrapLeft = 900;
+    dom.window.dispatchEvent(new dom.window.Event("scroll"));
+    await waitForCondition(() => panelLeft() === "594px");
+    wrapLeft = 500;
+    wrapTop = 120;
+    dom.window.dispatchEvent(new dom.window.Event("resize"));
+    await waitForCondition(() => panelTop() === "150px" && panelLeft() === "500px");
+    assert.equal(button.getAttribute("aria-expanded"), "true");
+    panel.getBoundingClientRect = originalRect;
+
     // The toggle slid under the header: the panel closes instead of staying pinned at the top over the header.
     wrapTop = 20;
     dom.window.dispatchEvent(new dom.window.Event("scroll"));

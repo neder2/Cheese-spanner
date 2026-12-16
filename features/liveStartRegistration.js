@@ -70,9 +70,8 @@
             option: "liveStartAutoOpenEnabled",
             icon:
                 '<svg aria-hidden="true" focusable="false" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
-                '<path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"/>' +
-                '<polyline points="10 17 15 12 10 7"/>' +
-                '<line x1="15" y1="12" x2="3" y2="12"/>' +
+                '<path d="M11 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-6M15 3h6v6M21 3l-7 7"/>' +
+                '<path d="M8 10v8l6-4Z" fill="currentColor" stroke="none"/>' +
                 "</svg>",
         },
     ];
