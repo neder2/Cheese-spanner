@@ -162,6 +162,41 @@
         return rect.width * rect.height;
     }
 
+    // Keep the normal alignment until clamping the panel to the viewport would cover its toggle.
+    function positionAnchoredPanel(
+        panel,
+        anchor,
+        { minLeft, maxRight, minTop, maxBottom, fallbackWidth, alignRight = false }
+    ) {
+        const gap = 6;
+        const rect = panel.getBoundingClientRect();
+        const width = rect.width || fallbackWidth;
+        // Recover the unshortened height after a previous placement limited the scrolling panel.
+        const naturalHeight = panel.style.maxHeight
+            ? Math.min(360, Math.max(rect.height, panel.scrollHeight + rect.height - panel.clientHeight))
+            : rect.height;
+        const height = Math.min(naturalHeight, Math.max(0, maxBottom - minTop));
+        const preferredLeft = alignRight ? anchor.right - width : anchor.left;
+        let left = Math.max(minLeft, Math.min(preferredLeft, maxRight - width));
+        let top = Math.max(minTop, Math.min(anchor.bottom + gap, maxBottom - height));
+        let maxHeight = height < naturalHeight ? `${height}px` : "";
+        if (top < anchor.bottom && top + height > anchor.top && left < anchor.right && left + width > anchor.left) {
+            const before = anchor.left - gap - width;
+            const after = anchor.right + gap;
+            if (before >= minLeft && (alignRight || after + width > maxRight)) left = before;
+            else if (after + width <= maxRight) left = after;
+            else {
+                const above = anchor.top - gap - minTop;
+                const below = maxBottom - anchor.bottom - gap;
+                if (above >= below) top = Math.max(minTop, anchor.top - gap - height);
+                else top = anchor.bottom + gap;
+                if (height > Math.max(above, below)) maxHeight = `${Math.max(0, above, below)}px`;
+            }
+        }
+        if (panel.style.maxHeight !== maxHeight) panel.style.maxHeight = maxHeight;
+        return { left, top };
+    }
+
     function pickLargestVisible(nodes) {
         let best = null;
         let bestArea = -1;
@@ -707,6 +742,7 @@
         sleep,
         isVisible,
         getVisibleArea,
+        positionAnchoredPanel,
         pickLargestVisible,
         getMainVideoElement,
         isVideoInPictureInPicture,

@@ -1549,7 +1549,7 @@
   box-shadow:0 0 0 1px var(--bcgt-focus);
   color:var(--bcgt-text-strong);
 }
-#${BAR_ID} .bcgt-icon{width:14px;height:14px;flex:0 0 auto;opacity:0.75;margin-right:4px;color:currentColor;}
+#${BAR_ID} .bcgt-icon{width:16px;height:16px;flex:0 0 auto;opacity:0.75;margin-right:4px;color:currentColor;}
 #${BAR_ID} .bcgt-input-wrap:focus-within .bcgt-icon{opacity:1;}
 #${BAR_ID} input[type="search"]{
   flex:1 1 auto;min-width:0;height:100%;padding:0;margin:0;
@@ -4888,15 +4888,13 @@
         if (!isFeatureEnabled()) return bar;
         bar.innerHTML = `
 <div class="bcgt-input-wrap">
-  <svg class="bcgt-icon" viewBox="0 0 24 24" aria-hidden="true">
-    <path fill="currentColor" d="M10 4a6 6 0 1 0 3.74 10.7l4.28 4.29 1.42-1.42-4.29-4.28A6 6 0 0 0 10 4Zm0 2a4 4 0 1 1 0 8 4 4 0 0 1 0-8Z"/>
+  <svg class="bcgt-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+    <circle cx="11" cy="11" r="7"/><path d="m16.5 16.5 4.5 4.5"/>
   </svg>
   <input type="search" aria-label="현재 목록 검색" placeholder="현재 목록 검색" autocomplete="off" spellcheck="false" maxlength="100" aria-describedby="${SEARCH_HINT_ID}" />
   <span class="bcgt-spinner" aria-hidden="true"></span>
   <button type="button" class="bcgt-clear" aria-label="검색어 지우기">
-    <svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true">
-      <path fill="currentColor" d="M18.3 5.71 12 12.01l-6.3-6.3-1.41 1.41 6.3 6.3-6.3 6.3 1.41 1.41 6.3-6.3 6.3 6.3 1.41-1.41-6.3-6.3 6.3-6.3z"/>
-    </svg>
+    ${CLEAR_ICON}
   </button>
 </div>
 <span class="bcgt-filter-wrap">
@@ -5121,8 +5119,8 @@
         if (empty) empty.remove();
     }
 
-    const CHIP_REMOVE_ICON =
-        '<svg width="10" height="10" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M18.3 5.71 12 12.01l-6.3-6.3-1.41 1.41 6.3 6.3-6.3 6.3 1.41 1.41 6.3-6.3 6.3 6.3 1.41-1.41-6.3-6.3 6.3-6.3z"/></svg>';
+    const CLEAR_ICON =
+        '<svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>';
     let appliedStatusText = "";
 
     function hasAppliedConditions() {
@@ -5164,7 +5162,7 @@
         if (item.removeKind) remove.setAttribute("data-remove-kind", item.removeKind);
         else remove.setAttribute("data-remove-term", String(item.removeTerm));
         remove.setAttribute("aria-label", `${item.label} 해제`);
-        remove.innerHTML = CHIP_REMOVE_ICON;
+        remove.innerHTML = CLEAR_ICON;
         chip.append(body, remove);
         return chip;
     }

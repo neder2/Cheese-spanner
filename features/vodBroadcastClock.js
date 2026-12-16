@@ -119,6 +119,7 @@
         pickVideoStartDateText,
         pickLargestVisible,
         pickString,
+        positionAnchoredPanel,
         startPageChangeDetection,
         startStorageChangeListener,
         watchHistoryStorage,
@@ -1516,14 +1517,13 @@
 
         if (panel.style.maxWidth !== `${maxWidth}px`) panel.style.maxWidth = `${maxWidth}px`;
 
-        const panelRect = panel.getBoundingClientRect();
-        const panelWidth = Math.min(panelRect.width || maxWidth, maxWidth);
-        const panelHeight = Math.min(panelRect.height || 0, Math.max(160, viewportHeight - margin * 2));
-        const maxLeft = Math.max(minLeft, maxRight - panelWidth);
-        const left = Math.min(Math.max(minLeft, anchorRect.left), maxLeft);
-        const preferredTop = anchorRect.bottom + 6;
-        const maxTop = Math.max(minTop, viewportHeight - margin - panelHeight);
-        const top = Math.min(Math.max(minTop, preferredTop), maxTop);
+        const { left, top } = positionAnchoredPanel(panel, anchorRect, {
+            minLeft,
+            maxRight,
+            minTop,
+            maxBottom: viewportHeight - margin,
+            fallbackWidth: maxWidth,
+        });
 
         setPanelStyleValue(panel, "--bcbc-title-history-left", `${Math.round(left)}px`);
         setPanelStyleValue(panel, "--bcbc-title-history-top", `${Math.round(top)}px`);

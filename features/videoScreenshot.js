@@ -9,7 +9,7 @@
     const LABEL = "화면 캡처";
     const ACTION_LABELS = { file: "PNG 파일 저장", clipboard: "클립보드 복사", both: "PNG 파일 저장 및 복사" };
     const ICON =
-        '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true" focusable="false"><path d="M3 7.5h4l1.7-3h6.6l1.7 3h4v12H3z"/><circle cx="12" cy="13" r="3.6"/></svg>';
+        '<svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true" focusable="false" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h3l2-3h6l2 3h3a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Z"/><circle cx="12" cy="13" r="3.6"/></svg>';
     let options = {};
     let ready = false;
     let hidden = false;

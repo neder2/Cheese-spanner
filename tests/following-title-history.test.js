@@ -2010,6 +2010,56 @@ test("Space and Enter on the live title toggle open and close it without reachin
     assert.deepEqual(pageKeys, [], "the page's Space shortcut must not see the toggle's key");
 });
 
+test("live previous titles move beside the toggle only when the bottom clamp covers it", async () => {
+    const chrome = createFakeChrome({
+        local: { [STORAGE_KEY]: { version: 1, entries: [storedEntry(["이전 제목", "첫 번째 제목"])] } },
+    });
+    const { document, dom } = createLiveDom({ chrome });
+    evalFeatureScripts(dom);
+    await waitFor(() => document.querySelector("button[data-bcfth-toggle]"), "missing live toggle");
+    const button = document.querySelector("button[data-bcfth-toggle]");
+    let left = 600;
+    let top = 700;
+    button.getBoundingClientRect = () => ({ width: 24, height: 24, left, top, right: left + 24, bottom: top + 24 });
+    button.click();
+    const panel = document.getElementById("cheese-spanner-following-title-history-panel");
+    let width = 300;
+    panel.getBoundingClientRect = () => ({ width, height: 100 });
+    const position = () => {
+        dom.window.dispatchEvent(new dom.window.Event("resize"));
+        assert.equal(button.getAttribute("aria-expanded"), "true");
+        return ["left", "top"].map((axis) => panel.style.getPropertyValue(`--bcfth-${axis}`));
+    };
+    assert.deepEqual(position(), ["294px", "656px"]);
+    left = 100;
+    assert.deepEqual(position(), ["130px", "656px"]);
+    left = 600;
+    width = 700;
+    assert.deepEqual(position(), ["12px", "594px"]);
+    top = 100;
+    dom.window.innerHeight = 200;
+    assert.deepEqual(position(), ["12px", "12px"]);
+    assert.equal(panel.style.maxHeight, "82px");
+    dom.window.innerHeight = 768;
+    assert.deepEqual(position(), ["12px", "130px"]);
+    assert.equal(panel.style.maxHeight, "");
+    width = 300;
+    top = 632;
+    assert.deepEqual(position(), ["324px", "656px"], "touching the toggle edge is not an overlap");
+    top = 500;
+    assert.deepEqual(position(), ["324px", "530px"]);
+
+    const header = document.createElement("div");
+    header.id = "header";
+    header.getBoundingClientRect = () => ({ height: 60, bottom: 60 });
+    document.body.prepend(header);
+    dom.window.innerHeight = 320;
+    top = 270;
+    panel.getBoundingClientRect = () => ({ width, height: 296 });
+    assert.deepEqual(position(), ["294px", "66px"]);
+    assert.equal(panel.style.maxHeight, "242px", "a long panel fits between the header and bottom margin");
+});
+
 test("the live title panel follows its button below the header and closes once the button scrolls away", async () => {
     const chrome = createFakeChrome({
         local: { [STORAGE_KEY]: { version: 1, entries: [storedEntry(["이전 제목", "첫 번째 제목"])] } },

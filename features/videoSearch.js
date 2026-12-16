@@ -234,8 +234,8 @@
   box-shadow:0 0 0 1px var(--bcvs-focus);
   color:var(--bcvs-text-strong);
 }
-#${BAR_ID} .bcvs-icon{width:14px;height:14px;flex:0 0 auto;opacity:0.75;margin-right:4px;color:currentColor;}
-#${BAR_ID}[data-mode="block"] .bcvs-icon{width:16px;height:16px;margin-right:8px;}
+#${BAR_ID} .bcvs-icon{width:16px;height:16px;flex:0 0 auto;opacity:0.75;margin-right:4px;color:currentColor;}
+#${BAR_ID}[data-mode="block"] .bcvs-icon{margin-right:8px;}
 #${BAR_ID} .bcvs-input-wrap:focus-within .bcvs-icon{opacity:1;}
 #${BAR_ID} input[type="search"]{
   flex:1 1 auto;min-width:0;height:100%;padding:0;margin:0;
@@ -1670,14 +1670,12 @@
         bar.setAttribute("data-loading", "0");
         bar.innerHTML = `
 <div class="bcvs-input-wrap">
-  <svg class="bcvs-icon" viewBox="0 0 24 24" aria-hidden="true">
-    <path fill="currentColor" d="M10 4a6 6 0 1 0 3.74 10.7l4.28 4.29 1.42-1.42-4.29-4.28A6 6 0 0 0 10 4Zm0 2a4 4 0 1 1 0 8 4 4 0 0 1 0-8Z"/>
+  <svg class="bcvs-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+    <circle cx="11" cy="11" r="7"/><path d="m16.5 16.5 4.5 4.5"/>
   </svg>
   <input type="search" autocomplete="off" spellcheck="false" />
   <button type="button" class="bcvs-clear" aria-label="검색어 지우기">
-    <svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true">
-      <path fill="currentColor" d="M18.3 5.71 12 12.01l-6.3-6.3-1.41 1.41 6.3 6.3-6.3 6.3 1.41 1.41 6.3-6.3 6.3 6.3 1.41-1.41-6.3-6.3 6.3-6.3z"/>
-    </svg>
+    <svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18"/></svg>
   </button>
 </div>
 <span class="bcvs-meter">

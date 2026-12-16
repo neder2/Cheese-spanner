@@ -123,6 +123,13 @@ test("1.5.1 briefly announces following sort, video brightness, chat input auto-
     assert.doesNotMatch(guide.summary, /\./, "the summary separates items with commas only");
 });
 
+test("1.5.4 shows a single short UI update", () => {
+    const guide = catalog.getGuide("1.5.4");
+    assert.equal(guide.summary, "간단한 UI 수정");
+    assert.equal(guide.cards.length, 0);
+    assert.ok(Object.isFrozen(guide.cards));
+});
+
 test("1.5.3 briefly summarizes input latency and stability improvements", () => {
     const guide = catalog.getGuide("1.5.3");
     assert.equal(guide.summary, "시청 중 입력 지연 개선, 각종 버그 수정 및 안정화");

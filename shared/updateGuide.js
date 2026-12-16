@@ -121,6 +121,12 @@
             summary: "시청 중 입력 지연 개선, 각종 버그 수정 및 안정화",
             cards: Object.freeze([]),
         }),
+        "1.5.4": Object.freeze({
+            version: "1.5.4",
+            title: "업데이트 안내",
+            summary: "간단한 UI 수정",
+            cards: Object.freeze([]),
+        }),
     });
     globalThis.CheeseSpannerUpdateGuide = Object.freeze({
         MESSAGE_TYPE: "cheese-spanner:update-guide",
