@@ -80,6 +80,7 @@ async function createOptionsFixture(t, initial = { autoQualityEnabled: true }, {
     dom.window.chrome = chrome;
     dom.window.confirm = () => true;
     dom.window.eval(readRepoFile("shared", "settings.js"));
+    dom.window.eval(readRepoFile("shared/legacyIdentifiers.js"));
     dom.window.eval(readRepoFile("options.js"));
     if (!deferLoad) await waitForCallbacks();
 

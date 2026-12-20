@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -299,7 +300,7 @@ function fixture(t, { captureTrustedClicks = false } = {}) {
     host.append(main.shadowRoot);
     host.__reactFiber$fixture = { memoizedState: { memoizedState: { current: main } } };
 
-    files(["shared/data.js", "content.js", "features/routeBridgePage.js"]);
+    files([...dataScripts, "content.js", "features/routeBridgePage.js"]);
     w.CheeseSpanner.utils.bindFeatureOptions = (handler) => handlers.push(handler);
     files([
         "shared/volumeControlsPage.js",

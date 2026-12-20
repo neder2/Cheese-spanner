@@ -6,8 +6,8 @@
  * 하는 일: 이 파일은 서로 독립된 두 개의 IIFE로 구성된다.
  *   (1) 볼륨 툴팁 — 공용 판정으로 메인 소속을 확인한 볼륨 컨트롤 주변 hover 시 #cheese-spanner-volume-tooltip 요소를
  *       표시하고, video의 volumechange 이벤트를 구독해 텍스트를 갱신한다. 전체화면 시 fullscreenElement로 이동.
- *   (2) 오디오 컴프레서(cheese-knife 기반, 출처 주석은 코드 내 유지) — 볼륨 컨트롤 옆에 토글 버튼을 삽입하고,
- *       Web Audio API로 MediaElementSource → DynamicsCompressor → Gain 그래프를 구성/해제한다. MutationObserver와
+ *   (2) 오디오 컴프레서(cheese-knife 기반, 출처 주석은 코드 내 유지)와 메인 영상 휠 증폭.
+ *       같은 미디어 소스에서 압축, 100% 초과 증폭과 피크 제한, 우회 출력 중 하나를 사용한다. MutationObserver와
  *       startPageChangeDetection으로 플레이어 재마운트에 맞춰 버튼과 그래프 상태를 재동기화하며,
  *       버튼 오른쪽 볼륨바로 압축 후 출력 크기를 조절하며, 첫 재생 화면 진입 때 background에서 선택을 복원한다.
  *       홈·목록에서는 탭 선택을 미리 확정하지 않고 현재 탭의 명시 조작과 출력 볼륨을 저장한다.
@@ -15,7 +15,8 @@
  *   getMainVideoElement, getVideoViewportRect, createMutationObserverSync, createThrottledDomSync, isPlaybackRoute, isVisible,
  *   mutationMatchesSelector, onReady, startPageChangeDetection, runtimeSendMessage, shared/uiTheme.js의 ensureUiTheme),
  *   브라우저 Web Audio API(AudioContext).
- * 옵션 키: volumeTooltipEnabled, audioCompressorEnabled, audioCompressorThreshold, audioCompressorKnee,
+ * 옵션 키: volumeTooltipEnabled, volumeWheelEnabled, volumeWheelStep, volumeWheelBoostEnabled,
+ *   audioCompressorEnabled, audioCompressorThreshold, audioCompressorKnee,
  *   audioCompressorRatio, audioCompressorAttack, audioCompressorRelease, audioCompressorMakeupGain,
  *   audioCompressorMaxVolume.
  * DOM 마커: #cheese-spanner-volume-tooltip, #cheese-spanner-volume-tooltip-style, #cheese-spanner-audio-compressor,
@@ -25,7 +26,7 @@
  *   - 볼륨 툴팁 IIFE (ensureTooltipElement, showTooltip/hideTooltip, watchVideo, applyOptions).
  *   - cheese-knife 출처 라이선스 주석(수정 금지).
  *   - 오디오 컴프레서 IIFE.
- *     - createGraph/graphFor/connectGraph/disconnectGraph: Web Audio 그래프 생성과 압축/우회 모드 전환.
+ *     - graphFor/connectGraph/disconnectGraph: Web Audio 그래프 생성과 압축/증폭/우회 모드 전환.
  *     - resumeContext/installResumeHandlers: 오디오 상태 변화·탭 복귀·사용자 조작 시 중단 상태 복구.
  *     - createButton/ensureButton/syncButtonState: 토글 버튼 DOM 삽입과 위치/라벨 동기화.
  *     - syncState: 옵션/라우트/비디오 변경에 따른 전체 상태 재계산 진입점.
@@ -90,7 +91,7 @@
 
     function getVolumeText(video) {
         if (!(video instanceof HTMLVideoElement)) return "";
-        const volume = Number(video.volume);
+        const volume = CheeseSpanner.mainAudioOutput?.wheelVolume(video) ?? Number(video.volume);
         if (!Number.isFinite(volume)) return "";
         return `${Math.round(volume * 100)}%`;
     }
@@ -186,11 +187,13 @@
         if (!(video instanceof HTMLVideoElement)) return;
         watchedVideo = video;
         watchedVideo.addEventListener("volumechange", onVolumeChange, true);
+        CheeseSpanner.mainAudioOutput?.changes.addEventListener("change", onVolumeChange);
     }
 
     function unwatchVideo() {
         if (!watchedVideo) return;
         watchedVideo.removeEventListener("volumechange", onVolumeChange, true);
+        CheeseSpanner.mainAudioOutput?.changes.removeEventListener("change", onVolumeChange);
         watchedVideo = null;
     }
 
@@ -399,6 +402,11 @@
         EXTERNAL_COMPRESSOR_SELECTOR,
     ].join(", ");
     const SMOOTHING_SECONDS = 0.01;
+    const LIMIT_THRESHOLD_DB = -2;
+    const LIMIT_RATIO = 20;
+    // Cancel the hard-knee DynamicsCompressor's automatic makeup gain (Web Audio, Dynamics Processing).
+    const LIMIT_INPUT_SCALE = 10 ** ((LIMIT_THRESHOLD_DB * (1 - 1 / LIMIT_RATIO) * 0.6) / 20);
+    const { applyVolumeWheel, cancelVolumeWheel, isNativeAdBreakActive } = globalThis.CheeseSpannerVolumeControls;
 
     const { normalizeOptions } = CheeseSpannerSettings;
     const {
@@ -407,6 +415,7 @@
         createMutationObserverSync,
         createThrottledDomSync,
         getMainVideoElement,
+        getVodVideoNoFromPath,
         getVideoViewportRect,
         injectStyleOnce,
         isPlaybackRoute,
@@ -428,6 +437,8 @@
     let auxiliaryReplay = null;
     let compressorActive = false;
     let compressorVolume = 1;
+    let boost = null;
+    let boostListening = false;
     let activeVideo = null;
     let audioContext = null;
     let pendingResume = null;
@@ -460,6 +471,144 @@
 
     function compressorEnabled() {
         return featureEnabled() && compressorActive;
+    }
+
+    function boostEnabled() {
+        return !auxiliary && featureOptions.volumeWheelEnabled && featureOptions.volumeWheelBoostEnabled;
+    }
+
+    function wheelVolume(video) {
+        return boost?.video === video && video.volume === 1 && graphs.get(video)?.mode === "boost"
+            ? boost.level
+            : video.volume;
+    }
+
+    function clearBoost() {
+        if (!boost) return;
+        const { video } = boost;
+        boost = null;
+        video.removeEventListener("volumechange", onNativeVolume);
+        video.removeEventListener("emptied", onBoostSourceChange);
+        video.removeEventListener("loadstart", onBoostSourceChange);
+        cancelVolumeWheel();
+        const graph = graphs.get(video);
+        if (graph?.mode === "boost") connectGraph(graph, "bypass");
+    }
+
+    function onNativeVolume() {
+        if (boost && boost.video.volume < 1) clearBoost();
+    }
+
+    function onBoostSourceChange() {
+        // CHZZK can reload the source during entry into the same VOD. A live channel URL can span broadcasts.
+        if (
+            boost &&
+            getVodVideoNoFromPath() &&
+            location.pathname === boost.path &&
+            boost.video.isConnected &&
+            getMainVideoElement() === boost.video &&
+            !isNativeAdBreakActive()
+        )
+            return;
+        clearBoost();
+    }
+
+    function createLimiter(context) {
+        const limiter = context.createDynamicsCompressor();
+        limiter.threshold.value = LIMIT_THRESHOLD_DB;
+        limiter.knee.value = 0;
+        limiter.ratio.value = LIMIT_RATIO;
+        limiter.attack.value = 0;
+        limiter.release.value = 0.08;
+        // Very short transients can still overshoot. Round only the last 4% of each peak.
+        const guard = context.createWaveShaper();
+        const curve = new Float32Array(2049);
+        for (let i = 0; i < curve.length; i++) {
+            const x = (2 * i) / (curve.length - 1) - 1;
+            const excess = Math.max(0, Math.abs(x) - 0.96);
+            curve[i] = x - (Math.sign(x) * excess ** 2) / 0.08;
+        }
+        guard.curve = curve;
+        return { limiter, guard };
+    }
+
+    function applyBoost() {
+        const { video, level } = boost;
+        try {
+            // A cross-origin media source without CORS would replace audible playback with silence.
+            const src = video.currentSrc || video.src;
+            if (src && video.crossOrigin == null && new URL(src, location.href).origin !== location.origin) {
+                clearBoost();
+                return;
+            }
+            const context = ensureAudioContext();
+            // A wheel does not unlock autoplay. Don't take the media source while Chrome blocks audio.
+            if (context.state === "suspended") {
+                boost.pending = true;
+                resumeContext();
+                return;
+            }
+            if (context.state !== "running") return clearBoost();
+            boost.pending = false;
+            const graph = graphFor(video, true);
+            if (!graph) return clearBoost();
+            const wasBoosted = graph.mode === "boost";
+            if (!connectGraph(graph, "boost")) {
+                clearBoost();
+                connectGraph(graph, "bypass");
+                return;
+            }
+            setParam(graph.gain.gain, level * LIMIT_INPUT_SCALE, context);
+            if (wasBoosted) outputChanges.dispatchEvent(new Event("change"));
+        } catch {
+            clearBoost();
+        }
+    }
+
+    function adjustWheel(video, current, delta) {
+        if (boost && (boost.video !== video || boost.path !== location.pathname || current !== 1)) clearBoost();
+        // Do not accumulate an invisible boost while waiting for the first audio activation.
+        const level = boost ? wheelVolume(video) : current;
+        const next = Math.min(2, Math.round((level + delta) * 1000) / 1000);
+        if (
+            next <= 1 ||
+            compressorEnabled() ||
+            (featureEnabled() && !stateReady) ||
+            findExternalCompressor() ||
+            graphs.get(video)?.failed
+        ) {
+            clearBoost();
+            return Math.min(1, next);
+        }
+        if (boost?.level === next) return next;
+        if (!boost) {
+            if (activeVideo !== video) releaseActiveGraph();
+            activeVideo = video;
+            boost = { video, path: location.pathname, level: 1, pending: false };
+            video.addEventListener("volumechange", onNativeVolume);
+            video.addEventListener("emptied", onBoostSourceChange);
+            video.addEventListener("loadstart", onBoostSourceChange);
+        }
+        boost.level = next;
+        applyBoost();
+        return next;
+    }
+
+    function handleBoostWheel(event) {
+        if (!event.isTrusted || !boostEnabled() || !isPlaybackRoute() || stopIfContextLost()) return;
+        if (event.target instanceof Element && event.target.closest("[data-bcvm-video-no]")) return;
+        applyVolumeWheel(event, featureOptions.volumeWheelStep, null, adjustWheel);
+    }
+
+    function syncBoostListener(enabled) {
+        if (boostListening === enabled) return;
+        boostListening = enabled;
+        if (enabled) window.addEventListener("wheel", handleBoostWheel, { capture: true, passive: false });
+        else {
+            window.removeEventListener("wheel", handleBoostWheel, true);
+            cancelVolumeWheel();
+            clearBoost();
+        }
     }
 
     function saveCompressorState() {
@@ -583,8 +732,7 @@
         setParam(graph.gain.gain, featureOptions.audioCompressorMakeupGain * effectiveVolume, graph.context);
     }
 
-    // Multiview may silence only an output already owned by this compressor in this document.
-    // The last gain is independent of both the saved compressor level and the site's media controls.
+    // Multiview can hold only an output already owned by this document, after any peak limiting.
     function canHoldOutput(video) {
         const graph = video && graphs.get(video);
         return Boolean(
@@ -605,12 +753,12 @@
         const { graph, gate, onLost } = outputHold;
         outputHold = null;
         try {
-            graph.gain.connect(graph.context.destination);
+            graph.output.connect(graph.context.destination);
             safeDisconnect(gate);
             graph.outputGate = null;
             // The direct path already works. Dropping the dormant input is best effort.
             try {
-                graph.gain.disconnect(gate);
+                graph.output.disconnect(gate);
             } catch {
                 /* The graph may already be changing. */
             }
@@ -629,14 +777,14 @@
                 gate = graph.context.createGain();
                 gate.gain.value = 0;
                 gate.connect(graph.context.destination);
-                graph.gain.connect(gate);
-                graph.gain.disconnect(graph.context.destination);
+                graph.output.connect(gate);
+                graph.output.disconnect(graph.context.destination);
                 graph.outputGate = gate;
             } catch {
                 safeDisconnect(gate);
                 if (gate) {
                     try {
-                        graph.gain.disconnect(gate);
+                        graph.output.disconnect(gate);
                     } catch {
                         /* The connection may not exist. */
                     }
@@ -661,6 +809,7 @@
             return null;
         };
         CheeseSpanner.mainAudioOutput = {
+            wheelVolume,
             available: (video) => !!outputFor(video),
             hold: (video, onLost) => outputFor(video)?.hold(video, onLost) || null,
             changes: outputChanges,
@@ -674,6 +823,8 @@
         safeDisconnect(graph?.source);
         safeDisconnect(graph?.compressor);
         safeDisconnect(graph?.gain);
+        safeDisconnect(graph?.stage?.limiter);
+        safeDisconnect(graph?.stage?.guard);
         if (graph) graph.mode = "";
     }
 
@@ -681,14 +832,23 @@
         if (!graph || graph.failed || graph.mode === mode) return Boolean(graph && !graph.failed);
         disconnectGraph(graph);
         try {
+            graph.output = graph.gain;
             if (mode === "compressed") {
                 graph.source.connect(graph.compressor);
                 graph.compressor.connect(graph.gain);
+            } else if (mode === "boost") {
+                const { limiter, guard } = graph.stage;
+                graph.source.connect(graph.gain);
+                graph.gain.connect(limiter);
+                limiter.connect(guard);
+                graph.output = guard;
             } else {
-                setParam(graph.gain?.gain, 1, graph.context);
+                // A lingering boost ramp must never reach the output after removing the limiter.
+                graph.gain.gain.cancelScheduledValues?.(graph.context.currentTime);
+                graph.gain.gain.value = 1;
                 graph.source.connect(graph.gain);
             }
-            graph.gain.connect(graph.context.destination);
+            graph.output.connect(graph.context.destination);
             graph.mode = mode;
             outputChanges.dispatchEvent(new Event("change"));
             return true;
@@ -747,6 +907,7 @@
 
     function handleAudioStateChange() {
         if (outputHold && audioContext?.state !== "running") endOutputHold(true);
+        if (boost && audioContext?.state === "running") syncState();
         outputChanges.dispatchEvent(new Event("change"));
         resumeContext();
     }
@@ -769,44 +930,40 @@
         return null;
     }
 
-    function createGraph(video) {
+    function ensureAudioContext() {
+        if (audioContext) return audioContext;
         const AudioContextConstructor = globalThis.AudioContext || globalThis.webkitAudioContext || null;
-        if (!AudioContextConstructor) return markFailed(video);
-        let context = null;
-        try {
-            // MediaElementSource ownership lasts for the element's lifetime, including
-            // native mini-player reparenting. Keep one context for this document.
-            if (!audioContext) {
-                audioContext = new AudioContextConstructor();
-                audioContext.addEventListener?.("statechange", handleAudioStateChange);
-                document.addEventListener("visibilitychange", handleAudioVisibility);
-                window.addEventListener("focus", handleAudioFocus);
-            }
-            context = audioContext;
-            const graph = {
-                context,
-                source: context.createMediaElementSource(video),
-                compressor: context.createDynamicsCompressor(),
-                gain: context.createGain(),
-                mode: "",
-                failed: false,
-            };
-            graphs.set(video, graph);
-            return graph;
-        } catch (_) {
-            // Another media element may already be using this document's context.
-            return markFailed(video);
-        }
+        audioContext = new AudioContextConstructor();
+        audioContext.addEventListener?.("statechange", handleAudioStateChange);
+        document.addEventListener("visibilitychange", handleAudioVisibility);
+        window.addEventListener("focus", handleAudioFocus);
+        return audioContext;
     }
 
-    function graphFor(video) {
+    function graphFor(video, forBoost = false) {
         const existing = graphs.get(video);
-        if (existing) return existing.failed ? null : existing;
-        return createGraph(video);
+        if (existing?.failed) return null;
+        try {
+            const context = ensureAudioContext();
+            const graph = existing || { context, gain: context.createGain(), mode: "", failed: false };
+            if (forBoost) graph.stage ||= createLimiter(context);
+            else graph.compressor ||= context.createDynamicsCompressor();
+            // Attach only after preparing all nodes. The source belongs to the element for its lifetime.
+            if (!existing) {
+                graph.source = context.createMediaElementSource(video);
+                graphs.set(video, graph);
+            }
+            return graph;
+        } catch {
+            // A missing limiter must not disable the independent compressor or take over native audio.
+            if (!forBoost) markFailed(video, existing);
+            return null;
+        }
     }
 
     function releaseActiveGraph() {
         if (!activeVideo) return;
+        clearBoost();
         endOutputHold(true);
         // Losing the main-player role does not mean the native video is destroyed.
         // Preserve its source in the WeakMap so the same element can return safely.
@@ -824,6 +981,7 @@
 
     function handlePageHide(event) {
         if (event?.persisted) return;
+        syncBoostListener(false);
         const graph = activeVideo ? graphs.get(activeVideo) : null;
         audioRecoveryStopped = true;
         pendingResume = null;
@@ -870,7 +1028,6 @@
 #${SLIDER_ID}::-moz-range-track{height:var(--bcac-track-height,2px);background:var(--bcac-track,rgba(255,255,255,.5));}
 #${SLIDER_ID}::-moz-range-progress{height:var(--bcac-track-height,2px);background:var(--bcac-fill,#fff);}
 #${SLIDER_ID}::-moz-range-thumb{width:var(--bcac-thumb-size,10px);height:var(--bcac-thumb-size,10px);border:0;border-radius:50%;background:var(--bcac-fill,#fff);}
-#${SLIDER_ID}[data-bcac-boost="1"]{--bcac-fill:var(--bct-brand);}
 #${SLIDER_ID}:is(:hover,:focus-visible,:active)::-webkit-slider-thumb{transform:scale(1.4);}
 #${SLIDER_ID}:is(:hover,:focus-visible,:active)::-moz-range-thumb{transform:scale(1.4);}
 #${BUTTON_ID}:focus-visible,#${SLIDER_ID}:focus-visible{outline:2px solid var(--bct-focus-ring);outline-offset:3px;}
@@ -973,7 +1130,6 @@
         if (slider.style.getPropertyValue("--bcac-volume") !== `${fillPercent}%`) {
             slider.style.setProperty("--bcac-volume", `${fillPercent}%`);
         }
-        setControlAttribute(slider, "data-bcac-boost", percent > 100 ? "1" : "0");
         setControlAttribute(slider, "aria-valuetext", `${percent}%`);
         const disabled = Boolean(buttonEl?.disabled) || buttonEl?.dataset.cheeseSpannerReady === "0";
         if (slider.disabled !== disabled) slider.disabled = disabled;
@@ -1138,7 +1294,11 @@
 
     function syncState() {
         if (!optionsReady || audioRecoveryStopped || stopIfContextLost()) return;
-        if (!featureEnabled() && !audioContext) return;
+        syncBoostListener(boostEnabled() && isPlaybackRoute());
+        if (!featureEnabled()) {
+            removeButton();
+            if (!audioContext) return;
+        }
         const target = auxiliary ? auxiliaryTarget() : null;
         const video = auxiliary ? target?.video : targetVideo();
         if (activeVideo && activeVideo !== video) releaseActiveGraph();
@@ -1149,13 +1309,27 @@
             removeButton();
             return;
         }
-        if (!stateReady) {
-            // Reading also registers a tab snapshot; browse-only pages must wait for playback entry.
-            if (featureEnabled() && isPlaybackRoute()) void restoreCompressorState();
-            return;
+        if (boost) {
+            if (
+                !usableVideo(video) ||
+                location.pathname !== boost.path ||
+                video.volume < 1 ||
+                compressorEnabled() ||
+                findExternalCompressor() ||
+                isNativeAdBreakActive()
+            ) {
+                clearBoost();
+            } else if (boost.pending && audioContext?.state === "running") {
+                applyBoost();
+            }
         }
         if (!featureEnabled()) {
-            syncDisabledState();
+            if (!boost) bypassActiveGraph();
+            return;
+        }
+        if (!stateReady) {
+            // Reading also registers a tab snapshot; browse-only pages must wait for playback entry.
+            if (isPlaybackRoute()) void restoreCompressorState();
             return;
         }
         if (auxiliary && auxiliaryReplay !== target.media.videoNo) {
@@ -1183,7 +1357,7 @@
         }
         if (!compressorEnabled()) {
             const existing = graphs.get(video);
-            if (existing && !existing.failed) {
+            if (existing && !existing.failed && !boost) {
                 activeVideo = video;
                 connectGraph(existing, "bypass");
                 resumeContext();
@@ -1210,6 +1384,7 @@
     }
 
     function stopPlayerWatch() {
+        syncBoostListener(false);
         scheduleSync.cancel();
         domObserver?.disconnectAll();
         domObserver = null;
@@ -1224,10 +1399,18 @@
     }
 
     function installRuntime() {
-        if (domObserver || !optionsReady || !featureEnabled() || audioRecoveryStopped || stopIfContextLost()) return;
+        if (
+            domObserver ||
+            !optionsReady ||
+            (!featureEnabled() && !boostEnabled()) ||
+            audioRecoveryStopped ||
+            stopIfContextLost()
+        )
+            return;
         if (!removePageChangeDetection) {
             removePageChangeDetection = startPageChangeDetection(() => {
                 if (stopIfContextLost()) return;
+                syncBoostListener(boostEnabled() && isPlaybackRoute());
                 if (isPlaybackRoute()) syncState();
                 else {
                     removeButton();
@@ -1249,6 +1432,8 @@
             },
             onMutations(mutations) {
                 if (stopIfContextLost()) return;
+                if (boost && !boost.video.isConnected) releaseActiveGraph();
+                if (!featureEnabled() && !boost) return;
                 const auxiliaryPlayer = auxiliary ? auxiliaryTarget()?.player : null;
                 if (auxiliary && !auxiliaryPlayer) return;
                 if (
@@ -1269,6 +1454,11 @@
                                 !mutation.target.closest("[data-bcvm-video-no]")) &&
                             !isOwnButtonMutation(mutation) &&
                             (mutationMatchesSelector(mutation, MEDIA_CONTROL_SELECTOR) ||
+                                (boost &&
+                                    mutationMatchesSelector(
+                                        mutation,
+                                        "#preAdPlayerWrapper, #midAdPlayerWrapper, .pzp-pc--adbreak"
+                                    )) ||
                                 (mutation.target instanceof Element &&
                                     mutation.target.closest(VOLUME_CONTROL_SELECTOR) &&
                                     mutationMatchesSelector(
@@ -1294,9 +1484,9 @@
             compressorVolume = clamped;
             if (stateReady && !auxiliary) saveCompressorState();
         }
-        if (!featureEnabled() && !audioContext) {
+        if (!featureEnabled() && !boostEnabled() && (!audioContext || !auxiliary)) {
             stopPlayerWatch();
-            removeButton();
+            syncDisabledState();
             return;
         }
         installRuntime();

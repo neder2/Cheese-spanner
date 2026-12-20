@@ -2,7 +2,7 @@
  * shared/followingFolders.js — 팔로잉 폴더 저장값의 엄격 검증과 개별 변경 명령을 계산한다.
  *
  * 동작 위치: DOM·chrome 비의존 IIFE. isolated 콘텐츠, 옵션 페이지, 서비스 워커에서 각각 로드할 수 있다.
- * 하는 일: chrome.storage.sync `betterchzzk:following-folders:v1` 값의 정확한 형식·상한·sync 항목 크기를
+ * 하는 일: chrome.storage.sync의 팔로잉 폴더 값의 정확한 형식·상한·sync 항목 크기를
  *   검증하고, 만들기(채널과 함께 만들기 포함)·이름 변경·삭제·순서 이동(한 칸·지정 위치)·채널 지정/해제·
  *   접기·되돌리기·손상 초기화 명령을 최신 저장 원본값에 적용한 다음 값을 계산한다. 실제 저장은 콘텐츠가 settingsStoreSet의 기대값 비교와 함께 요청하며,
  *   이 모듈은 그 기대값 형식({value}/{absent:true})의 변환만 제공한다.
@@ -11,7 +11,7 @@
 (() => {
     "use strict";
 
-    const STORAGE_KEY = "betterchzzk:following-folders:v1";
+    const STORAGE_KEY = globalThis.CheeseSpannerLegacyIdentifiers.sync.followingFolders;
     const VERSION = 1;
     const MAX_FOLDERS = 10;
     const MAX_NAME_LENGTH = 20;

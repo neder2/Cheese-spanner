@@ -1,10 +1,11 @@
 /**
  * 워커의 기록 큐 전용. 방송별 절대값과 삭제 장벽을 같은 IndexedDB 트랜잭션에 반영한다.
- * storage.local에는 읽기 전환 표시와 마지막으로 통지한 시각만 남긴다.
+ * 평소 storage.local에는 읽기 전환 표시와 마지막으로 통지한 시각만 남긴다.
  */
 (() => {
     "use strict";
     const store = globalThis.CheeseSpannerWatchHistoryStore;
+    const rollback = globalThis.CheeseSpannerWatchHistoryRollback;
     const {
         watchHistoryStorage: storage,
         getChannelWatchSecondsById,
@@ -157,10 +158,23 @@
         return head.metaBytes + Math.max(0, head.rowBytes - 1) - extended;
     }
 
+    function measureRules(head, rules, updatedAt, pendingEntries) {
+        if (pendingEntries) head.pendingBytes = byteLength(JSON.stringify({ pendingEntries })) - 1;
+        else delete head.pendingBytes;
+        head.metaBytes =
+            head.donationBytes +
+            (head.pendingBytes || 0) +
+            byteLength(JSON.stringify({ ...rules, updatedAt, entries: {} }));
+    }
+
     function writeRules(meta, head, history, includeDonations = true) {
-        const { donationImport, updatedAt, ...rules } = history;
+        const { donationImport, pendingEntries, updatedAt, ...rules } = history;
         delete rules.entries;
         meta.put(rules, "rules");
+        // 방송이 미확정인 탭은 목록·색인·통계에서 분리한다. 일반 방송의 주기적
+        // 저장과 조회는 이 세션들의 시청 구간을 읽거나 다시 쓰지 않는다.
+        if (pendingEntries) meta.put(pendingEntries, "pendingEntries");
+        else if (head.pendingBytes) meta.delete("pendingEntries");
         if (includeDonations) {
             if (donationImport !== undefined) {
                 meta.put(donationImport, "donations");
@@ -170,7 +184,7 @@
                 head.donationBytes = 0;
             }
         }
-        head.metaBytes = head.donationBytes + byteLength(JSON.stringify({ ...rules, updatedAt, entries: {} }));
+        measureRules(head, rules, updatedAt, pendingEntries);
     }
 
     function checkSize(head, previousBytes) {
@@ -368,6 +382,21 @@
                 checkValues(history, copied);
                 return previous;
             }
+            // 일부 구형 행에는 퇴역 세션만 있고 방송 합계가 없다. 저장된 합계가 하나라도
+            // 있으면 덮어쓰지 않는다. 새 입장 이후에도 백업이 검증할 수 있는 최소 합계만 복원한다.
+            for (const raw of Object.values(source?.entries || {})) {
+                if (raw.sessions !== undefined || raw.watchedSeconds !== undefined || raw.dailySeconds !== undefined)
+                    continue;
+                const entry = history.entries[raw.id];
+                if (!entry.retiredSessionCheckpoints.length) continue;
+                const totals = store.retainEntrySessionsAfter(entry, 0);
+                if (!totals) continue;
+                entry.sessions = totals.sessions;
+                entry.watchedSeconds = totals.watchedSeconds;
+                entry.dailySeconds = totals.dailySeconds;
+                entry.firstWatchedAt ??= totals.firstWatchedAt;
+                entry.lastWatchedAt ??= totals.lastWatchedAt;
+            }
         } catch (cause) {
             throw migrationBlocked(cause);
         }
@@ -380,12 +409,13 @@
         return Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
     }
 
-    // 1회 이관과 사용자가 확인한 백업 복원만 전체 교체한다. 실패하면 clear도 함께 롤백된다.
-    async function replaceSnapshot(db, history, sourceHash) {
+    // 이관·구버전 복귀·사용자가 확인한 백업 복원만 전체 교체한다. 실패하면 clear도 함께 롤백된다.
+    async function replaceSnapshot(db, history, sourceHash, recovery) {
         return transact(db, "readwrite", async (meta, rows) => {
             const previous = await request(meta.get("head"));
             if (sourceHash ? previous : !previous || history.updatedAt <= previous.updatedAt)
                 throw new Error("Stale watch history snapshot");
+            if (recovery && recovery.from !== previous.updatedAt) throw new Error("Stale rollback history");
             const head = {
                 updatedAt: history.updatedAt,
                 count: 0,
@@ -395,7 +425,9 @@
                 rowBytes: 0,
                 changes: [],
             };
+            if (previous?.pendingBytes) head.pendingBytes = previous.pendingBytes;
             if (sourceHash) head.sourceHash = sourceHash;
+            if (recovery) head.rollback = { input: recovery.input, saved: recovery.saved };
             rows.clear();
             writeRules(meta, head, history);
             for (const entry of Object.values(history.entries)) {
@@ -405,6 +437,8 @@
             }
             checkSize(head, sourceHash ? Infinity : historyBytes(previous));
             if ((await request(rows.count())) !== head.count) throw new Error("Incomplete watch history copy");
+            rememberVisibleProvisional(meta, history, Object.keys(history.entries));
+            markReviewed(head, history);
             meta.put(head, "head");
             return head;
         });
@@ -458,9 +492,13 @@
         return all.sort((a, b) => a.order - b.order).map(unpackRow);
     }
 
-    async function readRules(meta) {
+    async function readRules(meta, withPending = false) {
         const rules = await request(meta.get("rules"));
         if (!rules?.tombstones || !rules.recordAliases) throw new Error("Missing watch history barriers");
+        if (withPending) {
+            rules.pendingEntries = await request(meta.get("pendingEntries"));
+            if (!rules.pendingEntries) throw new Error("Missing pending watch history");
+        }
         return rules;
     }
 
@@ -521,7 +559,11 @@
 
     async function mutate(meta, rows, operation) {
         const head = await request(meta.get("head"));
-        const rules = await readRules(meta);
+        const session = operation.kind === "upsertSessionSnapshot" || operation.kind === "appendActivities";
+        const needsPending = session
+            ? operation.recordId.startsWith("channel:")
+            : operation.kind !== "setReplayVideoNo";
+        const rules = await readRules(meta, head.pendingBytes && needsPending);
         const selected = await readRows(rows, selectIds(operation, rules), head);
         const previous = new Map(selected.map((row) => [row.entry.id, row]));
         const history = {
@@ -529,7 +571,6 @@
             updatedAt: head.updatedAt,
             entries: Object.fromEntries(selected.map(({ entry }) => [entry.id, entry])),
         };
-        const session = operation.kind === "upsertSessionSnapshot" || operation.kind === "appendActivities";
         const includeDonations = ["replaceDonationMonths", "clearDonationImport", "clearHistory"].includes(
             operation.kind
         );
@@ -537,14 +578,20 @@
         // 200개 초과 상세는 다른 방송·활동 저장 공간을 쓰지 않는다. 기존 세션이
         // 이미 확보한 개수에, 남은 공간에 확실히 들어갈 개수만 추가한다.
         const remaining = Math.max(0, storage.extendedRangeBudget - (head.extendedRangeBytes || 0));
+        const existingIds =
+            operation.kind === "deleteEntries" &&
+            selected.length < head.count &&
+            selected.some(({ entry }) => entry.id.startsWith("live:"))
+                ? new Set(await request(rows.getAllKeys()))
+                : undefined;
         const outcome = session
             ? store.applySessionUpdate(history, operation, Date.now(), Math.floor(remaining / MAX_RANGE_BYTES))
-            : store.applyMutation(history, operation);
+            : store.applyMutation(history, operation, Date.now(), existingIds);
         if (!outcome.changed) return { result: outcome.result };
         const next = outcome.history.entries;
         const from = head.updatedAt;
         const beforeBytes = historyBytes(head);
-        if (session && !selected.length && head.count >= store.HISTORY_MAX_ENTRIES) {
+        if (!selected.length && next[outcome.result.recordId] && head.count >= store.HISTORY_MAX_ENTRIES) {
             const oldest = (await request(rows.index("age").openCursor()))?.value;
             if (!oldest) throw new Error("Missing oldest watch history record");
             const incoming = next[outcome.result.recordId];
@@ -575,7 +622,11 @@
         }
         head.updatedAt = outcome.history.updatedAt;
         delete head.sourceHash;
-        if (session || operation.kind === "setReplayVideoNo") {
+        delete head.rollback;
+        if (
+            (session && outcome.history.pendingEntries === history.pendingEntries) ||
+            operation.kind === "setReplayVideoNo"
+        ) {
             head.metaBytes += String(head.updatedAt).length - String(from).length;
         } else {
             writeRules(meta, head, outcome.history, includeDonations);
@@ -586,6 +637,18 @@
             head.cursors = [];
         } else noteChange(head, from, ids);
         checkSize(head, beforeBytes);
+        if (operation.kind === "deleteEntries" || operation.kind === "clearHistory") {
+            // 선택 삭제는 일부 행만 읽는다. 관련 없는 기존 방송도 빠뜨리지 않는다.
+            const visible = outcome.history.deletedLiveSessions
+                ? existingIds || (await request(rows.getAllKeys()))
+                : [];
+            rememberVisibleProvisional(
+                meta,
+                outcome.history,
+                [...visible].filter((id) => !changed.has(id) || next[id])
+            );
+        }
+        markReviewed(head, outcome.history);
         meta.put(head, "head");
         // 선택 삭제로 변경 목록을 넘겼을 때만 직전 한 번의 ID를 워커 메모리에 둔다.
         // 요청한 ID와 실제로 바뀐 ID는 다를 수 있다. 삭제 시각 뒤의 세션이 남은 행만 다시 읽는다.
@@ -594,6 +657,133 @@
                 ? { from, to: head.updatedAt, ids, readIds: ids.filter((id) => Object.hasOwn(next, id)) }
                 : null;
         return { head, result: outcome.result, deletion };
+    }
+
+    function markReviewed(head, history) {
+        if (history.deletedLiveSessions || history.pendingLinks || head.pendingBytes) {
+            head.checkedSequence = head.sequence;
+            head.checkedAt = head.updatedAt;
+        } else {
+            delete head.checkedSequence;
+            delete head.checkedAt;
+        }
+    }
+
+    // 1.5.3·1.5.4의 백업 복원은 행 순서를 새로 매기므로 삭제 전에 보이던 임시 주소만
+    // 별도로 기억한다. 일반 저장 때에는 이 목록이나 보류 중인 시청분을 다시 읽지 않는다.
+    function rememberVisibleProvisional(meta, history, ids) {
+        const prior = history.deletedLiveSessions ? ids.filter((id) => id.startsWith("channel:")) : [];
+        if (prior.length) meta.put(prior, "priorProvisional");
+        else meta.delete("priorProvisional");
+    }
+
+    // 구버전이 같은 임시 시청분을 먼저 연결해도 별도 보류 키는 갱신하지 않는다.
+    // 채널·세션·입장 시각과 시청 구간·활동까지 정식 행에 남은 사본만 버린다.
+    async function dropLinkedCopies(rows, head, history) {
+        if (!history.pendingEntries) return false;
+        const linked = new Map();
+        for (const id of Object.keys(history.pendingEntries)) {
+            const target = store.resolveRecordId(history, id);
+            if (target.startsWith("live:")) linked.set(id, target);
+        }
+        if (!linked.size) return false;
+        const targets = await readRows(rows, [...new Set(linked.values())], head);
+        const entries = new Map(targets.map(({ entry }) => [entry.id, entry]));
+        let changed = false;
+        for (const [id, target] of linked) {
+            const pending = history.pendingEntries[id];
+            const session = pending.sessionDetails?.[0];
+            const entry = entries.get(target);
+            if (
+                !session ||
+                pending.sessions !== 1 ||
+                id !== `channel:${pending.channelId}:provisional:${session.id}` ||
+                !entry?.sessionDetails?.some((row) => row.id === session.id && row.enteredAt === session.enteredAt) ||
+                store.conflictingMigrationDetails(pending, entry)
+            )
+                continue;
+            try {
+                // 일반적인 200구간 창 이동과 달리 보류 사본을 지울 때는 첫 구간도 필요하다.
+                store.checkRecentReplacement({ ...pending, id: target }, entry, { allowRangeEviction: false });
+            } catch {
+                // 정식 행에 누락된 구간 또는 활동이 있으면 원본을 유지한다.
+                continue;
+            }
+            delete history.pendingEntries[id];
+            changed = true;
+        }
+        if (changed && !Object.keys(history.pendingEntries).length) delete history.pendingEntries;
+        return changed;
+    }
+
+    async function reviewOlderWrites(db, orphaned) {
+        return transact(db, "readwrite", async (meta, rows) => {
+            const head = await request(meta.get("head"));
+            if (!orphaned && head.checkedAt === head.updatedAt) return head;
+            const replaced = head.checkedSequence === undefined;
+            const prior = new Set(await request(meta.get("priorProvisional")));
+            const provisional =
+                replaced || head.checkedSequence < head.sequence || prior.size
+                    ? (await request(rows.getAllKeys())).filter((id) => id.startsWith("channel:"))
+                    : [];
+            const keys = replaced
+                ? provisional.filter((id) => !prior.has(id))
+                : head.checkedSequence < head.sequence
+                  ? provisional
+                  : [];
+            // 구버전 전체 복원은 head만 교체하고 별도 보류 키는 남긴다. 삭제 장벽을
+            // 적용하기 전에 실물을 읽어야 전체 삭제 때 키까지 지울 수 있다.
+            const rules = await readRules(meta, head.pendingBytes || orphaned);
+            const history = { ...rules, updatedAt: head.updatedAt };
+            if (history.pendingEntries) {
+                const { pendingEntries: pending, ...other } = rules;
+                if (
+                    Array.isArray(pending) ||
+                    typeof pending !== "object" ||
+                    Object.keys(pending).length > store.HISTORY_MAX_ENTRIES ||
+                    Object.entries(pending).some(
+                        ([id, entry]) =>
+                            !storage.validRecordId(id) ||
+                            !id.startsWith("channel:") ||
+                            entry?.id !== id ||
+                            (entry.channelId &&
+                                storage.channelKey(entry.channelId) !== storage.channelKey(id.split(":")[1]))
+                    )
+                )
+                    throw migrationBlocked();
+                measureRules(head, other, head.updatedAt, pending);
+            }
+            const beforeBytes = historyBytes(head);
+            const now = Math.max(Date.now(), head.updatedAt + 1);
+            const removed = [];
+            const cleared = store.dropDeletedPending(history);
+            const linked = await dropLinkedCopies(rows, head, history);
+            for (const row of await readRows(rows, keys, head)) {
+                if (
+                    (!replaced && row.order <= head.checkedSequence) ||
+                    !store.isolateLateEntry(history, row.entry, now)
+                )
+                    continue;
+                rows.delete(row.entry.id);
+                account(head, row, -1);
+                removed.push(row.entry.id);
+            }
+            if (removed.length || cleared || linked || orphaned) {
+                noteChange(head, head.updatedAt, removed);
+                history.updatedAt = head.updatedAt = now;
+                writeRules(meta, head, history, false);
+                checkSize(head, beforeBytes);
+            }
+            if (prior.size)
+                rememberVisibleProvisional(
+                    meta,
+                    history,
+                    provisional.filter((id) => prior.has(id))
+                );
+            markReviewed(head, history);
+            meta.put(head, "head");
+            return head;
+        });
     }
 
     // 화면이 놓친 알림들은 저장한 ID로 합쳐서 현재 절대값을 한 번씩만 읽는다.
@@ -708,12 +898,13 @@
         const change = changedSince(head, since, scope === "page" ? deletion : null);
         const content = scope === "content" || scope === "vod" || scope === "calendar";
         const result = { updatedAt: head.updatedAt, entries: Object.create(null) };
+        if (scope === "page" && head.pendingBytes) result.hasPendingWatches = true;
         if (scope === "vod" || scope === "calendar") result.view = scope;
         if (change) {
             result.partial = true;
             for (const id of change.ids) result.entries[id] = null;
         } else if (!content) {
-            if (scope === "writer") Object.assign(result, await readRules(meta));
+            if (scope === "writer") Object.assign(result, await readRules(meta, head.pendingBytes));
             const donations = await request(meta.get("donations"));
             if (donations !== undefined) result.donationImport = donations;
         }
@@ -745,12 +936,14 @@
         let ranking;
         let lastChannel;
         let lastDeletion;
+        let prepared;
         function invalidate(db) {
             if (connection !== db) return;
             connection = null;
             ranking = null;
             lastChannel = null;
             lastDeletion = null;
+            prepared = null;
         }
 
         async function publish(updatedAt, migrating = false) {
@@ -775,6 +968,54 @@
             unwatch = null;
         }
 
+        async function verifyLocal(hash) {
+            const data = await getLocal(storage.keys);
+            if (hash !== (await sourceFingerprint(data[storage.key], data[storage.recentKey])))
+                throw new Error("Conflicting local watch history");
+        }
+
+        function savedFingerprint(history) {
+            const { entries, updatedAt, pendingEntries, donationImport, ...rules } = history;
+            return sourceFingerprint([entries, updatedAt, rules, pendingEntries, donationImport], null);
+        }
+
+        async function recoverRollback(db, base, recent, head) {
+            const hash = await sourceFingerprint(base, recent);
+            const current = await transact(db, "readonly", (meta, rows) => readSnapshot(meta, rows, 0, "writer"));
+            if (head.rollback?.input === hash) {
+                if (head.rollback.saved !== (await savedFingerprint(current))) throw migrationBlocked();
+            } else {
+                let merged;
+                try {
+                    const { rollbackBase, ...raw } = base;
+                    const initial = rollbackBase === undefined ? null : rollback.project(current);
+                    if (initial) requirePreserved(rollbackBase === (await sourceFingerprint(initial, null)));
+                    if (!initial || !rollback.same(initial, raw)) {
+                        const source = normalizedSnapshot(raw);
+                        checkMigration(raw, source);
+                        merged = rollback.merge({ ...current }, source, initial);
+                        if (rollback.same(current, merged)) merged = null;
+                    }
+                } catch (cause) {
+                    throw migrationBlocked(cause);
+                }
+                if (merged) {
+                    await verifyLocal(hash);
+                    merged.updatedAt = Math.max(merged.updatedAt, head.updatedAt + 1, base.updatedAt);
+                    head = await replaceSnapshot(db, merged, null, {
+                        from: head.updatedAt,
+                        input: hash,
+                        saved: await savedFingerprint(merged),
+                    });
+                }
+            }
+            // 원본을 바꾸기 전에 DB 커밋과 입력값을 확인한다. 알림에 실패한 경우
+            // 같은 구버전 쓰기를 다시 병합하지 않고 전환 표시만 재시도한다.
+            await verifyLocal(hash);
+            await publish(head.updatedAt, true);
+            return head;
+        }
+
         async function connect() {
             if (connection) {
                 if (pending !== undefined) await notify(pending);
@@ -793,35 +1034,53 @@
                 const base = data[storage.key];
                 const recent = data[storage.recentKey];
                 const marker = base?.database === storage.database;
+                const returning = marker && rollback.matches(base);
                 if (
                     marker &&
                     (recent != null ||
                         !Number.isSafeInteger(base.updatedAt) ||
                         base.updatedAt < 0 ||
-                        Object.keys(base).some((key) => !["database", "updatedAt"].includes(key)))
+                        (!returning && Object.keys(base).some((key) => !["database", "updatedAt"].includes(key))))
                 )
                     throw new Error("Conflicting watch history marker");
+                let needsReview = false;
+                let orphaned = false;
                 let head = await transact(db, "readonly", async (meta, rows) => {
                     const saved = await request(meta.get("head"));
                     if ((await request(rows.count())) !== (saved?.count ?? 0))
                         throw new Error("Incomplete watch history database");
-                    if (saved) await readRules(meta);
+                    if (saved) {
+                        const rules = await readRules(meta);
+                        orphaned = !saved.pendingBytes && (await request(meta.count("pendingEntries"))) > 0;
+                        needsReview =
+                            orphaned ||
+                            (saved.checkedAt !== saved.updatedAt &&
+                                Boolean(
+                                    saved.checkedAt !== undefined ||
+                                    rules.deletedLiveSessions ||
+                                    rules.pendingLinks ||
+                                    saved.pendingBytes
+                                ));
+                    }
                     return saved;
                 });
                 if (!head) {
                     if (marker || (!base && recent)) throw new Error("Missing watch history database or base");
                     head = await migrate(db, base, recent);
                 } else if (
-                    marker
+                    !returning &&
+                    (marker
                         ? base.updatedAt > head.updatedAt
                         : (base || recent) &&
-                          (!head.sourceHash || head.sourceHash !== (await sourceFingerprint(base, recent)))
+                          (!head.sourceHash || head.sourceHash !== (await sourceFingerprint(base, recent))))
                 ) {
                     // 구버전에서 다시 쓴 이력과 이관 직전의 원본은 다르다. 어느 쪽도 덮어쓰지 않는다.
                     throw new Error("Conflicting watch history copies");
                 } else if (!marker && (base || recent)) {
                     await migrate(db, base, recent, head);
                 }
+                if (needsReview) head = await reviewOlderWrites(db, orphaned);
+                if (returning) head = await recoverRollback(db, base, recent, head);
                 if (!head.mixedChannels) {
                     // 채널별 키를 세기 전의 DB는 기존 색인의 키만 한 번 확인한다.
                     await transact(db, "readwrite", async (meta, rows) => {
@@ -838,7 +1097,7 @@
                 // 이관 도중 종료됐다면, 디스크에 먼저 반영한 한 벌만 사용한다. 이전 키에서 삭제 전
                 // 행을 재수입하지 않는다. 전환 표시가 실패하면 이전 키를 남기고 일반 쓰기를 보류한다.
                 if (!marker) await publish(head.updatedAt, true);
-                else if (base.updatedAt !== head.updatedAt) await notify(head.updatedAt);
+                else if (!returning && base.updatedAt !== head.updatedAt) await notify(head.updatedAt);
                 connection = db;
                 return db;
             } catch (error) {
@@ -853,7 +1112,49 @@
             }
         }
 
+        async function cancelRollback() {
+            const db = await connect();
+            if (prepared) {
+                await verifyLocal(prepared.hash);
+                await publish(prepared.updatedAt, true);
+                prepared = null;
+            }
+            return db;
+        }
+
         return Object.freeze({
+            async prepareRollback() {
+                const db = await cancelRollback();
+                const current = await transact(db, "readonly", (meta, rows) => readSnapshot(meta, rows, 0, "writer"));
+                const copy = rollback.project(current);
+                rollback.checkCapacity(copy);
+                copy.rollbackBase = await sourceFingerprint(copy, null);
+                const local = await getLocal(storage.keys);
+                if (
+                    !rollback.same(local[storage.key], { database: storage.database, updatedAt: current.updatedAt }) ||
+                    local[storage.recentKey] != null
+                )
+                    throw new Error("Conflicting local watch history");
+                const values = { [storage.key]: copy, [storage.recentKey]: null };
+                await setLocal(values);
+                // Chrome의 local 저장 과정에서 키 순서가 달라질 수 있어 저장한 값을 다시 대조한다.
+                try {
+                    const data = await getLocal(storage.keys);
+                    if (!rollback.same(copy, data[storage.key]) || data[storage.recentKey] != null)
+                        throw new Error("Incomplete rollback history");
+                    prepared = {
+                        updatedAt: current.updatedAt,
+                        hash: await sourceFingerprint(data[storage.key], data[storage.recentKey]),
+                    };
+                } catch (error) {
+                    invalidate(db);
+                    db.close();
+                    throw error;
+                }
+            },
+            async cancelRollback() {
+                await cancelRollback();
+            },
             async initialize() {
                 await connect();
             },
@@ -880,7 +1181,7 @@
                 }));
             },
             async mutate(operation) {
-                const { head, result, deletion } = await transact(await connect(), "readwrite", (meta, rows) =>
+                const { head, result, deletion } = await transact(await cancelRollback(), "readwrite", (meta, rows) =>
                     mutate(meta, rows, operation)
                 );
                 if (head) {
@@ -895,7 +1196,7 @@
             // 백업 컨트롤러가 용량 검사까지 마친 같은 객체를 큐 안에서 전달한다.
             prepareSnapshot: normalizedSnapshot,
             async replace(history) {
-                const head = await replaceSnapshot(await connect(), history);
+                const head = await replaceSnapshot(await cancelRollback(), history);
                 ranking = null;
                 lastChannel = null;
                 lastDeletion = null;

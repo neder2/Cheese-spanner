@@ -1,3 +1,5 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
+require("../shared/legacyIdentifiers.js");
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
@@ -90,7 +92,7 @@ function createPage(t, { html = "<!doctype html><html><head></head><body></body>
         },
     };
     t.after(() => dom.window.close());
-    for (const file of scripts || ["shared/data.js", "content.js", MODULE]) dom.window.eval(readRepoFile(file));
+    for (const file of scripts || [...dataScripts, "content.js", MODULE]) dom.window.eval(readRepoFile(file));
     return { dom, window: dom.window, document: dom.window.document, urlRequests };
 }
 
@@ -126,7 +128,7 @@ function contrast(foreground, background) {
 }
 
 test("loading the theme module merges one request function and injects nothing until a feature asks", (t) => {
-    const page = createPage(t, { scripts: ["shared/data.js", "content.js"] });
+    const page = createPage(t, { scripts: [...dataScripts, "content.js"] });
     const before = { ...page.window.CheeseSpanner.utils };
     const styleCount = page.document.querySelectorAll("style").length;
     page.window.eval(readRepoFile(MODULE));
@@ -141,7 +143,7 @@ test("loading the theme module merges one request function and injects nothing u
 });
 
 test("the theme module refuses to load ahead of content.js instead of registering a broken request", (t) => {
-    const page = createPage(t, { scripts: ["shared/data.js"] });
+    const page = createPage(t, { scripts: [...dataScripts] });
     assert.throws(() => page.window.eval(readRepoFile(MODULE)), /content\.js/);
     assert.equal(page.window.CheeseSpanner.utils.ensureUiTheme, undefined);
     assert.equal(themeStyle(page.document), null);

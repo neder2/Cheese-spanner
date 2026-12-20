@@ -661,6 +661,8 @@
             const targetRecordId = resolveRecordId({ recordAliases }, sourceId);
             if (!targetRecordId || targetRecordId === sourceId) continue;
             flattenedRecordAliases[sourceId] = createAlias(targetRecordId, alias.migratedAt, alias.sourceBarrierAt);
+            if (source.recordAliases?.[sourceId]?.deletionOnly === true)
+                flattenedRecordAliases[sourceId].deletionOnly = true;
         }
         return {
             ...source,
@@ -710,6 +712,7 @@
                       Math.max(finiteNumber(previous.sourceBarrierAt), sourceBarrierAt)
                   )
                 : createAlias(targetRecordId, migratedAt, sourceBarrierAt);
+        if (previous?.targetRecordId === targetRecordId && previous.deletionOnly) alias.deletionOnly = true;
         const aliases = createRecordMap(Object.entries(history.recordAliases || {}));
         aliases[sourceRecordId] = alias;
         const rows = Object.entries(aliases).sort(
@@ -763,6 +766,7 @@
         if (cutoffAt <= 0) return false;
         let changed = setTombstones(history, [recordId], cutoffAt);
         const entry = history.entries[recordId];
+        rememberDeletedSessions(history, [recordId], cutoffAt);
         if (!entry || getEntryStartedAt(entry) > cutoffAt) return changed;
         const retainedEntry = retainEntryForMigration(entry, cutoffAt);
         if (retainedEntry) history.entries[recordId] = retainedEntry;
@@ -771,14 +775,170 @@
         return changed;
     }
 
+    // 정식 ID로 먼저 저장된 탭에도 아직 연결하지 않은 임시 ID가 있을 수 있다.
+    // 제목·활동은 남기지 않는다. 세션 ID가 상한 밖으로 밀리면 방송 확인 전까지 보류한다.
+    function rememberDeletedSessions(history, ids, cutoffAt, existingIds) {
+        const deleted = { ...history.deletedLiveSessions };
+        let space = HISTORY_MAX_RECORD_ALIASES - Object.keys(history.recordAliases).length;
+        for (const id of ids) {
+            const entry = history.entries[id];
+            if (!id.startsWith("live:") || !entry?.channelId || !history.tombstones[id]) continue;
+            const sessions = [...(entry.sessionDetails || []), ...(entry.retiredSessionCheckpoints || [])];
+            const removed = sessions
+                .filter(
+                    (row) =>
+                        row.enteredAt > 0 &&
+                        row.enteredAt <= cutoffAt &&
+                        typeof row.id === "string" &&
+                        row.id.length > 0 &&
+                        row.id.length <= 160
+                )
+                .map((row) => row.id);
+            deleted[id] = {
+                channelId: channelKey(entry.channelId),
+                sessionIds: [...new Set([...removed, ...(deleted[id]?.sessionIds || [])])],
+            };
+            // 1.5.2~1.5.4도 해석하는 별칭으로 실제 삭제한 세션의 주소만 보호한다.
+            // 확인되지 않은 연결 요청, 다른 임시 행, 기존 별칭을 근거로 추가하지 않는다.
+            for (const sessionId of removed) {
+                if (!space) break;
+                const source = `channel:${entry.channelId}:provisional:${sessionId}`;
+                if (
+                    !utils.watchHistoryStorage.validRecordId(source) ||
+                    history.entries[source] ||
+                    existingIds?.has(source) ||
+                    history.recordAliases[source] ||
+                    history.tombstones[source] ||
+                    history.pendingEntries?.[source]
+                )
+                    continue;
+                history.recordAliases[source] = { ...createAlias(id, cutoffAt), deletionOnly: true };
+                space--;
+            }
+        }
+        let remaining = HISTORY_MAX_TOMBSTONES;
+        const retained = createRecordMap();
+        for (const id of Object.keys(history.tombstones)) {
+            const row = deleted[id];
+            if (!row) continue;
+            const sessionIds = row.sessionIds.slice(0, remaining);
+            retained[id] = { channelId: row.channelId, sessionIds };
+            remaining -= sessionIds.length;
+        }
+        if (Object.keys(retained).length) history.deletedLiveSessions = retained;
+        else delete history.deletedLiveSessions;
+        if (history.pendingLinks) {
+            history.pendingLinks = Object.fromEntries(
+                Object.entries(history.pendingLinks).filter(
+                    ([source, target]) => history.tombstones[target] && !history.tombstones[source]
+                )
+            );
+            if (!Object.keys(history.pendingLinks).length) delete history.pendingLinks;
+        }
+    }
+
+    // 구버전에서 삭제한 방송은 채널을 모를 수 있다. 첫 저장보다 먼저 온 연결 요청은
+    // 해당 임시 주소의 보류 근거로만 쓰고, 방송·채널을 확정하거나 별칭을 만들지 않는다.
+    function deferMissingSource(history, source, target) {
+        if (
+            !history.tombstones[target] ||
+            history.deletedLiveSessions?.[target] ||
+            !source.includes(":provisional:") ||
+            history.pendingLinks?.[source] === target
+        )
+            return false;
+        const links = { ...history.pendingLinks, [source]: target };
+        if (Object.keys(links).length > HISTORY_MAX_RECORD_ALIASES) throw new Error("Pending link limit exceeded");
+        history.pendingLinks = links;
+        return true;
+    }
+
+    function provisionalDeletion(history, operation, previous) {
+        const channel = channelKey(operation.recordId.split(":")[1]);
+        const liveId = previous?.liveId || operation.entry.liveId;
+        if (typeof liveId === "string" && /^[A-Za-z0-9_-]+$/.test(liveId))
+            return { barrier: finiteNumber(history.tombstones[`live:${liveId}`]), confirmed: true };
+        let barrier = 0;
+        const possibleTarget = history.pendingLinks?.[operation.recordId];
+        let pending = operation.session.enteredAt <= finiteNumber(history.tombstones[possibleTarget]);
+        for (const [id, deleted] of Object.entries(history.deletedLiveSessions || {})) {
+            if (deleted.channelId !== channel) continue;
+            const cutoffAt = finiteNumber(history.tombstones[id]);
+            if (operation.session.enteredAt > cutoffAt) continue;
+            if (deleted.sessionIds.includes(operation.session.id)) barrier = Math.max(barrier, cutoffAt);
+            else pending = true;
+        }
+        return { barrier, pending };
+    }
+
+    function setPendingEntry(history, id, entry) {
+        const pending = { ...history.pendingEntries };
+        if (entry) pending[id] = entry;
+        else delete pending[id];
+        const count = Object.keys(pending).length;
+        if (count > HISTORY_MAX_ENTRIES) throw new Error("Pending watch history limit exceeded");
+        if (count) history.pendingEntries = pending;
+        else delete history.pendingEntries;
+    }
+
+    function dropDeletedPending(history, ids, deletedAt = 0) {
+        if (!history.pendingEntries) return false;
+        const retained = createRecordMap();
+        let changed = false;
+        for (const [id, entry] of Object.entries(history.pendingEntries)) {
+            const cutoffAt = Math.max(
+                history.clearedAt,
+                ids?.has(id) ? deletedAt : 0,
+                finiteNumber(history.tombstones[id]),
+                finiteNumber(history.tombstones[resolveRecordId(history, id)])
+            );
+            if (getEntryStartedAt(entry) > cutoffAt) retained[id] = entry;
+            else {
+                const remaining = retainEntrySessionsAfter(entry, cutoffAt);
+                if (remaining) retained[id] = remaining;
+                changed = true;
+            }
+        }
+        if (!changed) return false;
+        if (Object.keys(retained).length) history.pendingEntries = retained;
+        else delete history.pendingEntries;
+        return true;
+    }
+
+    // 같은 DB를 쓰는 이전 워커가 삭제 뒤 추가한 임시 행만 재검사한다.
+    // 기존 행, 사용자가 복원한 행, 세션을 구별할 수 없는 옛 누적값은 그대로 둔다.
+    function isolateLateEntry(history, entry, now) {
+        const session = entry.sessionDetails?.[0];
+        if (
+            entry.backupRestore ||
+            !session ||
+            entry.sessions !== 1 ||
+            entry.sessionDetails.length !== 1 ||
+            entry.id !== `channel:${entry.channelId}:provisional:${session.id}`
+        )
+            return false;
+        const deletion = provisionalDeletion(history, { recordId: entry.id, entry, session });
+        if (session.enteredAt <= deletion.barrier) return true;
+        if (!deletion.pending) return false;
+        const previous = history.pendingEntries?.[entry.id];
+        if (previous && conflictingMigrationDetails(entry, previous))
+            throw new Error("Conflicting provisional session");
+        setPendingEntry(history, entry.id, previous ? mergeEntriesForMigration(entry, previous, entry.id, now) : entry);
+        return true;
+    }
+
     // A provisional record is named after the one page session that created it (channel:<id>:provisional:<session>).
     // Deleting it deletes that session wherever its late snapshots are addressed, including the live ID it moves to,
     // without touching other sessions of that live record.
-    function getProvisionalSessionBarrier(history, sessionId) {
+    function getProvisionalSessionBarrier(history, sessionId, channelId) {
         const suffix = `:provisional:${sessionId}`;
         let barrier = 0;
         for (const [recordId, deletedAt] of Object.entries(history.tombstones || {})) {
-            if (recordId.startsWith("channel:") && recordId.endsWith(suffix))
+            if (
+                recordId.startsWith("channel:") &&
+                recordId.endsWith(suffix) &&
+                (!channelId || channelKey(recordId.split(":")[1]) === channelKey(channelId))
+            )
                 barrier = Math.max(barrier, finiteNumber(deletedAt));
         }
         return barrier;
@@ -1113,20 +1273,40 @@
         const requestedRecordId = operation.recordId;
         const resolvedRecordId = resolveRecordId(history, operation.recordId);
         if (resolvedRecordId !== operation.recordId) operation = { ...operation, recordId: resolvedRecordId };
-        const previousEntry = history.entries[resolvedRecordId] || null;
+        const visible = history.entries[resolvedRecordId];
+        const pending = history.pendingEntries?.[resolvedRecordId];
+        let previousEntry = visible || pending;
         if (liveIdConflict(resolvedRecordId, previousEntry, operation.entry)) {
             const reason = requestedRecordId !== resolvedRecordId ? "conflicting-alias" : "live-mismatch";
             return { changed: false, result: { status: "ignored", reason } };
         }
+        const deletion = resolvedRecordId.startsWith("channel:")
+            ? provisionalDeletion(history, operation, previousEntry)
+            : { barrier: 0 };
         const barrier = Math.max(
             history.clearedAt,
             finiteNumber(history.compactedSessionBarrierAt),
             finiteNumber(history.tombstones[requestedRecordId]),
             finiteNumber(history.tombstones[resolvedRecordId]),
-            getProvisionalSessionBarrier(history, operation.session.id)
+            deletion.barrier,
+            getProvisionalSessionBarrier(
+                history,
+                operation.session.id,
+                previousEntry?.channelId || operation.entry.channelId
+            )
         );
         if (operation.session.enteredAt <= barrier) {
-            return { changed: false, result: { status: "ignored", reason: "deleted", barrier } };
+            // 확인된 방송 번호를 담은 스냅샷이 연결 요청보다 먼저 도착할 수도 있다.
+            const confirmed = Boolean(
+                pending &&
+                deletion.barrier >= operation.session.enteredAt &&
+                channelKey(pending.channelId) === channelKey(operation.entry.channelId) &&
+                pending.sessions === 1 &&
+                pending.sessionDetails[0].id === operation.session.id &&
+                pending.sessionDetails[0].enteredAt === operation.session.enteredAt
+            );
+            if (confirmed) setPendingEntry(history, resolvedRecordId, null);
+            return { changed: confirmed, result: { status: "ignored", reason: "deleted", barrier } };
         }
 
         const provisionalChannel = requestedRecordId.startsWith("channel:") ? requestedRecordId.split(":")[1] : "";
@@ -1144,6 +1324,10 @@
         ) {
             return { changed: false, result: { status: "ignored", reason: "channel-mismatch" } };
         }
+        // 구형 주소로 삭제 뒤 시작한 세션이 와도, 같은 주소에 보류 중이던
+        // 삭제 전 시청량까지 새 세션의 기록으로 승격하지 않는다.
+        if (!visible && pending && deletion.barrier > 0)
+            previousEntry = retainEntrySessionsAfter(pending, deletion.barrier);
         const entry = previousEntry
             ? {
                   ...previousEntry,
@@ -1309,12 +1493,20 @@
             previousSessionCount + (isNewSession ? 1 : 0),
             entry.sessionDetails.length + entry.retiredSessionCheckpoints.length
         );
+        // 같은 채널만으로 방송을 확정하지 않는다. 기존에 보이던 다른 행은 그대로 두고
+        // 뒤늦은 첫 저장만 별도 보관한다. 이후 연결 시에는 원래의 삭제·병합 검사를 거친다.
+        if (!visible && (deletion.pending || (pending && !deletion.confirmed))) {
+            const changed = sessionEntryChanged(pending, entry);
+            if (changed) setPendingEntry(history, operation.recordId, entry);
+            return { changed, result: { status: "applied", recordId: operation.recordId } };
+        }
+        if (pending) setPendingEntry(history, operation.recordId, null);
         mergeActivities(entry, operation.activities, operation.session);
         history.entries[operation.recordId] = entry;
         history.entries = pruneEntries(history.entries);
 
         return {
-            changed: sessionEntryChanged(previousEntry, entry),
+            changed: Boolean(pending) || sessionEntryChanged(previousEntry, entry),
             result: { status: "applied", recordId: operation.recordId },
         };
     }
@@ -1327,7 +1519,8 @@
         const recordId = tryNormalizeRecordId(rawOperation.recordId);
         const sessionId = compactString(rawOperation.session?.id, 160);
         if (!recordId || !sessionId) return now;
-        const entry = history.entries[resolveRecordId(history, recordId)];
+        const id = resolveRecordId(history, recordId);
+        const entry = history.entries[id] || history.pendingEntries?.[id];
         const session = [
             ...(Array.isArray(entry?.sessionDetails) ? entry.sessionDetails : []),
             ...normalizeRetiredSessionCheckpoints(entry?.retiredSessionCheckpoints),
@@ -1343,13 +1536,13 @@
         return normalizeMutation(value, sessionKind ? Number.POSITIVE_INFINITY : now);
     }
 
-    function applyMutation(value, rawOperation, now = Date.now()) {
-        return applyToHistory(normalizeStoredHistory(value), rawOperation, now);
+    function applyMutation(value, rawOperation, now = Date.now(), existingIds) {
+        return applyToHistory(normalizeStoredHistory(value), rawOperation, now, 0, existingIds);
     }
 
     // 최근 키는 방송별 절대값이다. 같은 ID인 두 행만 대조하고, 불완전한 행으로
     // 교체하거나 이전 활동을 끼워 넣어 삭제한 내용을 복원하지 않는다.
-    function checkRecentReplacement(before, after) {
+    function checkRecentReplacement(before, after, { allowRangeEviction = true } = {}) {
         function requireKept(ok) {
             if (!ok) throw new Error("Incomplete recent watch history record");
         }
@@ -1448,7 +1641,7 @@
             // 200구간 창이 꽉 차면 앞쪽만 밀릴 수 있다. 중간에 새 공백이 생기면 손실이다.
             const earlier = utils.mergeWatchRanges(old.watchedRanges, 0);
             const ranges = utils.mergeWatchRanges(current.watchedRanges, 0);
-            const full = ranges.length >= Math.max(maxSnapshotRanges, earlier.length);
+            const full = allowRangeEviction && ranges.length >= Math.max(maxSnapshotRanges, earlier.length);
             let i = 0;
             for (const range of earlier) {
                 if (full && range.endAt < ranges[0].startAt) continue;
@@ -1516,6 +1709,7 @@
     }
 
     function getSessionStoragePlan(state, { history, updated, evicted }, { compact = false } = {}) {
+        if (history.pendingEntries !== state.base.pendingEntries) return { base: history };
         const movedIds = new Set();
         for (const [id, after] of Object.entries(updated)) {
             const before = state.base.entries[id];
@@ -1574,7 +1768,7 @@
     function migrationConflict(history, sourceId, resolvedSourceId, targetId) {
         if (!targetId.startsWith("live:")) return "invalid-target-alias";
         if (resolvedSourceId !== sourceId && resolvedSourceId !== targetId) return "conflicting-alias";
-        const source = history.entries[sourceId];
+        const source = history.entries[sourceId] || history.pendingEntries?.[sourceId];
         const target = history.entries[targetId];
         const channel = channelKey(sourceId.split(":")[1]);
         if ([source, target].some((entry) => entry?.channelId && channelKey(entry.channelId) !== channel))
@@ -1596,7 +1790,7 @@
         return null;
     }
 
-    function applyToHistory(history, rawOperation, now, extraRanges = 0) {
+    function applyToHistory(history, rawOperation, now, extraRanges = 0, existingIds) {
         const operation = normalizeMutation(rawOperation, getAcceptedSessionClock(history, rawOperation, now));
         let outcome;
 
@@ -1632,7 +1826,7 @@
             const sourceRecordId = operation.sourceRecordId;
             const targetRecordId = resolveRecordId(history, operation.targetRecordId);
             const resolvedSourceRecordId = resolveRecordId(history, sourceRecordId);
-            const sourceEntry = history.entries[sourceRecordId];
+            const sourceEntry = history.entries[sourceRecordId] || history.pendingEntries?.[sourceRecordId];
             const targetEntry = history.entries[targetRecordId];
             const sourceTombstone = finiteNumber(history.tombstones[sourceRecordId]);
             const aliased = resolvedSourceRecordId === targetRecordId;
@@ -1652,7 +1846,7 @@
             }
             if (reason) {
                 outcome = {
-                    changed: false,
+                    changed: reason === "missing-source" && deferMissingSource(history, sourceRecordId, targetRecordId),
                     result: {
                         status: "ignored",
                         reason,
@@ -1686,11 +1880,17 @@
                     };
                 } else {
                     let changed = setRecordAlias(history, sourceRecordId, targetRecordId, now, sourceTombstone);
+                    if (history.pendingLinks?.[sourceRecordId]) {
+                        history.pendingLinks = { ...history.pendingLinks };
+                        delete history.pendingLinks[sourceRecordId];
+                        if (!Object.keys(history.pendingLinks).length) delete history.pendingLinks;
+                    }
                     if (sourceEntry) {
                         const mergedEntry = mergeEntriesForMigration(retained, targetEntry, targetRecordId, now);
                         if (mergedEntry) history.entries[targetRecordId] = mergedEntry;
                         else delete history.entries[targetRecordId];
                         delete history.entries[sourceRecordId];
+                        if (history.pendingEntries?.[sourceRecordId]) setPendingEntry(history, sourceRecordId, null);
                         history.entries = pruneEntries(history.entries);
                         changed = true;
                     }
@@ -1726,6 +1926,8 @@
         } else if (operation.kind === "deleteEntries") {
             const ids = new Set(operation.entryIds.map((rawId) => resolveRecordId(history, rawId)));
             let changed = setTombstones(history, ids, operation.cutoffAt);
+            rememberDeletedSessions(history, ids, operation.cutoffAt, existingIds);
+            changed = dropDeletedPending(history, ids, operation.cutoffAt) || changed;
             for (const id of ids) {
                 const entry = history.entries[id];
                 if (entry && getEntryStartedAt(entry) <= operation.cutoffAt) {
@@ -1768,6 +1970,8 @@
                 delete history.tombstones[id];
                 changed = true;
             }
+            changed = dropDeletedPending(history) || changed;
+            rememberDeletedSessions(history, [], operation.cutoffAt);
             outcome = { changed, result: { status: changed ? "applied" : "unchanged" } };
         }
 
@@ -1798,6 +2002,11 @@
         applyMutation,
         applySessionUpdate,
         pruneActivityTranscripts,
+        isolateLateEntry,
+        dropDeletedPending,
+        checkRecentReplacement,
+        conflictingMigrationDetails,
+        retainEntrySessionsAfter,
         retainEntryForMigration,
         resolveRecordId,
         getSessionStoragePlan,

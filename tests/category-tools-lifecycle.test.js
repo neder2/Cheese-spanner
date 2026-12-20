@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -43,7 +44,7 @@ function createFixture(t) {
     let disconnected = false;
     const load = (file) => window.eval(fs.readFileSync(path.join(__dirname, "..", file), "utf8"));
     load("shared/settings.js");
-    load("shared/data.js");
+    for (const file of dataScripts) load(file);
     load("content.js");
     load("shared/categoryExclusions.js");
     window.setTimeout = (callback) => {
@@ -78,7 +79,16 @@ function createFixture(t) {
             apply();
         },
     });
-    for (const module of ["filterModel", "repository", "searchController"]) {
+    for (const module of [
+        "filterModel",
+        "repository",
+        "searchController",
+        "filterSession",
+        "cardReader",
+        "exclusionController",
+        "exclusionView",
+        "filterView",
+    ]) {
         load(`features/categoryTools/${module}.js`);
     }
     const source = fs.readFileSync(path.join(__dirname, "../features/categoryTools.js"), "utf8");

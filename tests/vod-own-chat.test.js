@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -133,7 +134,7 @@ function load(dom) {
     for (const file of [
         "features/chatTimestampPage.js",
         "shared/settings.js",
-        "shared/data.js",
+        ...dataScripts,
         "content.js",
         "shared/uiTheme.js",
         "features/vodOwnChat.js",

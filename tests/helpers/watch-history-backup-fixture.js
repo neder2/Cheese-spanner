@@ -1,3 +1,4 @@
+const { dataScripts } = require("./data-scripts.js");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
@@ -10,7 +11,7 @@ const ENTERED = NOW - 120000;
 function load(extra = {}) {
     const context = vm.createContext({ URL, console, ...extra });
     for (const file of [
-        "data.js",
+        ...dataScripts.map((file) => file.slice("shared/".length)),
         "donationHistory.js",
         "watchHistoryStore.js",
         "watchHistoryBackup.js",

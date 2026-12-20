@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
@@ -78,7 +79,7 @@ ${MENU}</div></main></div></body></html>`,
     };
     for (const file of [
         "shared/settings.js",
-        "shared/data.js",
+        ...dataScripts,
         "content.js",
         "shared/uiTheme.js",
         "shared/liveTiming.js",

@@ -49,7 +49,9 @@
     let currentGrid = null;
     const hiddenPaginations = new Set();
     let cardTemplate = null;
-    let lastFilterKey = null;
+    const resultBindings = new WeakMap();
+    let loadMoreControl = null;
+    let searchControl = null;
     let visibleMatchLimit = featureOptions.videoSearchRenderBatchSize;
     let commentTooltip = null;
     let commentTooltipHideTimer = 0;
@@ -60,6 +62,7 @@
     let commentApplyTimer = 0;
     let checkedCommentVideos = 0;
     let commentResultsDirty = false;
+    let commentProgressMatchCount;
     let completedCommentSearchEntry = null;
     let commentAlignFrame = 0;
 
@@ -84,16 +87,15 @@
         CheeseSpanner.videoSearchModel;
     const repository = CheeseSpanner.videoSearchRepository.createRepository({
         fetchJson,
+        channelPages: CheeseSpanner.utils.channelVideoPages,
         fetchChzzkCommentPage,
         onLoading: setLoading,
         onIndexStart: () => {
             lastIndexApplyAt = 0;
+            commentProgressMatchCount = undefined;
         },
         onIndexProgress: applyFilterDuringIndex,
-        onIndexSettled: () => {
-            updateStatus();
-            applyFilter();
-        },
+        onIndexSettled: refreshResults,
         onCommentProgress: scheduleCommentSearchFilterApply,
     });
     const { shouldStartIndexBuild } = repository;
@@ -106,6 +108,7 @@
             commentApplyTimer = 0;
         }
         commentResultsDirty = false;
+        commentProgressMatchCount = undefined;
         completedCommentSearchEntry = null;
     }
     const scheduleThrottledMount = createThrottledDomSync(runScheduledMount, 160);
@@ -365,7 +368,8 @@
   left:0;
   top:0;
   width:max-content;
-  max-width:min(460px, calc(100vw - 32px));
+  box-sizing:border-box;
+  max-width:min(460px, calc(100vw - 16px));
   padding:8px 10px;
   border:1px solid var(--bct-border);
   border-radius:var(--bct-radius-sm);
@@ -379,7 +383,7 @@
   white-space:normal;
   text-align:left;
   word-break:break-word;
-  max-height:320px;
+  max-height:min(320px, calc(100vh - 16px));
   overflow-y:auto;
   z-index:var(--bct-z-toast);
   pointer-events:auto;
@@ -408,8 +412,7 @@
 }
 @media (max-width: 520px){
   .bcvs-comment-tooltip{
-    max-width:calc(100vw - 16px);
-    max-height:260px;
+    max-height:min(260px, calc(100vh - 16px));
   }
 }
 `
@@ -475,21 +478,26 @@
         return repository.buildIndex(channelId);
     }
 
+    function refreshResults() {
+        const matchCount = applyFilter();
+        updateStatus(matchCount);
+    }
+
     function applyFilterDuringIndex() {
-        updateStatus();
         const now = performance.now();
-        if (now - lastIndexApplyAt < INDEX_APPLY_INTERVAL_MS) return;
+        if (now - lastIndexApplyAt < INDEX_APPLY_INTERVAL_MS) return updateStatus();
 
         lastIndexApplyAt = now;
-        applyFilter();
+        refreshResults();
     }
 
     function setLoading(on, reason = "index") {
+        if (loadingReasons.has(reason) === on) return;
         if (on && reason === "comments") checkedCommentVideos = 0;
         setLoadingReason(loadingReasons, on, reason, () => {
             const bar = document.getElementById(BAR_ID);
             if (bar) bar.setAttribute("data-loading", loadingReasons.size ? "1" : "0");
-            if (reason === "comments") updateStatus();
+            if (reason === "comments") updateStatus(commentProgressMatchCount);
         });
     }
 
@@ -517,15 +525,17 @@
         lastCommentApplyAt = performance.now();
         if (commentResultsDirty) {
             commentResultsDirty = false;
-            lastFilterKey = null;
-            applyFilter();
+            return refreshResults();
         }
-        updateStatus();
+        updateStatus(commentProgressMatchCount);
     }
 
     function scheduleCommentSearchFilterApply({ force = false, checked, matchesChanged = false }) {
         checkedCommentVideos = checked;
-        commentResultsDirty ||= matchesChanged;
+        if (matchesChanged) {
+            commentResultsDirty = true;
+            commentProgressMatchCount = undefined;
+        }
         if (force) {
             completedCommentSearchEntry = getEntry();
             applyCommentSearchFilter();
@@ -548,28 +558,29 @@
         repository.scheduleCommentSearch();
     }
 
-    function updateStatus() {
+    function updateStatus(matchCount) {
         const bar = document.getElementById(BAR_ID);
         if (!bar) return;
         const status = bar.querySelector(".bcvs-status");
         if (!status) return;
+        const show = (text) => {
+            if (status.textContent !== text) status.textContent = text;
+        };
         const entry = getEntry();
         if (!currentGrid?.isConnected || !entry || (!entry.videos.length && !entry.error && !entry.limitReached)) {
-            status.textContent = "";
-            return;
+            return show("");
         }
         const total = entry.videos.length;
         if (!hasActiveQuery()) {
-            status.textContent =
-                entry.complete && !entry.limitReached && !shouldStartIndexBuild(entry) && total ? `${total}개` : "";
-            return;
+            return show(
+                entry.complete && !entry.limitReached && !shouldStartIndexBuild(entry) && total ? `${total}개` : ""
+            );
         }
-        if (entry.error && !total) {
-            status.textContent = `오류: ${entry.error}`;
-            return;
-        }
+        if (entry.error && !total) return show(`오류: ${entry.error}`);
         const query = normalize(currentQuery);
-        const matches = findMatches(entry, query);
+        const count = matchCount ?? findMatches(entry, query).length;
+        // 댓글 진행률만 바뀔 때는 본문을 다시 검색하지 않는다. 새 페이지와 검색 조건 변경은 항상 다시 센다.
+        commentProgressMatchCount = count;
         // A failed, cut-off or comment-failed lookup must not read like a complete "no more results" answer.
         const notes = [];
         if (entry.loading) notes.push("로딩중");
@@ -592,7 +603,7 @@
         if (!notes.length && entry.complete && (!commentsEnabled || completedCommentSearchEntry === entry)) {
             notes.push("검색 완료");
         }
-        status.textContent = `${matches.length} / ${total}${notes.length ? ` (${notes.join(", ")})` : ""}`;
+        show(`${count} / ${total}${notes.length ? ` (${notes.join(", ")})` : ""}`);
     }
 
     function computePath(root, target) {
@@ -1001,10 +1012,7 @@
             activeCommentTooltipIcon.removeAttribute("data-active");
             activeCommentTooltipIcon.setAttribute("aria-expanded", "false");
         }
-        if (commentTooltip) {
-            commentTooltip.removeAttribute("data-show");
-            commentTooltip.style.visibility = "";
-        }
+        commentTooltip?.removeAttribute("data-show");
         activeCommentTooltipIcon = null;
     }
 
@@ -1015,9 +1023,11 @@
         }, 650);
     }
 
-    function handleCommentTooltipScroll() {
-        if (activeCommentTooltipIcon?.isConnected) positionCommentTooltip(activeCommentTooltipIcon);
-        else hideCommentTooltip();
+    function handleCommentTooltipScroll(event) {
+        if (!activeCommentTooltipIcon) return;
+        if (!activeCommentTooltipIcon.isConnected) return hideCommentTooltip();
+        // 댓글창 자체를 스크롤해도 고정된 창과 아이콘 사이의 거리는 변하지 않는다.
+        if (event.target !== commentTooltip) positionCommentTooltip(activeCommentTooltipIcon);
     }
 
     function handleCommentTooltipResize() {
@@ -1055,7 +1065,7 @@
         const item =
             focused instanceof HTMLAnchorElement && commentTooltip.contains(focused) ? focused.closest("li") : null;
         return {
-            videoNo: activeCommentTooltipIcon.getAttribute(COMMENT_VIDEO_ATTR) || "",
+            videoNo: activeCommentTooltipIcon.__bcvsVideoNo,
             query: activeCommentTooltipIcon.__bcvsCommentQuery || currentQuery,
             scrollTop: commentTooltip.scrollTop,
             iconFocused: focused === activeCommentTooltipIcon,
@@ -1119,14 +1129,6 @@
 
         const margin = 8;
         const gap = 4;
-        const maxWidth = Math.max(160, Math.min(460, window.innerWidth - margin * 2));
-
-        commentTooltip.style.maxWidth = `${maxWidth}px`;
-        commentTooltip.style.left = "0px";
-        commentTooltip.style.top = "0px";
-        commentTooltip.style.visibility = "hidden";
-        commentTooltip.setAttribute("data-show", "1");
-
         const anchorRect = anchor.getBoundingClientRect();
         const tipRect = commentTooltip.getBoundingClientRect();
         const maxLeft = Math.max(margin, window.innerWidth - tipRect.width - margin);
@@ -1138,9 +1140,8 @@
             top = Math.max(margin, window.innerHeight - tipRect.height - margin);
         }
 
-        commentTooltip.style.left = `${Math.round(left)}px`;
-        commentTooltip.style.top = `${Math.round(top)}px`;
-        commentTooltip.style.visibility = "";
+        const position = `translate(${Math.round(left)}px, ${Math.round(top)}px)`;
+        if (commentTooltip.style.transform !== position) commentTooltip.style.transform = position;
     }
 
     function getCommentTooltip() {
@@ -1223,6 +1224,7 @@
         commentTooltipOpenedAt = performance.now();
         anchor.setAttribute("data-active", "1");
         anchor.setAttribute("aria-expanded", "true");
+        tooltip.setAttribute("data-show", "1");
         positionCommentTooltip(anchor);
         if (scrollTop === null) scrollCommentTooltipToHit(tooltip);
         else tooltip.scrollTop = scrollTop;
@@ -1230,21 +1232,22 @@
 
     function restoreCommentTooltipState(state) {
         if (!state) return;
-        if (!state.videoNo || !currentGrid?.isConnected || state.query !== currentQuery) {
+        if (!state.videoNo || !currentGrid?.isConnected || normalize(state.query) !== normalize(currentQuery)) {
             hideCommentTooltip();
             return;
         }
         let icon = null;
-        for (const el of currentGrid.querySelectorAll(`[${COMMENT_ICON_ATTR}="1"]`)) {
-            if (el.getAttribute(COMMENT_VIDEO_ATTR) !== state.videoNo) continue;
-            icon = el;
+        for (const card of currentGrid.children) {
+            const binding = resultBindings.get(card);
+            if (binding?.video.videoNo !== state.videoNo || binding.icon?.parentElement !== card) continue;
+            icon = binding.icon;
             break;
         }
         if (!(icon instanceof HTMLElement)) {
             hideCommentTooltip();
             return;
         }
-        showCommentTooltip(icon, icon.__bcvsReadCommentTexts(), state.query, state.scrollTop);
+        showCommentTooltip(icon, icon.__bcvsReadCommentTexts(), currentQuery, state.scrollTop);
         if (state.focusedLink) {
             const { comment, index, href } = state.focusedLink;
             const item = Array.from(commentTooltip.querySelectorAll("li")).find((row) => row.textContent === comment);
@@ -1336,9 +1339,6 @@
     }
 
     function attachCommentMatch(card, video) {
-        if (!isCommentSearchEnabled()) return;
-        if (!hasCommentMatchNorm(video, normalize(currentQuery))) return;
-
         card.classList.add("bcvs-comment-card");
         const icon = document.createElement("span");
         icon.className = "bcvs-comment-hit";
@@ -1358,15 +1358,22 @@
         icon.__bcvsDuration = video.duration;
         icon.__bcvsReadCommentTexts = () => getCommentMatchTexts(video, currentQuery);
         icon.__bcvsCommentQuery = currentQuery;
+        const isCurrent = () =>
+            currentGrid?.isConnected &&
+            card.parentElement === currentGrid &&
+            icon.parentElement === card &&
+            resultBindings.get(card)?.icon === icon;
         icon.addEventListener("pointerdown", (e) => {
             e.stopPropagation();
         });
         icon.addEventListener("click", (e) => {
+            if (!isCurrent()) return;
             e.preventDefault();
             e.stopPropagation();
             toggleCommentTooltip(icon, icon.__bcvsReadCommentTexts(), currentQuery);
         });
         icon.addEventListener("keydown", (e) => {
+            if (!isCurrent()) return;
             if (e.key === "Enter" || e.key === " ") {
                 e.preventDefault();
                 e.stopPropagation();
@@ -1385,6 +1392,7 @@
             }
         });
         card.appendChild(icon);
+        return icon;
     }
 
     function setOwnTextOrHide(el, text) {
@@ -1426,7 +1434,8 @@
         card.removeAttribute(HIDE_ATTR);
         card.setAttribute(INJECTED_ATTR, "1");
 
-        for (const a of findCardLinks(card)) {
+        const links = findCardLinks(card);
+        for (const a of links) {
             a.setAttribute("href", `/video/${video.videoNo}`);
             if (a.hasAttribute("aria-label")) a.setAttribute("aria-label", video.title);
             if (a.hasAttribute("title")) a.setAttribute("title", video.title);
@@ -1490,34 +1499,44 @@
         removeClonedPlaybackState(card, titleEl);
         applyPlaybackProgress(card, tpl, video);
         replaceTemplateLabels(card, video, video.videoNo === tpl.videoNo);
-        attachCommentMatch(card, video);
+        resultBindings.set(card, { video, links, icon: null });
         return card;
     }
 
-    function clearInjectedCards({ preserveCommentTooltip = false } = {}) {
+    function clearInjectedCards() {
+        loadMoreControl = null;
         if (!currentGrid) return;
-        if (!preserveCommentTooltip) hideCommentTooltip();
+        hideCommentTooltip();
         for (const c of currentGrid.querySelectorAll(`[${INJECTED_ATTR}="1"], [${LOAD_MORE_ATTR}="1"]`)) {
             c.remove();
         }
     }
 
-    function buildLoadMoreControl(remaining) {
+    function buildLoadMoreControl() {
         const wrap = document.createElement("div");
         wrap.setAttribute(LOAD_MORE_ATTR, "1");
 
         const button = document.createElement("button");
         button.type = "button";
-        button.textContent = `더 보기 (${remaining}개 남음)`;
         button.addEventListener("click", () => {
+            if (
+                loadMoreControl?.button !== button ||
+                button.parentElement !== wrap ||
+                wrap.parentElement !== currentGrid
+            )
+                return;
+            const firstNew = visibleMatchLimit;
+            const focused = document.activeElement === button;
             visibleMatchLimit += getRenderBatchSize();
-            lastFilterKey = null;
-            applyFilter();
-            updateStatus();
+            refreshResults();
+            if (focused) {
+                const card = currentGrid.querySelectorAll(`[${INJECTED_ATTR}="1"]`)[firstNew];
+                resultBindings.get(card)?.links[0]?.focus();
+            }
         });
 
         wrap.appendChild(button);
-        return wrap;
+        return { wrap, button };
     }
 
     function findPagination() {
@@ -1597,7 +1616,6 @@
                 if (child instanceof HTMLElement) child.removeAttribute(HIDE_ATTR);
             }
             setPaginationHidden(false);
-            lastFilterKey = "off";
             return;
         }
 
@@ -1613,53 +1631,111 @@
         const matches = findMatches(entry, normalizedQuery);
         const renderedMatches = matches.slice(0, visibleMatchLimit);
         const remainingMatches = Math.max(0, matches.length - renderedMatches.length);
-        const stateKey = !entry || entry.videos.length === 0 ? "loading" : entry.complete ? "done" : "partial";
-        const expected = matches
-            .map((v) => {
-                const commentCount = Array.isArray(v.commentTexts) ? v.commentTexts.length : 0;
-                const commentHit = isCommentSearchEnabled() && hasCommentMatchNorm(v, normalizedQuery) ? "c" : "t";
-                return `${v.videoNo}:${commentHit}:${v.commentFetched ? 1 : 0}:${commentCount}`;
-            })
-            .join(",");
-        const key = `on|${stateKey}|${visibleMatchLimit}|${expected}`;
+        syncResults(renderedMatches, remainingMatches, normalizedQuery);
+        return matches.length;
+    }
 
-        const existingInjected = currentGrid.querySelectorAll(`[${INJECTED_ATTR}="1"]`);
-        if (key === lastFilterKey && existingInjected.length === renderedMatches.length) {
-            for (const child of currentGrid.children) {
-                if (!(child instanceof HTMLElement)) continue;
-                if (child.getAttribute(INJECTED_ATTR) === "1") continue;
-                if (child.getAttribute(LOAD_MORE_ATTR) === "1") continue;
-                child.setAttribute(HIDE_ATTR, "1");
-            }
+    function retainResultCards(videos) {
+        // 한 인덱스의 영상 객체는 정렬 순서대로 추가된다. 새 조회의 같은 번호는
+        // 제목·썸네일 등이 다를 수 있어 이전 객체의 카드를 재사용하지 않는다.
+        const wanted = new Set(videos);
+        const retained = new Map();
+        for (const child of Array.from(currentGrid.children)) {
+            if (child === loadMoreControl?.wrap) continue;
+            if (child.getAttribute(INJECTED_ATTR) === "1") {
+                const binding = resultBindings.get(child);
+                if (
+                    binding &&
+                    wanted.has(binding.video) &&
+                    binding.links.every(
+                        (link) =>
+                            child.contains(link) &&
+                            getVideoNoFromHref(link.getAttribute("href")) === binding.video.videoNo
+                    )
+                ) {
+                    retained.set(binding.video, child);
+                } else child.remove();
+            } else if (child.getAttribute(LOAD_MORE_ATTR) === "1") child.remove();
+            else if (child.getAttribute(HIDE_ATTR) !== "1") child.setAttribute(HIDE_ATTR, "1");
+        }
+        return retained;
+    }
+
+    function syncResultComment(card, query) {
+        const binding = resultBindings.get(card);
+        const { video, icon } = binding;
+        const hit = isCommentSearchEnabled() && hasCommentMatchNorm(video, query);
+        if (!icon && !hit) return false;
+        if (hit && icon?.parentElement === card && binding.comments === video.commentTexts) {
+            // 본문은 열 때 현재 검색어로 고른다. 같은 영상의 표시와 키보드 초점은 유지한다.
+            icon.__bcvsCommentQuery = currentQuery;
+            return false;
+        }
+
+        // 복제본에는 클릭·키보드 처리가 없으므로 원래 아이콘이 교체된 카드만 정리한다.
+        if (icon && icon.parentElement !== card) {
+            card.querySelectorAll(`[${COMMENT_ICON_ATTR}="1"]`).forEach((copy) => copy.remove());
+        }
+        icon?.remove();
+        card.classList.remove("bcvs-comment-card");
+        binding.icon = hit ? attachCommentMatch(card, video) : null;
+        binding.comments = hit ? video.commentTexts : null;
+        return true;
+    }
+
+    function syncLoadMore(remaining, cursor) {
+        if (!remaining) {
+            loadMoreControl?.wrap.remove();
+            loadMoreControl = null;
             return;
         }
-        lastFilterKey = key;
+        // cloneNode로 복제한 버튼에는 클릭 처리가 없다. 실제로 연결한 버튼만 재사용한다.
+        if (!loadMoreControl || loadMoreControl.wrap.firstElementChild !== loadMoreControl.button) {
+            if (loadMoreControl?.wrap === cursor) cursor = cursor.nextElementSibling;
+            loadMoreControl?.wrap.remove();
+            loadMoreControl = buildLoadMoreControl();
+        }
+        const { wrap, button } = loadMoreControl;
+        const label = `더 보기 (${remaining}개 남음)`;
+        if (button.textContent !== label) button.textContent = label;
+        if (wrap !== cursor) currentGrid.insertBefore(wrap, cursor);
+    }
 
+    function syncResults(videos, remaining, query) {
         const openCommentTooltipState = getOpenCommentTooltipState();
-        clearInjectedCards({ preserveCommentTooltip: Boolean(openCommentTooltipState) });
-
-        for (const child of currentGrid.children) {
-            if (!(child instanceof HTMLElement)) continue;
-            child.setAttribute(HIDE_ATTR, "1");
-        }
-
-        if (!matches.length) {
-            hideCommentTooltip();
-            return;
-        }
-
+        const retained = retainResultCards(videos);
+        // 그대로 있는 결과를 다시 삽입하면 링크의 키보드 초점이 사라진다.
+        // 원본 카드가 결과 사이에 추가되어도 숨겨진 원본은 순서 비교에서 제외한다.
+        let cursor = retained.values().next().value || currentGrid.firstElementChild;
         const fragment = document.createDocumentFragment();
-        for (const video of renderedMatches) {
-            const card = buildInjectedCard(video);
-            if (card) fragment.appendChild(card);
+        let changed = false;
+        let hasCommentIcons = false;
+        for (const video of videos) {
+            const card = retained.get(video) || buildInjectedCard(video);
+            if (!card) continue;
+            if (syncResultComment(card, query)) changed = true;
+            if (resultBindings.get(card).icon) hasCommentIcons = true;
+            if (card === cursor) {
+                if (fragment.childElementCount) currentGrid.insertBefore(fragment, cursor);
+                cursor = card.nextElementSibling;
+                while (cursor?.getAttribute(HIDE_ATTR) === "1") cursor = cursor.nextElementSibling;
+            } else {
+                fragment.appendChild(card);
+                changed = true;
+            }
         }
-        if (remainingMatches > 0) {
-            fragment.appendChild(buildLoadMoreControl(remainingMatches));
+        if (fragment.childElementCount) currentGrid.insertBefore(fragment, cursor);
+        syncLoadMore(remaining, cursor);
+        if (openCommentTooltipState && !activeCommentTooltipIcon?.isConnected) {
+            restoreCommentTooltipState(openCommentTooltipState);
         }
-        currentGrid.insertBefore(fragment, currentGrid.firstChild);
-        restoreCommentTooltipState(openCommentTooltipState);
+        if (!changed || !hasCommentIcons) return;
         requestAnimationFrame(alignCommentIconsToTagRows);
         window.setTimeout(alignCommentIconsToTagRows, 120);
+    }
+
+    function ownsSearchBar(bar) {
+        return searchControl?.bar === bar && bar.contains(searchControl.input) && bar.contains(searchControl.clearBtn);
     }
 
     function buildBar() {
@@ -1686,14 +1762,15 @@
 
         const input = bar.querySelector("input");
         const clearBtn = bar.querySelector(".bcvs-clear");
+        searchControl = { bar, input, clearBtn };
 
         const setQuery = (val) => {
+            if (!bar.isConnected || !ownsSearchBar(bar)) return;
             const prevNorm = normalize(currentQuery);
             const nextNorm = normalize(val);
             if (prevNorm !== nextNorm) {
                 hideCommentTooltip();
                 visibleMatchLimit = getRenderBatchSize();
-                lastFilterKey = null;
             }
             currentQuery = val;
             bar.setAttribute("data-has-query", val ? "1" : "0");
@@ -1706,8 +1783,7 @@
                 }
                 scheduleCommentSearch();
             }
-            applyFilter();
-            updateStatus();
+            refreshResults();
         };
 
         input.addEventListener("input", () => setQuery(input.value));
@@ -1832,7 +1908,6 @@
         }
         currentGrid = null;
         cardTemplate = null;
-        lastFilterKey = null;
     }
 
     function syncVideoSelection(channelId) {
@@ -1874,8 +1949,13 @@
         let bar = document.getElementById(BAR_ID);
         // 등록된 영상이 없는 탭에서는 이전 결과 수와 원본의 빈 상태를 함께 표시하지 않는다.
         if (!grid) {
+            searchControl = null;
             bar?.remove();
             return;
+        }
+        if (bar && !ownsSearchBar(bar)) {
+            bar.remove();
+            bar = null;
         }
         currentGrid = grid;
         grid.setAttribute(GRID_MARK_ATTR, "1");
@@ -1911,15 +1991,13 @@
             if (shouldStartIndexBuild(getEntry())) buildIndex(channelId);
             scheduleCommentSearch();
         }
-        if (restart || gridChanged || currentQuery) {
-            applyFilter();
-            updateStatus();
-        }
+        if (restart || gridChanged || currentQuery) refreshResults();
     }
 
     function removeBar() {
         releaseGrid();
         removeCommentTooltip();
+        searchControl = null;
         const bar = document.getElementById(BAR_ID);
         if (bar) bar.remove();
         document.querySelectorAll(`[${INJECTED_ATTR}="1"]`).forEach((el) => el.remove());
@@ -1957,6 +2035,19 @@
     }
 
     function isOurMutation(m) {
+        if (loadMoreControl) {
+            const { wrap, button } = loadMoreControl;
+            if (m.target === wrap && wrap.firstElementChild !== button) return false;
+            if (m.target === currentGrid && wrap.parentElement !== currentGrid) return false;
+        }
+        if (
+            searchControl &&
+            m.removedNodes?.length &&
+            (!searchControl.bar.isConnected || !ownsSearchBar(searchControl.bar))
+        )
+            return false;
+        const binding = resultBindings.get(m.target);
+        if (binding?.icon && binding.icon.parentElement !== m.target) return false;
         if (isOurNode(m.target)) return true;
         const added = m.addedNodes || [];
         const removed = m.removedNodes || [];
@@ -1973,6 +2064,8 @@
             return false;
         }
         for (const n of added) {
+            if (m.target === currentGrid && n.getAttribute?.(INJECTED_ATTR) === "1" && !resultBindings.has(n))
+                return false;
             if (!isIgnorableMutationNode(n)) return false;
         }
         for (const n of removed) {
@@ -2027,10 +2120,22 @@
                 if (currentChannelId && (urlChanged || mutations.some(isVideoTabChange)))
                     syncVideoSelection(currentChannelId);
             },
-            shouldIgnoreMutations: (mutations) =>
-                !urlChanged &&
-                (!isVideosTab() ||
-                    mutations.every((m) => (m.type === "attributes" ? !isVideoTabChange(m) : isOurMutation(m)))),
+            shouldIgnoreMutations(mutations) {
+                if (urlChanged) return false;
+                if (!isVideosTab()) return true;
+                const sidebar = document.getElementById("sidebar");
+                const separateSidebar =
+                    sidebar &&
+                    currentGrid?.isConnected &&
+                    document.getElementById(BAR_ID) &&
+                    !sidebar.contains(currentGrid) &&
+                    !currentGrid.contains(sidebar);
+                return mutations.every((m) =>
+                    m.type === "attributes"
+                        ? !isVideoTabChange(m)
+                        : (separateSidebar && sidebar.contains(m.target)) || isOurMutation(m)
+                );
+            },
             shouldSchedule: () => {
                 if (!isFeatureEnabled() || !isVideosTab()) {
                     if (urlChanged) removeBarIfMounted();
@@ -2103,7 +2208,6 @@
         const videoPageLimitChanged = previousOptions.videoSearchMaxPages !== options.videoSearchMaxPages;
         if (videoPageLimitChanged) {
             repository.clearIndex();
-            lastFilterKey = null;
         }
 
         const commentBatchSizeChanged =
@@ -2115,7 +2219,6 @@
         if (commentLimitsChanged) {
             cancelCommentSearch();
             repository.resetComments();
-            lastFilterKey = null;
         }
 
         if (!isFeatureEnabled()) {
@@ -2136,13 +2239,11 @@
 
         if (previousOptions.videoSearchRenderBatchSize !== options.videoSearchRenderBatchSize) {
             visibleMatchLimit = getRenderBatchSize();
-            lastFilterKey = null;
         }
 
         if (wasCommentEnabled && !isCommentSearchEnabled()) {
             cancelCommentSearch();
             removeCommentSurfaces();
-            lastFilterKey = null;
         }
 
         if (

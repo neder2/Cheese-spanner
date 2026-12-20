@@ -1,3 +1,4 @@
+const { dataSource } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -26,7 +27,7 @@ function loadModules(globals = {}) {
         clearTimeout,
         ...globals,
     });
-    vm.runInContext(read("shared/data.js"), context);
+    vm.runInContext(dataSource(), context);
     // The page provides this utility through content.js before the repository is created.
     context.CheeseSpanner.utils.sleep = (ms) => new Promise((resolve) => context.setTimeout(resolve, ms));
     for (const file of ["features/videoSearch/model.js", "features/videoSearch/repository.js"]) {
@@ -1630,6 +1631,143 @@ test("R2-123: a result card without its own thumbnail, duration or date keeps no
     assert.equal(known.querySelector(".date").textContent, "25.01.02");
 });
 
+for (const capacity of [5, 30]) {
+    test(`index progress preserves focused results and updates remaining count with ${capacity} first-page hits`, async () => {
+        const chrome = createFakeChrome({ sync: { videoSearchCommentEnabled: false, videoSearchRenderBatchSize: 10 } });
+        const dom = createVideoSearchPage(chrome);
+        const { document } = dom.window;
+        let resolveNext;
+        const next = new Promise((resolve) => {
+            resolveNext = resolve;
+        });
+        dom.window.fetch = async (url) => {
+            const page = Number(pageOf(url));
+            if (page) await next;
+            const data = page
+                ? makeVideos(30, 30, capacity === 5 ? "다른 제목" : "일치")
+                : [...makeVideos(capacity, 0, "일치"), ...makeVideos(30 - capacity, capacity, "다른 제목")];
+            return jsonResponse({ content: { page, totalPages: 2, data } });
+        };
+        await loadPage(dom);
+        // Let the first progress notification pass the view's throttle without waiting on a timer.
+        const now = dom.window.performance.now.bind(dom.window.performance);
+        dom.window.performance.now = () => now() + 1000;
+        typeQuery(dom, "일치");
+        const first = () => document.querySelector('#grid [data-bcvs-injected] a[href="/video/1000"]');
+        await waitForCondition(first);
+        const link = first();
+        link.focus();
+        const more = document.querySelector("[data-bcvs-load-more] button");
+        resolveNext();
+        await waitForCondition(() => getStatus(dom).textContent.includes("검색 완료"));
+        assert.equal(first(), link);
+        assert.equal(document.activeElement, link);
+        if (capacity === 5) {
+            assert.equal(document.querySelectorAll("[data-bcvs-injected]").length, 5);
+            assert.equal(document.querySelector("[data-bcvs-load-more]"), null);
+        } else {
+            assert.equal(document.querySelector("[data-bcvs-load-more] button"), more);
+            assert.match(more.textContent, /50개/);
+            more.focus();
+            more.click();
+            assert.equal(document.activeElement.getAttribute("href"), "/video/1010");
+            assert.equal(first(), link);
+            assert.equal(document.querySelectorAll("[data-bcvs-injected]").length, 20);
+            assert.match(document.querySelector("[data-bcvs-load-more] button").textContent, /40개/);
+        }
+    });
+}
+
+test("new native items and a replaced result link do not detach the other focused match", async () => {
+    const chrome = createFakeChrome({ sync: { videoSearchCommentEnabled: false } });
+    const dom = createVideoSearchPage(chrome);
+    const { document } = dom.window;
+    dom.window.fetch = async () => jsonResponse({ content: { last: true, data: makeVideos(4, 0, "일치") } });
+    await loadPage(dom);
+    typeQuery(dom, "일치");
+    const links = () => [...document.querySelectorAll("#grid [data-bcvs-injected] a")];
+    await waitForCondition(() => links().length === 4);
+    const [first, second, third] = links();
+    third.focus();
+    second.href = "/video/7777";
+    const grid = document.getElementById("grid");
+    const native = grid.querySelector("article:not([data-bcvs-injected])");
+    grid.prepend(native);
+    grid.insertBefore(native.cloneNode(true), third.closest("article"));
+    await waitForCondition(() => !second.isConnected);
+    assert.deepEqual(
+        links().map((a) => a.getAttribute("href")),
+        ["/video/1000", "/video/1001", "/video/1002", "/video/1003"]
+    );
+    assert.equal(links()[0], first);
+    assert.equal(links()[2], third);
+    assert.equal(document.activeElement, third);
+});
+
+test("a replaced load-more button works after the visible query changes and only the current control can expand", async () => {
+    const chrome = createFakeChrome({ sync: { videoSearchCommentEnabled: false, videoSearchRenderBatchSize: 10 } });
+    const dom = createVideoSearchPage(chrome);
+    const { document } = dom.window;
+    const data = [...makeVideos(20, 0, "영상 일치"), ...makeVideos(10, 20, "영상 나머지")];
+    dom.window.fetch = async () => jsonResponse({ content: { last: true, data } });
+    await loadPage(dom);
+    typeQuery(dom, "영상");
+    const more = () => document.querySelector("[data-bcvs-load-more] button");
+    const count = () => document.querySelectorAll("#grid [data-bcvs-injected]").length;
+    await waitForCondition(() => more()?.textContent.includes("20개"));
+    const old = more();
+    old.replaceWith(old.cloneNode(true));
+    typeQuery(dom, "일치");
+    assert.match(more().textContent, /10개/);
+    old.click();
+    assert.equal(count(), 10, "a detached button must not expand its former results");
+    more().focus();
+    more().click();
+    assert.equal(count(), 20);
+    assert.equal(more(), null);
+    assert.equal(document.activeElement.getAttribute("href"), "/video/1010");
+});
+
+test("only one title search runs per input and an independent sidebar does not scan or announce results", async () => {
+    const chrome = createFakeChrome({ sync: { videoSearchCommentEnabled: false } });
+    const dom = createVideoSearchPage(chrome);
+    const { document, Array: PageArray } = dom.window;
+    addVideoTabs(dom)("");
+    const sidebar = document.createElement("aside");
+    sidebar.id = "sidebar";
+    document.body.prepend(sidebar);
+    dom.window.fetch = async () => jsonResponse({ content: { last: true, data: makeVideos(20, 0, "영상 일치") } });
+    await loadPage(dom);
+    typeQuery(dom, "영상");
+    await waitForCondition(() => getStatus(dom).textContent.includes("검색 완료"));
+    const nativeFilter = PageArray.prototype.filter;
+    let searches = 0;
+    PageArray.prototype.filter = function (...args) {
+        if (this.length === 20 && this[0]?.titleNorm) searches++;
+        return nativeFilter.apply(this, args);
+    };
+    typeQuery(dom, "일치");
+    assert.equal(searches, 1, "status and results use the same matches");
+    const status = getStatus(dom);
+    const text = status.firstChild;
+    const first = document.querySelector("#grid [data-bcvs-injected] a");
+    first.focus();
+    sidebar.append(document.createElement("button"));
+    // One throttled mount period and a frame must pass without resubmitting the unchanged search.
+    await new Promise((resolve) => setTimeout(resolve, 280));
+    assert.equal(searches, 1);
+    assert.equal(status.firstChild, text, "no repeat aria-live announcement");
+    assert.equal(document.activeElement, first);
+    sidebar.replaceChildren(document.createElement("a"));
+    const copy = document.querySelector("#grid article:not([data-bcvs-injected])").cloneNode(true);
+    copy.removeAttribute("data-bcvs-hide");
+    document.getElementById("grid").append(copy);
+    await waitForCondition(() => copy.hasAttribute("data-bcvs-hide"));
+    assert.ok(searches > 1, "a mixed batch still refreshes the native grid");
+    assert.equal(status.firstChild, text);
+    PageArray.prototype.filter = nativeFilter;
+});
+
 function limitedIndexFetch(dom, pages) {
     dom.window.fetch = async (url) => {
         const page = pageOf(url);
@@ -1739,6 +1877,135 @@ test("video comment search retries malformed pages and follows a short page's ex
     assert.deepEqual(Array.from(root.videoSearchModel.getCommentMatchTexts(video, "바늘")), ["바늘"]);
 });
 
+test("a copied search input, clear control or host stays usable and detached inputs cannot change the results", async () => {
+    const chrome = createFakeChrome({ sync: { videoSearchCommentEnabled: false } });
+    const dom = createVideoSearchPage(chrome);
+    const { document, Event } = dom.window;
+    const data = [...makeVideos(2, 0, "전체 일치"), ...makeVideos(1, 2, "전체 기타")];
+    let requests = 0;
+    dom.window.fetch = async () => {
+        requests++;
+        return jsonResponse({ content: { last: true, data } });
+    };
+    await loadPage(dom);
+    const bar = "#cheese-spanner-video-search-bar";
+    const count = () => document.querySelectorAll("#grid [data-bcvs-injected]").length;
+    for (const selector of [bar + " input", bar + " .bcvs-clear", bar, "#wrap"]) {
+        typeQuery(dom, "전체");
+        await waitForCondition(() => count() === 3);
+        const oldInput = getInput(dom);
+        const target = document.querySelector(selector);
+        const copy = target.cloneNode(true);
+        target.replaceWith(copy);
+        const copiedInput = getInput(dom);
+        await waitForCondition(() => getInput(dom) && getInput(dom) !== copiedInput);
+        assert.equal(getInput(dom).value, "전체");
+        assert.equal(document.querySelectorAll(bar).length, 1);
+        typeQuery(dom, "일치");
+        assert.equal(count(), 2);
+        oldInput.value = "없음";
+        oldInput.dispatchEvent(new Event("input", { bubbles: true }));
+        assert.equal(count(), 2);
+        document.querySelector(bar + " .bcvs-clear").click();
+        assert.equal(count(), 0);
+        assert.equal(getInput(dom).value, "");
+        assert.equal(document.activeElement, getInput(dom));
+    }
+    assert.equal(requests, 1);
+});
+
+test("a cached comment query scans bodies once and still updates counts for changed terms and new replies", async () => {
+    const chrome = createFakeChrome({ sync: { videoSearchCommentDelayMs: 0, videoSearchMaxPages: 1 } });
+    const dom = createVideoSearchPage(chrome);
+    const { document, Array: PageArray } = dom.window;
+    const data = [100, 101, 102, 103].map((videoNo) => ({ videoNo, videoTitle: "제목 " + videoNo }));
+    let requests = 0;
+    dom.window.fetch = async (url) => {
+        requests++;
+        if (String(url).includes("/videos?")) return jsonResponse({ content: { data, last: true } });
+        const content = String(url).includes("/id/101/") ? "처음 공통" : "다음 공통";
+        return jsonResponse({ content: { comments: { data: [{ comment: { content } }] } } });
+    };
+    await loadPage(dom);
+    const done = () => getStatus(dom).textContent.includes("검색 완료");
+    typeQuery(dom, "처음");
+    await waitForCondition(done);
+    assert.equal(getStatus(dom).textContent, "1 / 4 (검색 완료)");
+    const original = PageArray.prototype.filter;
+    let searches = 0;
+    PageArray.prototype.filter = function (...args) {
+        if (this.length === 4 && this[0]?.titleNorm) searches++;
+        return original.apply(this, args);
+    };
+    for (const [query, count] of [
+        ["다음", 3],
+        ["일치없음", 0],
+        ["공통", 4],
+    ]) {
+        searches = 0;
+        typeQuery(dom, query);
+        await waitForCondition(done);
+        assert.equal(getStatus(dom).textContent, count + " / 4 (검색 완료)");
+        assert.equal(document.querySelectorAll("#grid [data-bcvs-injected]").length, count);
+        assert.equal(searches, 1, "only the query or changing hits should scan comments");
+    }
+    PageArray.prototype.filter = original;
+    assert.equal(requests, 5);
+});
+
+test("copied result cards and comment icons regain one working toggle and preserve the open timestamp", async () => {
+    const chrome = createFakeChrome({ sync: { videoSearchCommentDelayMs: 0, videoSearchMaxPages: 1 } });
+    const dom = createVideoSearchPage(chrome);
+    const { document, KeyboardEvent } = dom.window;
+    let requests = 0;
+    dom.window.fetch = async (url) => {
+        requests++;
+        if (String(url).includes("/videos?")) {
+            const data = [100, 101].map((videoNo) => ({ videoNo, videoTitle: "영상 " + videoNo, duration: 600 }));
+            return jsonResponse({ content: { data, last: true } });
+        }
+        const video = String(url).includes("/id/100/") ? 100 : 101;
+        const data = [{ comment: { content: "01:23 장면 " + video } }];
+        return jsonResponse({ content: { comments: { data } } });
+    };
+    await loadPage(dom);
+    typeQuery(dom, "장면");
+    const icons = () => document.querySelectorAll("#grid [data-bcvs-comment-icon]");
+    const open = () => icons()[0].dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    const close = () =>
+        document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await waitForCondition(() => icons().length === 2 && getStatus(dom).textContent.includes("검색 완료"));
+    const other = icons()[1];
+    open();
+    const href = "/video/100?currentTime=83";
+    assert.equal(document.activeElement.getAttribute("href"), href);
+    const original = icons()[0];
+    original.replaceWith(original.cloneNode(true));
+    typeQuery(dom, "장면 ");
+    assert.equal(icons().length, 2);
+    assert.equal(document.activeElement.getAttribute("href"), href);
+    close();
+    assert.equal(document.activeElement, icons()[0]);
+    original.click();
+    assert.equal(document.querySelector("[data-bcvs-comment-tooltip]").hasAttribute("data-show"), false);
+
+    for (const selector of ["[data-bcvs-comment-icon]", "[data-bcvs-injected]"]) {
+        const el = document.querySelector(selector);
+        const copy = el.cloneNode(true);
+        el.replaceWith(copy);
+        await waitForCondition(() => !copy.isConnected && icons().length === 2);
+        assert.equal(icons()[1], other);
+        open();
+        assert.equal(document.activeElement.getAttribute("href"), href);
+        close();
+    }
+    typeQuery(dom, "장면 100");
+    assert.equal(icons().length, 1);
+    open();
+    assert.equal(document.activeElement.getAttribute("href"), href);
+    assert.equal(requests, 3);
+});
+
 test("comment matches open all cached bodies with ordinary links to in-range timestamps", async () => {
     const chrome = createFakeChrome({ sync: { videoSearchCommentDelayMs: 0, videoSearchMaxPages: 1 } });
     const dom = createVideoSearchPage(chrome);
@@ -1780,6 +2047,51 @@ test("comment matches open all cached bodies with ordinary links to in-range tim
     icon.click();
     typeQuery(dom, "없음");
     assert.equal(tip.hasAttribute("data-show"), false);
+});
+
+test("scrolling inside the comment panel skips geometry while a page scroll keeps it by the icon", async () => {
+    const chrome = createFakeChrome({ sync: { videoSearchCommentDelayMs: 0, videoSearchMaxPages: 1 } });
+    const dom = createVideoSearchPage(chrome);
+    const { document, Event, MutationObserver } = dom.window;
+    dom.window.fetch = async (url) => {
+        if (String(url).includes("/videos?"))
+            return jsonResponse({
+                content: { data: [{ videoNo: 100, videoTitle: "방송", duration: 600 }], last: true },
+            });
+        return jsonResponse({ content: { comments: { data: [{ comment: { content: "01:23 장면" } }] } } });
+    };
+    await loadPage(dom);
+    typeQuery(dom, "장면");
+    await waitForCondition(() => getStatus(dom).textContent.includes("검색 완료"));
+    const icon = document.querySelector("[data-bcvs-comment-icon]");
+    let top = 360;
+    let reads = 0;
+    icon.getBoundingClientRect = () => {
+        reads++;
+        return { top, bottom: top + 20, right: 510 };
+    };
+    icon.click();
+    const tip = document.querySelector("[data-bcvs-comment-tooltip]");
+    tip.getBoundingClientRect = () => {
+        reads++;
+        return { width: 200, height: 120 };
+    };
+    const changes = new MutationObserver(() => {});
+    changes.observe(tip, { attributes: true });
+    reads = 0;
+    tip.dispatchEvent(new Event("scroll"));
+    assert.equal(reads, 0);
+    assert.equal(changes.takeRecords().length, 0);
+    document.dispatchEvent(new Event("scroll"));
+    assert.equal(tip.style.transform, "translate(310px, 236px)");
+    assert.equal(changes.takeRecords().length, 1);
+    document.dispatchEvent(new Event("scroll"));
+    assert.equal(changes.takeRecords().length, 0, "the same position does not write styles");
+    top = 100;
+    document.dispatchEvent(new Event("scroll"));
+    assert.equal(tip.style.transform, "translate(310px, 124px)");
+    assert.equal(tip.getAttribute("data-show"), "1");
+    changes.disconnect();
 });
 
 test("later comment batches show progress and preserve keyboard focus on the same timestamp occurrence", async () => {

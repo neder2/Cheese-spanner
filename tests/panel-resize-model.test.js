@@ -7,6 +7,7 @@ const vm = require("node:vm");
 function setup() {
     const existing = { utils: { sentinel: true } };
     const context = vm.createContext({ CheeseSpanner: existing });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "../shared/legacyIdentifiers.js"), "utf8"), context);
     vm.runInContext(fs.readFileSync(path.join(__dirname, "../features/panelResizeModel.js"), "utf8"), context);
     assert.equal(context.CheeseSpanner, existing);
     assert.equal(existing.utils.sentinel, true);

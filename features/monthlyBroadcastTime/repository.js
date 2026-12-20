@@ -1,8 +1,17 @@
 /** Owns shared page/detail requests and bounded caches; callers own query cancellation. */
 (() => {
     const root = (globalThis.CheeseSpanner = globalThis.CheeseSpanner || {});
-    function createRepository({ fetchJson }) {
-        const { touchMapEntry, pickArray, isLastPage } = root.utils;
+    function createRepository({ fetchJson, channelPages }) {
+        const {
+            touchMapEntry,
+            pickArray,
+            isLastPage,
+            createAbortError,
+            fetchCachedRequest,
+            fetchChannelVideoPage,
+            isReusableCacheEntry,
+            CHANNEL_VIDEO_PAGE_SIZE: PAGE_SIZE,
+        } = root.utils;
         const {
             extractVideos,
             mergeVideoDetail,
@@ -15,10 +24,8 @@
             finalizeMonthInfo,
             pageIsOlderThan,
         } = root.monthlyBroadcastModel;
-        const API_BASE = "https://api.chzzk.naver.com/service/v1/channels";
-        const PAGE_SIZE = 30;
-        const REFRESH_MS = 10 * 60 * 1000;
         const VIDEO_DETAIL_API_BASE = "https://api.chzzk.naver.com/service/v2/videos";
+        const REFRESH_MS = 10 * 60 * 1000;
         const DETAIL_FETCH_CONCURRENCY = 5;
         const FETCH_TIMEOUT_MS = 15000;
         const MAX_PAGE_CACHE_CHANNELS = 8;
@@ -29,21 +36,11 @@
         const videoDetailCache = new Map();
         function getChannelPageCache(channelId, page) {
             let cache = channelVideoPageCache.get(channelId);
-            if (!cache || (page === 0 && !isReusableCacheEntry(cache.get(0)))) {
-                cache = new Map();
+            if (!cache || (page === 0 && !isReusableCacheEntry(cache.pages.get(0), REFRESH_MS))) {
+                cache = { pages: new Map(), shared: page === 0 ? channelPages?.open(channelId, "monthly") : null };
             }
             touchMapEntry(channelVideoPageCache, channelId, cache, MAX_PAGE_CACHE_CHANNELS);
             return cache;
-        }
-
-        function createAbortError() {
-            try {
-                return new DOMException("Aborted", "AbortError");
-            } catch (_) {
-                const error = new Error("Aborted");
-                error.name = "AbortError";
-                return error;
-            }
         }
 
         function waitWithAbort(ms, signal) {
@@ -71,92 +68,23 @@
             await waitWithAbort(PAGE_FETCH_DELAY_MS, signal);
         }
 
-        async function fetchVideoPage(channelId, page, { signal } = {}) {
-            await waitBeforeVideoPage(page, signal);
-            const params = new URLSearchParams({
-                sortType: "LATEST",
-                pagingType: "PAGE",
-                page: String(page),
-                size: String(PAGE_SIZE),
-            });
-            const url = `${API_BASE}/${encodeURIComponent(channelId)}/videos?${params.toString()}`;
-            const json = await fetchJson(url, {
-                headers: { Accept: "application/json" },
-                signal,
-                timeoutMs: FETCH_TIMEOUT_MS,
-            });
-            if ((json?.code !== undefined && json.code !== 200) || !pickArray(json?.content ?? json)) {
-                throw new Error("방송 목록을 읽지 못했어요.");
-            }
-            return json;
-        }
-
         // Offset pages shift when a replay is added, so every walk starts at page 0 and later pages are
         // reused only from the same page-0 generation; per-page TTLs would otherwise mix list snapshots.
         function fetchVideoPageCached(channelId, page, { signal, cache = getChannelPageCache(channelId, page) } = {}) {
             return fetchCachedRequest(
-                cache,
+                cache.pages,
                 page,
-                (requestSignal) => fetchVideoPage(channelId, page, { signal: requestSignal }),
-                {
-                    signal,
-                    maxEntries: MAX_PAGES_PER_CHANNEL_CACHE,
-                }
+                (requestSignal) =>
+                    fetchChannelVideoPage(channelId, page, {
+                        request: fetchJson,
+                        signal: requestSignal,
+                        shared: cache.shared,
+                        // 통계와 달력이 같은 페이지에 합류한 시점부터 각각 시간을 센다.
+                        timeoutMs: null,
+                        beforeFetch: waitBeforeVideoPage,
+                    }),
+                { signal, maxEntries: MAX_PAGES_PER_CHANNEL_CACHE, ttlMs: REFRESH_MS, timeoutMs: FETCH_TIMEOUT_MS }
             );
-        }
-
-        function isReusableCacheEntry(entry) {
-            return Boolean(
-                entry &&
-                !entry.controller.signal.aborted &&
-                !(entry.settled && Date.now() - entry.fetchedAt >= REFRESH_MS)
-            );
-        }
-
-        function fetchCachedRequest(cache, key, request, { signal, maxEntries }) {
-            if (signal?.aborted) return Promise.reject(createAbortError());
-            let entry = cache.get(key);
-            if (!isReusableCacheEntry(entry)) {
-                entry = { controller: new AbortController(), consumers: 0, settled: false, fetchedAt: 0 };
-                const pending = entry;
-                pending.promise = Promise.resolve()
-                    .then(() => {
-                        if (pending.controller.signal.aborted) throw createAbortError();
-                        return request(pending.controller.signal);
-                    })
-                    .then((value) => {
-                        pending.settled = true;
-                        pending.fetchedAt = Date.now();
-                        return value;
-                    })
-                    .catch((error) => {
-                        pending.settled = true;
-                        if (cache.get(key) === pending) cache.delete(key);
-                        throw error;
-                    });
-            }
-            touchMapEntry(cache, key, entry, maxEntries);
-            entry.consumers++;
-            return new Promise((resolve, reject) => {
-                let finished = false;
-                const finish = (callback, value) => {
-                    if (finished) return;
-                    finished = true;
-                    signal?.removeEventListener("abort", abort);
-                    entry.consumers--;
-                    if (!entry.settled && entry.consumers === 0) {
-                        if (cache.get(key) === entry) cache.delete(key);
-                        entry.controller.abort();
-                    }
-                    callback(value);
-                };
-                const abort = () => finish(reject, createAbortError());
-                signal?.addEventListener("abort", abort, { once: true });
-                entry.promise.then(
-                    (value) => finish(resolve, value),
-                    (error) => finish(reject, error)
-                );
-            });
         }
 
         async function fetchVideoDetail(videoNo, { signal } = {}) {
@@ -167,14 +95,14 @@
                     fetchJson(`${VIDEO_DETAIL_API_BASE}/${encodeURIComponent(videoNo)}`, {
                         headers: { Accept: "application/json" },
                         signal: requestSignal,
-                        timeoutMs: FETCH_TIMEOUT_MS,
+                        timeoutMs: null,
                     }).then((json) => {
                         if ((json?.code !== undefined && json.code !== 200) || !json?.content) {
                             throw new Error("다시보기 상세를 읽지 못했어요.");
                         }
                         return json.content;
                     }),
-                { signal, maxEntries: MAX_VIDEO_DETAIL_CACHE_ENTRIES }
+                { signal, maxEntries: MAX_VIDEO_DETAIL_CACHE_ENTRIES, ttlMs: REFRESH_MS, timeoutMs: FETCH_TIMEOUT_MS }
             );
         }
 
@@ -257,7 +185,11 @@
                 let firstPage;
                 const sameSnapshot = () => channelVideoPageCache.get(channelId) === cache;
                 const readPage = async (page) => {
-                    if (page > 0 && !isReusableCacheEntry(cache.get(page)) && !isReusableCacheEntry(cache.get(0))) {
+                    if (
+                        page > 0 &&
+                        !isReusableCacheEntry(cache.pages.get(page), REFRESH_MS) &&
+                        !isReusableCacheEntry(cache.pages.get(0), REFRESH_MS)
+                    ) {
                         const nextCache = getChannelPageCache(channelId, 0);
                         const head = await fetchVideoPageCached(channelId, 0, { signal, cache: nextCache });
                         if (

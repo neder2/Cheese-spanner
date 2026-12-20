@@ -108,6 +108,29 @@ const B_DETAIL = {
     publishDate: "2026-10-25 23:05:00",
 };
 
+test("an ordinary replay heading is checked on each tick without cloning its subtree", async () => {
+    const { document, video, dom } = await createFixture({ detail: B_DETAIL });
+    const title = document.getElementById("title");
+    const range = document.getElementById("cheese-spanner-vod-broadcast-range");
+    assert.ok(range);
+    const original = title.cloneNode.bind(title);
+    let clones = 0;
+    title.cloneNode = (...args) => {
+        clones++;
+        return original(...args);
+    };
+    const clock = document.querySelector(".bcbc-time");
+    const old = clock.textContent;
+    video.currentTime += 10;
+    video.dispatchEvent(new dom.window.Event("timeupdate"));
+    await waitForCondition(() => clock.textContent !== old);
+    assert.equal(clones, 0);
+    assert.equal(range.isConnected, true);
+    title.textContent = "다른 방송 제목";
+    video.dispatchEvent(new dom.window.Event("timeupdate"));
+    await waitForCondition(() => !range.isConnected);
+});
+
 for (const placement of ["right-controls", "left-controls", "time-inline"]) {
     test(`VOD broadcast clock follows native control visibility immediately in ${placement}`, async () => {
         const { dom, document, video } = await createFixture({ detail: B_DETAIL });

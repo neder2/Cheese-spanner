@@ -1071,6 +1071,22 @@
                                     ></label
                                 >
                             </div>
+                            <label
+                                class="toggle-row"
+                                data-depends-on="volumeWheelEnabled"
+                                data-search-terms="볼륨 부스트 최대 음량"
+                            >
+                                <span><strong>휠로 볼륨 200%까지 증폭</strong></span>
+                                <input
+                                    type="checkbox"
+                                    data-option="volumeWheelBoostEnabled"
+                                    aria-describedby="volumeWheelBoostHelp"
+                                />
+                            </label>
+                            <p class="setting-note" id="volumeWheelBoostHelp" data-depends-on="volumeWheelEnabled">
+                                컴프레서가 꺼진 메인 영상에만 적용. 100% 초과 시 큰 소리를 자동으로 줄여도 일부 왜곡
+                                가능.
+                            </p>
                             <label class="toggle-row">
                                 <span><strong>볼륨 % 표시</strong></span>
                                 <input type="checkbox" data-option="volumeTooltipEnabled" />
@@ -2569,9 +2585,17 @@
         </main>
 
         <script src="shared/settings.js"></script>
+        <script src="shared/legacyIdentifiers.js"></script>
         <script src="options.js"></script>
         <script src="shared/recordingDirectory.js"></script>
         <script src="optionsRecordingDirectory.js"></script>
+        <script src="shared/data/dateTime.js"></script>
+        <script src="shared/data/titleHistory.js"></script>
+        <script src="shared/data/request.js"></script>
+        <script src="shared/data/requestCache.js"></script>
+        <script src="shared/data/comments.js"></script>
+        <script src="shared/data/watchHistoryReader.js"></script>
+        <script src="shared/data/watchRanges.js"></script>
         <script src="shared/data.js"></script>
         <script src="shared/liveStart.js"></script>
         <script src="optionsLiveStart.js"></script>

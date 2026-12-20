@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -148,7 +149,7 @@ function fixture(t, rows, { url = "/live/test-channel", options = {}, extra = ""
     let structureReadsInsideKnownRows = 0;
     for (const name of [
         "shared/settings.js",
-        "shared/data.js",
+        ...dataScripts,
         "content.js",
         "shared/uiTheme.js",
         "features/chatTools/parser.js",
@@ -292,6 +293,68 @@ test("enabling live collection or original text while hidden immediately resumes
         await Promise.resolve();
         assert.ok(f.parseCount > reads);
         assert.equal(hidden(log.lastElementChild), true);
+    }
+});
+
+test("new chat rows finish visibility reads before any matching row is hidden in the same delivery", async (t) => {
+    const f = fixture(t, row("ready", "금지"));
+    const log = f.document.querySelector('[role="log"]');
+    await waitForCondition(() => hidden(log.firstElementChild));
+    const reads = new Set();
+    let partialHides = 0;
+    const win = f.dom.window;
+    const getStyle = win.getComputedStyle;
+    win.getComputedStyle = (element, ...args) => {
+        const id = element.closest("[data-chat-id]")?.dataset.chatId;
+        if (id?.startsWith("burst")) {
+            reads.add(id);
+            if (hidden(log.children[1])) partialHides++;
+        }
+        return getStyle.call(win, element, ...args);
+    };
+    log.insertAdjacentHTML("beforeend", row("burst1", "금지") + row("burst2", "허용") + row("burst3", "금지"));
+    await Promise.resolve();
+    assert.equal(reads.size, 3);
+    assert.equal(partialHides, 0);
+    assert.deepEqual(Array.from(log.children, hidden), [true, true, false, true]);
+});
+
+test("a batch of reused rows reads native visibility together and leaves the untouched backlog filtered", async (t) => {
+    for (const url of ["/live/test-channel", "/live/test-channel/chat", "/video/123"]) {
+        const f = fixture(
+            t,
+            ["allowed", "match", "native", "profile", "untouched"].map((id) => row(id, "금지")).join(""),
+            { url }
+        );
+        const nodes = Array.from(f.document.querySelector('[role="log"]').children);
+        await waitForCondition(() => nodes.every(hidden));
+        const [allowed, match, native, profile, untouched] = nodes;
+        const w = f.dom.window;
+        const getStyle = w.getComputedStyle;
+        const affected = [allowed, match, native];
+        const inconsistent = [];
+        let reads = 0;
+        w.getComputedStyle = (element, ...args) => {
+            if (affected.some((node) => node.contains(element))) {
+                reads++;
+                if (affected.some(hidden) || !hidden(untouched)) inconsistent.push(element.tagName);
+            }
+            return getStyle.call(w, element, ...args);
+        };
+        body(allowed).firstChild.data = "일반";
+        body(match).firstChild.data = "금지 계속";
+        body(native).hidden = true;
+        body(native).firstChild.data = "금지 네이티브 숨김";
+        profile.querySelector("button").setAttribute("aria-expanded", "true");
+        await Promise.resolve();
+        w.getComputedStyle = getStyle;
+        assert.ok(reads > 0);
+        assert.deepEqual(inconsistent, [], url);
+        assert.deepEqual(nodes.map(hidden), [false, true, false, false, true], url);
+        assert.equal(body(native).hidden, true);
+        f.set({ chatKeywordFilterEnabled: false });
+        await waitForCondition(() => nodes.every((node) => !hidden(node)));
+        assert.equal(body(native).hidden, true);
     }
 });
 

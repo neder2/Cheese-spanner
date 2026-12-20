@@ -59,6 +59,7 @@
     ].join(", ");
     const RELEVANT_DOM_SELECTOR = `video, ${LIVE_EDGE_TARGET_SELECTOR}, ${LIVE_LEFT_BUTTONS_SELECTOR}, #${FALLBACK_LABEL_ID}`;
     const LIVE_THRESHOLD_SECONDS = 3;
+    const MAX_EXTERNAL_EDGE_CONTROLS = 8;
     const FALLBACK_SYNC_INTERVAL_MS = 1000;
     const DOM_SYNC_THROTTLE_MS = 50;
     const DISPLAY_UPDATE_MIN_INTERVAL_MS = 950;
@@ -111,6 +112,7 @@
     let fallbackLabelEl = null;
     let fallbackButtonCandidate = null;
     let fallbackCandidateVideo = null;
+    let externalEdgeControls = null;
     let pageChangeTimer = 0;
     let lastUrl = location.href;
     let domObserver = null;
@@ -227,11 +229,18 @@
         return walker.nextNode();
     }
 
+    function hasLiveEdgeText(button) {
+        return (
+            button instanceof HTMLElement &&
+            button.isConnected &&
+            !button.closest("#aside-chatting, #sidebar") &&
+            containsAnyTerm(getCandidateText(button), LIVE_EDGE_BUTTON_TERMS) &&
+            button.matches(LIVE_EDGE_TARGET_SELECTOR) &&
+            Boolean(findLiveTextNode(button))
+        );
+    }
+
     function scoreButton(button, video) {
-        if (!(button instanceof HTMLElement) || !button.isConnected) return null;
-        if (button.closest("#aside-chatting, #sidebar")) return null;
-        if (!containsAnyTerm(getCandidateText(button), LIVE_EDGE_BUTTON_TERMS)) return null;
-        if (!findLiveTextNode(button)) return null;
         if (!isVisibleControlTarget(button)) return null;
 
         const inControlArea = isInLikelyVideoControlArea(button, video);
@@ -248,7 +257,19 @@
 
     function findLiveEdgeButton(video) {
         const matches = [];
-        for (const button of document.querySelectorAll(LIVE_EDGE_TARGET_SELECTOR)) {
+        // 플레이어 밖에 숨은 버튼은 DOM 변경 없이도 나타날 수 있다. 첫 탐색에서
+        // 문구가 맞는 외부 후보만 남기고, 후보가 너무 많으면 전체 탐색을 유지한다.
+        const player = video.closest(".pzp-pc");
+        const scoped = player && fallbackCandidateVideo === video && externalEdgeControls !== null;
+        if (!scoped) externalEdgeControls = player ? [] : null;
+        const controls = (scoped ? player : document).querySelectorAll(LIVE_EDGE_TARGET_SELECTOR);
+        const candidates = scoped && externalEdgeControls.length ? [...controls, ...externalEdgeControls] : controls;
+        for (const button of candidates) {
+            if (!hasLiveEdgeText(button)) continue;
+            if (!scoped && externalEdgeControls && !player.contains(button)) {
+                if (externalEdgeControls.length < MAX_EXTERNAL_EDGE_CONTROLS) externalEdgeControls.push(button);
+                else externalEdgeControls = null;
+            }
             const match = scoreButton(button, video);
             if (match) matches.push(match);
         }
@@ -256,7 +277,8 @@
 
         matches.sort((a, b) => {
             if (b.area !== a.area) return b.area - a.area;
-            return b.score - a.score;
+            if (b.score !== a.score) return b.score - a.score;
+            return a.button.compareDocumentPosition(b.button) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1;
         });
 
         return matches[0].button;
@@ -279,6 +301,7 @@
     function clearFallbackButtonCandidate() {
         fallbackButtonCandidate = null;
         fallbackCandidateVideo = null;
+        externalEdgeControls = null;
     }
 
     function getTargetButton(video) {
@@ -286,10 +309,14 @@
         if (activeButtonEl || activeTextNode) restoreLiveText();
         // A disabled native button can remain the best candidate. Revalidate its current text/geometry,
         // without searching every unrelated page button on each media event. Misses are not cached.
-        if (fallbackCandidateVideo === video && scoreButton(fallbackButtonCandidate, video))
+        if (
+            fallbackCandidateVideo === video &&
+            hasLiveEdgeText(fallbackButtonCandidate) &&
+            scoreButton(fallbackButtonCandidate, video)
+        )
             return fallbackButtonCandidate;
-        fallbackCandidateVideo = video;
         fallbackButtonCandidate = findLiveEdgeButton(video);
+        fallbackCandidateVideo = video;
         return fallbackButtonCandidate;
     }
 
@@ -679,6 +706,13 @@
         // Changes inside our label cannot change native candidates; removing it still targets its parent.
         const target = mutation.target instanceof Element ? mutation.target : mutation.target?.parentElement;
         if (target?.closest(`#${FALLBACK_LABEL_ID}`)) return false;
+        if (
+            mutation.type === "childList" &&
+            !mutation.removedNodes.length &&
+            mutation.addedNodes.length === 1 &&
+            mutation.addedNodes[0] === fallbackLabelEl
+        )
+            return false;
         if (mutation.type === "characterData") {
             return Boolean(mutation.target?.parentElement?.closest?.(LIVE_EDGE_TARGET_SELECTOR));
         }
@@ -731,7 +765,7 @@
             subtree: true,
             attributes: true,
             characterData: true,
-            attributeFilter: ["aria-label", "title", "disabled", "aria-disabled", "style", "hidden", "class"],
+            attributeFilter: ["aria-label", "title", "role", "disabled", "aria-disabled", "style", "hidden", "class"],
         };
     }
 

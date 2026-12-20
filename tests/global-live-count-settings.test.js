@@ -152,6 +152,7 @@ function createFixture(initial = {}) {
             dom.window.chrome = chrome;
             Object.defineProperty(dom.window.navigator, "locks", { value: locks });
             dom.window.eval(read("shared/settings.js"));
+            dom.window.eval(read("shared/legacyIdentifiers.js"));
             dom.window.eval(read("options.js"));
             await flush();
             return dom;

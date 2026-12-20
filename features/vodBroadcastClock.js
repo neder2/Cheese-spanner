@@ -1210,10 +1210,10 @@
 
     function getElementTitleText(el) {
         if (!(el instanceof HTMLElement)) return "";
+        const owned = `#${TITLE_HISTORY_WRAP_ID}, #${TITLE_HISTORY_BUTTON_ID}, #${TITLE_HISTORY_PANEL_ID}`;
+        if (!el.firstElementChild || !el.querySelector(owned)) return compactSpaces(el.textContent || "");
         const clone = el.cloneNode(true);
-        for (const node of clone.querySelectorAll(
-            `#${TITLE_HISTORY_WRAP_ID}, #${TITLE_HISTORY_BUTTON_ID}, #${TITLE_HISTORY_PANEL_ID}`
-        )) {
+        for (const node of clone.querySelectorAll(owned)) {
             node.remove();
         }
         // The page heading shows the API title as is, so text such as '- 치지직 대회' must stay for matching.
@@ -1316,10 +1316,10 @@
             normalizeForMatch(getElementTitleText(el)) === expectedTitle;
         if (!matchesTitle(broadcastRangeTitleEl)) {
             broadcastRangeTitleEl = findVodTitleElement(video, title);
-        }
-        if (!matchesTitle(broadcastRangeTitleEl)) {
-            removeBroadcastRange();
-            return;
+            if (!matchesTitle(broadcastRangeTitleEl)) {
+                removeBroadcastRange();
+                return;
+            }
         }
 
         let range = document.getElementById(BROADCAST_RANGE_ID);

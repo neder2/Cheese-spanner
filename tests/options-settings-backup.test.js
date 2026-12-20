@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const {
@@ -73,7 +74,7 @@ async function setup(t, { sync = {}, local = {}, permissionGranted = true } = {}
     for (const file of [
         ["shared", "settings.js"],
         ["options.js"],
-        ["shared", "data.js"],
+        ...dataScripts.map((file) => file.split("/")),
         ["shared", "liveStart.js"],
         ["shared", "categoryExclusions.js"],
         ["shared", "settingsBackup.js"],

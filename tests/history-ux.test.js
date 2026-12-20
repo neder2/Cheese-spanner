@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const {
@@ -404,6 +405,71 @@ function denseHistory() {
     };
     return { entries: { [record.id]: record }, updatedAt: 55 };
 }
+
+test("single sessions reuse the broadcast pass while overlapping visits keep their own union", async (t) => {
+    const { dom } = await openHistory(t);
+    const w = dom.window;
+    const start = Date.parse("2026-09-10T23:59:00+09:00");
+    const visit = (id, offset) => ({
+        id,
+        enteredAt: start + offset,
+        leftAt: start + offset + 120000,
+        watchedSeconds: 120,
+        watchedRanges: [{ startAt: start + offset, endAt: start + offset + 120000 }],
+    });
+    const raw = {
+        id: "live:visits",
+        title: "여러 번 본 방송",
+        watchedSeconds: 540,
+        sessionDetails: [visit("third", 360000), visit("first", 0), visit("second", 300000)],
+    };
+    const [prepared] = w.prepareHistoryRows([raw]);
+    const first = prepared.sourceSessionDetails.find((session) => session.id === "first");
+    const totals = prepared.sessionTotals.get(first);
+    const [current] = w.finishHistoryRows([prepared]);
+    assert.equal(current.sessionDetails.length, 2);
+    const [overlap, single] = current.sessionDetails;
+    assert.equal(single.watchedRanges, first.watchedRanges);
+    assert.equal(single.dailySeconds, totals.dailySeconds);
+    assert.deepEqual({ ...single.dailySeconds }, { "2026-09-10": 60, "2026-09-11": 60 });
+    assert.equal(single.watchedSeconds, 120);
+    assert.equal(overlap.watchedSeconds, 180);
+    assert.equal(overlap.watchedRanges.length, 1);
+    assert.deepEqual({ ...overlap.dailySeconds }, { "2026-09-11": 180 });
+    assert.equal(current.watchedSeconds, 480, "retired time belongs to the broadcast, not an individual visit");
+    assert.deepEqual({ ...current.dailySeconds }, { "2026-09-10": 60, "2026-09-11": 240 });
+    assert.equal("sessionTotals" in current, false);
+});
+
+test("a slow calendar pass yields without exposing new rows or restoring a superseded view", async (t) => {
+    const { dom, chrome, row } = await openHistory(t);
+    const w = dom.window;
+    const prepare = w.updateWatchDays;
+    let time = 0;
+    let resume;
+    w.performance.now = () => time;
+    w.updateWatchDays = (...args) => {
+        prepare(...args);
+        time += 18;
+    };
+    w.scheduler = { yield: () => new Promise((resolve) => (resume = resolve)) };
+    const old = entry("live:stale", "늦은 방송", "2026-09-10", 360);
+    chrome.testState.local[STORAGE_KEY] = { entries: [old], updatedAt: 12 };
+    const waiting = w.loadHistory({ silent: true });
+    await waitForCondition(() => resume);
+    assert.equal(w.getUniqueWatchSecondsForMonth(2026, 9), 900);
+    assert.ok(row("live:alpha"));
+    assert.equal(row(old.id), undefined);
+    const current = entry("live:current", "최신 방송", "2026-09-11", 120);
+    chrome.testState.local[STORAGE_KEY] = { entries: [current], updatedAt: 13 };
+    w.updateWatchDays = prepare;
+    assert.equal(await w.loadHistory({ silent: true }), true);
+    resume();
+    assert.equal(await waiting, false);
+    assert.equal(w.getUniqueWatchSecondsForMonth(2026, 9), 120);
+    assert.ok(row(current.id));
+    assert.equal(row(old.id), undefined);
+});
 
 test("a dense broadcast lets input through before both date totals and session merging", async (t) => {
     const { dom, row, chrome } = await openHistory(t);
@@ -1213,6 +1279,152 @@ test("broadcast chat empty states distinguish retained counts from no collected 
     assert.match(row("live:beta").querySelector(".history-entry-chat-panel").textContent, /저장된 내 채팅 없음/);
 });
 
+test("history filters before clipping sessions and selection preserves the current page without recalculating", async (t) => {
+    const { dom, document, row } = await openHistory(t, (history) => {
+        history.entries["live:beta"].title = "찾을 방송";
+    });
+    const w = dom.window;
+    const inspected = [];
+    const original = w.getEntrySessionsForScope;
+    w.getEntrySessionsForScope = (entry, ...args) => {
+        inspected.push(entry.id);
+        return original(entry, ...args);
+    };
+    const search = document.getElementById("historySearch");
+    search.value = "찾을";
+    dispatch(dom, search, "input");
+    assert.deepEqual(inspected, ["live:beta"]);
+    inspected.length = 0;
+    const item = row("live:beta");
+    document.getElementById("historySelectionToggle").click();
+    const toggle = item.querySelector(".history-item-select input");
+    toggle.click();
+    assert.equal(item.dataset.selected, "1");
+    document.getElementById("selectVisibleHistory").click();
+    assert.equal(toggle.checked, false);
+    assert.equal(row("live:beta"), item);
+    assert.deepEqual(inspected, []);
+    search.value = "없는 방송";
+    dispatch(dom, search, "input");
+    assert.equal(row("live:beta"), undefined);
+    assert.deepEqual(inspected, []);
+});
+
+test("history reuses time ranges for detail, page and sort, then recalculates a changed record with the same id", async (t) => {
+    const { dom, document, row } = await openHistory(
+        t,
+        (history) => {
+            for (let i = 0; i < 12; i++) {
+                const id = "live:other-" + i;
+                history.entries[id] = entry(id, "추가 기록 " + i, "2026-09-10", 65 + i);
+            }
+        },
+        10
+    );
+    const w = dom.window;
+    const read = w.getSessionRangesForScope;
+    const calls = [];
+    w.getSessionRangesForScope = (session, bounds) => {
+        calls.push(session.id);
+        return read(session, bounds);
+    };
+    row("live:alpha").querySelector(".history-entry-detail").click();
+    document.getElementById("historyNextPage").click();
+    document.getElementById("historyPrevPage").click();
+    const sort = document.getElementById("historySort");
+    sort.value = "longest";
+    dispatch(dom, sort, "change");
+    assert.equal(calls.length, 0);
+    const oldRows = w.getVisibleRows().map((result) => result.entry);
+    const [fresh] = w.normalizeHistory({ entries: [entry("live:alpha", "갱신한 제목", "2026-09-10", 1800)] });
+    w.replaceHistoryEntries(oldRows.map((value) => (value.id === fresh.id ? fresh : value)));
+    w.renderAll();
+    assert.equal(calls.length, 1);
+    assert.equal(w.getVisibleRows()[0].seconds, 1800);
+    assert.match(row("live:alpha").textContent, /갱신한 제목/);
+    assert.match(row("live:alpha").querySelector(".history-session-list").textContent, /30분/);
+    document.querySelector('[data-date="2026-09-11"]').click();
+    assert.equal(row("live:alpha"), undefined);
+    assert.equal(w.getVisibleRows().length, 1);
+    document.querySelector('[data-date="2026-09-11"]').click();
+    assert.equal(w.getVisibleRows()[0].seconds, 1800);
+    w.replaceHistoryEntries(oldRows.filter((value) => value.id !== fresh.id));
+    w.renderAll();
+    assert.equal(row("live:alpha"), undefined);
+    assert.ok(w.getVisibleRows().every(({ entry }) => entry.id !== fresh.id));
+});
+
+test("month and date views clip only the boundary of a session without changing its original ranges", async (t) => {
+    const midnight = Date.parse("2026-09-01T00:00:00+09:00");
+    const watchedRanges = [-240, -60, 120].map((offset) => ({
+        startAt: midnight + offset * 1000,
+        endAt: midnight + (offset + 120) * 1000,
+    }));
+    const record = entry("live:boundary", "하루 경계", "2026-09-01", 360);
+    record.firstWatchedAt = watchedRanges[0].startAt;
+    record.lastWatchedAt = watchedRanges[2].endAt;
+    record.dailySeconds = { "2026-08-31": 180, "2026-09-01": 180 };
+    record.sessionDetails = [
+        {
+            id: "crossing",
+            enteredAt: record.firstWatchedAt,
+            leftAt: record.lastWatchedAt,
+            watchedSeconds: 360,
+            watchedRanges,
+            dailySeconds: record.dailySeconds,
+            closed: true,
+        },
+    ];
+    const { dom, document } = await openHistory(
+        t,
+        (history) => {
+            history.entries = { [record.id]: record };
+        },
+        1
+    );
+    const current = () => dom.window.getVisibleRows()[0];
+    const { entry: original } = current();
+    assert.equal(current().seconds, 180);
+    assert.equal(current().sessionsForScope[0].scopeRanges[0].startAt, midnight);
+    document.getElementById("prevMonth").click();
+    assert.equal(current().seconds, 180);
+    assert.equal(current().sessionsForScope[0].scopeRanges.at(-1).endAt, midnight);
+    const scope = document.getElementById("historyScope");
+    scope.value = "all";
+    dispatch(dom, scope, "change");
+    assert.equal(current().seconds, 360);
+    assert.deepEqual(structuredClone(current().sessionsForScope[0].scopeRanges), watchedRanges);
+    assert.deepEqual(structuredClone(original.sessionDetails[0].watchedRanges), watchedRanges);
+});
+
+test("ranking preserves Korean name order and stable id ties when watch times match", async (t) => {
+    const names = ["가나다 2", "김", "나", "가나다 10", "서울", "가나다 2", "서울", "ABC"];
+    const rows = names.map((name, i) => ({
+        ...entry("live:" + i, name, "2026-09-10", 600),
+        channelId: (i + 1).toString(16).padStart(32, "0"),
+    }));
+    const { document } = await openHistory(
+        t,
+        (history) => {
+            history.entries = Object.fromEntries(rows.map((r) => [r.id, r]).reverse());
+        },
+        rows.length
+    );
+    document.getElementById("rankingViewTab").click();
+    const expected = rows
+        .slice()
+        .sort((a, b) => a.channelName.localeCompare(b.channelName, "ko") || a.channelId.localeCompare(b.channelId));
+    const rendered = Array.from(document.querySelectorAll("#channelRanking > li"));
+    assert.deepEqual(
+        rendered.map((item) => item.querySelector(".history-ranking-name").textContent),
+        expected.map((r) => r.channelName)
+    );
+    assert.deepEqual(
+        rendered.map((item) => item.dataset.channelId),
+        expected.map((r) => r.channelId)
+    );
+});
+
 test("history selection, details, and date filtering preserve keyboard focus on the same identity", async (t) => {
     const { document, row } = await openHistory(t);
     document.getElementById("historySelectionToggle").click();
@@ -1516,7 +1728,7 @@ test("empty history reads the current recording settings without writing and ign
     t.after(() => dom.window.close());
     for (const src of [
         "shared/settings.js",
-        "shared/data.js",
+        ...dataScripts,
         "shared/donationHistory.js",
         "shared/vodTimeline.js",
         "history.js",
@@ -1759,8 +1971,32 @@ test("the all-period list shows each record's own dates instead of the calendar 
     assert.equal(row("live:alpha").querySelector(".history-item-date").textContent, "2026.09.10");
 });
 
+test("history views declare functions before the page binds listeners and keep writes in the worker", () => {
+    const { historyViews } = require("./helpers/history-scripts.js");
+    const html = readRepoFile("history.html");
+    assert.deepEqual(historyViews, [
+        "history/formatters.js",
+        "history/calendarView.js",
+        "history/patternView.js",
+        "history/rankingView.js",
+        "history/activityView.js",
+        "history/listView.js",
+    ]);
+    for (const file of historyViews) {
+        assert.ok(html.indexOf('src="' + file + '"') < html.indexOf('src="history.js"'));
+        const source = readRepoFile(file);
+        assert.doesNotMatch(source, /chrome\.storage|indexedDB|\.addListener\(|\bfetch\(/, file);
+        require("node:vm").runInNewContext(source, {}, { filename: file });
+    }
+});
+
 test("history descriptions and status messages omit polite endings", () => {
-    for (const file of ["history.html", "history.js", "historyBackup.js"]) {
+    for (const file of [
+        "history.html",
+        "history.js",
+        "historyBackup.js",
+        ...require("./helpers/history-scripts.js").historyViews,
+    ]) {
         const copySource = readRepoFile(file).replace(/<!--[\s\S]*?-->|\/\*[\s\S]*?\*\/|^\s*\/\/[^\r\n]*/gm, "");
         assert.doesNotMatch(
             copySource,

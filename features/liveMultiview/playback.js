@@ -247,7 +247,7 @@
                 ]);
             }
         }
-        const qualityKey = (id) => `betterChzzkMultiviewQuality:${id}`;
+        const qualityKey = (id) => `${globalThis.CheeseSpannerLegacyIdentifiers.local.multiviewQualityPrefix}${id}`;
         const readQuality = (value) => (Number.isInteger(value) && value > 0 && value <= 8640 ? value : 0);
         function qualityLevels(player) {
             const levels = new Map();

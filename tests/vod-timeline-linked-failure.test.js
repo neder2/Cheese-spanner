@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -9,7 +10,7 @@ const dom = new JSDOM("<!doctype html><html><body></body></html>", {
     runScripts: "outside-only",
     url: "https://chzzk.naver.com/video/current",
 });
-for (const file of ["data.js", "vodTimeline.js"]) {
+for (const file of [...dataScripts.map((file) => file.slice("shared/".length)), "vodTimeline.js"]) {
     dom.window.eval(fs.readFileSync(path.join(repoRoot, "shared", file), "utf8"));
 }
 test.after(() => dom.window.close());

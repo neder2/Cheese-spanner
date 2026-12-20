@@ -21,6 +21,8 @@ npm.cmd ci
 
 ## 자동 검증
 
+`tests/watch-history-releases.test.js`와 `tests/refactoring-data-modules.test.js`는 배포된 1.5.2·1.5.3·1.5.4 커밋의 기록 워커와 영상 조회 코드를 로컬 Git에서 읽어요. 얕은 체크아웃에서 해당 커밋이 없으면 `git fetch origin refs/tags/1.5.2 refs/tags/1.5.3 refs/tags/1.5.4`로 이력을 먼저 받아요. 구버전 로딩은 네트워크를 사용하지 않아요.
+
 검증 범위 기준(관련 테스트 vs 전체 검증)은 [작업·검증 규칙](standards.md#검증-기준)을 따라요. 평소 구현·수정은 아래처럼 해당 기능과 직접 영향받는 테스트·lint·포맷 검사로 마쳐요(화면 확대 변경 예시이며 대상은 실제 영향 범위에 맞춰 바꿔요).
 
 ```powershell
@@ -80,14 +82,23 @@ git diff --check
 
 버전을 변경했다면 manifest·package 및 lockfile의 루트 버전 정합성을 확인하고, 최종 사용자 동작 차이로 README·업데이트 내역·필요한 개인정보·서드파티·스토어 문구를 준비해요. 검증과 패키지 검사가 끝난 뒤 요청받은 공개 동작을 수행해요.
 
-요청받은 버전으로 값을 정한 뒤 다음 명령을 사용할 수 있어요.
+요청받은 버전으로 값을 정한 뒤 빌드할 소스 폴더에서 아래 명령을 실행해요. 별도 후보 폴더에서도 ZIP 저장 위치는 제품 저장소 루트의 `web-ext-artifacts/`로 지정해요.
 
 ```powershell
+$repoRoot = git rev-parse --show-toplevel
+if ($LASTEXITCODE -ne 0) { throw "제품 저장소 위치 확인 실패" }
+$artifacts = Join-Path $repoRoot "web-ext-artifacts"
 $releaseVersion = (Get-Content -Raw manifest.json | ConvertFrom-Json).version
-npx.cmd --no-install web-ext build --config web-ext-config.mjs --filename "cheese_spanner-$releaseVersion.zip"
+$filename = "cheese_spanner-$releaseVersion.zip"
+$archive = Join-Path $artifacts $filename
+if (Test-Path -LiteralPath $archive) { throw "기존 ZIP 확인 필요: $archive" }
+npx.cmd --no-install web-ext build --config web-ext-config.mjs --artifacts-dir "$artifacts" --filename "$filename"
+if ($LASTEXITCODE -ne 0) { throw "ZIP 생성 실패" }
+node tests/helpers/package-archive.js "$archive"
+if ($LASTEXITCODE -ne 0) { throw "ZIP 검증 실패" }
 ```
 
-같은 이름의 기존 ZIP을 임의로 덮어쓰지 않아요. ZIP 안의 manifest와 실제 파일 목록·바이트를 작업 트리와 대조해요. 정적 참조 파일, 동적 광고 스크립트, 라이선스·폰트가 포함됐는지 확인하고 개발 의존성·테스트·작업 문서·미공개 광고 SKIP 코드·로컬 백업이 들어가지 않았는지 확인해요. build 명령 성공만으로 배포 내용 확인을 대신하지 않아요.
+같은 이름의 기존 ZIP을 임의로 덮어쓰지 않아요. `tests/helpers/package-archive.js`는 진입점과 패키지 자산 목록에서 필요한 경로를 구해 중복 경로·누락·추가 파일과 바이트 차이를 검사해요. 다른 기기에서 빌드할 때도 새 모듈이 포함되도록 커밋 전 미추적 파일을 함께 확인해요. ZIP 안의 manifest와 실제 파일 목록·바이트를 작업 트리와 대조해요. 정적 참조 파일, 동적 광고 스크립트, 라이선스·폰트가 포함됐는지 확인하고 개발 의존성·테스트·작업 문서·미공개 광고 SKIP 코드·로컬 백업이 들어가지 않았는지 확인해요. build 명령 성공만으로 배포 내용 확인을 대신하지 않아요.
 
 `main` 반영과 GitHub Release 생성을 요청받았다면 [루트 지침의 커밋과 릴리스 제목](../AGENTS.md#커밋과-릴리스-제목)을 그대로 적용해요. 개발 브랜치의 자유 제목 중간 커밋이 `main` 이력과 GitHub 파일 목록에 섞이지 않도록 일반 merge·fast-forward 대신 `main`에서 `--squash` 단일 커밋으로 반영해요.
 

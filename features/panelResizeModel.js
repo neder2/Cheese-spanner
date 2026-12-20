@@ -21,15 +21,15 @@
     "use strict";
     const root = (globalThis.CheeseSpanner = globalThis.CheeseSpanner || {});
     const STORAGE_KEYS = Object.freeze({
-        sidebar: "betterchzzk:panel-resize:sidebar-width:v1",
-        chat: "betterchzzk:panel-resize:chat-width:v1",
+        sidebar: globalThis.CheeseSpannerLegacyIdentifiers.local.sidebarWidth,
+        chat: globalThis.CheeseSpannerLegacyIdentifiers.local.chatWidth,
     });
     const LIMITS = Object.freeze({
         sidebar: Object.freeze({ min: 180, max: 420 }),
         chat: Object.freeze({ min: 240, max: 640 }),
         centerMinPx: 320,
     });
-    const HEIGHT_STORAGE_KEY = "betterchzzk:panel-resize:chat-height:v1";
+    const HEIGHT_STORAGE_KEY = globalThis.CheeseSpannerLegacyIdentifiers.local.chatHeight;
     const HEIGHT_LIMITS = Object.freeze({ min: 240 });
     const panels = ["sidebar", "chat"];
     const validWidth = (value) => Number.isInteger(value) && value >= 1 && value <= 8192;

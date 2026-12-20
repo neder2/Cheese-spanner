@@ -1,9 +1,9 @@
 /* Channel rules shared by options, page registration controls and the live-start service worker. */
 (() => {
-    const CHANNELS_KEY = "betterchzzk:live-start-channels";
-    const STATE_KEY = "betterchzzk:live-start-state";
-    const STATUS_KEY = "betterchzzk:live-start-status";
-    const FAST_WAIT_KEY = "betterchzzk:live-start-fast-wait";
+    const CHANNELS_KEY = globalThis.CheeseSpannerLegacyIdentifiers.local.liveStartChannels;
+    const STATE_KEY = globalThis.CheeseSpannerLegacyIdentifiers.local.liveStartState;
+    const STATUS_KEY = globalThis.CheeseSpannerLegacyIdentifiers.local.liveStartStatus;
+    const FAST_WAIT_KEY = globalThis.CheeseSpannerLegacyIdentifiers.local.fastWait;
     const MAX_CHANNELS = 32;
     // Earlier Chrome versions can report a five-second alarm while throttling its delivery.
     const FAST_MIN_CHROME_MAJOR = 153;

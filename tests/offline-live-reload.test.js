@@ -2,6 +2,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+require("../shared/legacyIdentifiers.js");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
 
@@ -46,6 +47,7 @@ function setup(
     dom.window.clearTimeout = (id) => timers.delete(id);
     const location = { pathname: route, reload: () => reloads++ };
     vm.runInNewContext(fs.readFileSync(path.join(__dirname, "../features/offlineLiveReload.js"), "utf8"), {
+        CheeseSpannerLegacyIdentifiers: globalThis.CheeseSpannerLegacyIdentifiers,
         Date: FakeDate,
         window: dom.window,
         document: dom.window.document,

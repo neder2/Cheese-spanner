@@ -1,3 +1,4 @@
+const { dataScripts, dataSource } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -9,7 +10,7 @@ const NOW = Date.parse("2026-07-10T12:00:00+09:00");
 
 function load() {
     const context = vm.createContext({ URL, AbortController, setTimeout, clearTimeout });
-    for (const file of ["shared/data.js", "shared/watchHistoryStore.js"]) {
+    for (const file of [...dataScripts, "shared/watchHistoryStore.js"]) {
         vm.runInContext(fs.readFileSync(path.join(repo, file), "utf8"), context);
     }
     vm.runInContext(`Date.now = () => ${NOW}`, context);
@@ -175,8 +176,8 @@ test("history page sanitizes old ranges without relying on a background write", 
     try {
         const w = dom.window;
         w.Date.now = () => NOW;
-        w.eval(fs.readFileSync(path.join(repo, "shared/data.js"), "utf8"));
-        w.eval(fs.readFileSync(path.join(repo, "history.js"), "utf8"));
+        w.eval(dataSource());
+        w.eval(require("./helpers/history-scripts.js").historyPageSource());
         const normalized = w.normalizeHistory({
             entries: [
                 {

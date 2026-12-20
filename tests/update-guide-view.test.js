@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
@@ -353,7 +354,7 @@ function renderedGuide(t, { page, theme }) {
     t.after(() => dom.window.close());
     if (chzzk) {
         dom.window.chrome = { runtime: { getURL: (file) => `chrome-extension://cheese-spanner/${file}` } };
-        for (const file of ["shared/data.js", "content.js", "shared/uiTheme.js"]) evalRepoScript(dom, file);
+        for (const file of [...dataScripts, "content.js", "shared/uiTheme.js"]) evalRepoScript(dom, file);
         dom.window.CheeseSpanner.utils.ensureUiTheme();
     }
     evalRepoScript(dom, "shared/updateGuide.js");

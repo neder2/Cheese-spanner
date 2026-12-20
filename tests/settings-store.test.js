@@ -1,8 +1,9 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const test = require("node:test");
 
 require("../shared/settings.js");
-require("../shared/data.js");
+for (const file of dataScripts) require("../" + file);
 require("../shared/liveStart.js");
 require("../shared/categoryExclusions.js");
 require("../shared/settingsBackup.js");

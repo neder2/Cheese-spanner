@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
@@ -41,7 +42,7 @@ function fixture(t, { ad = false, buttonAttrs = "" } = {}) {
     setPlayback(main, 80);
     if (ad) setPlayback(document.querySelector(".ad"), 40);
 
-    for (const file of ["shared/settings.js", "shared/data.js", "content.js", "features/timeMachineLagLabel.js"]) {
+    for (const file of ["shared/settings.js", ...dataScripts, "content.js", "features/timeMachineLagLabel.js"]) {
         window.eval(readRepoFile(file));
     }
     const setEnabled = (enabled) => {
@@ -224,6 +225,57 @@ test("chat nickname buttons do not invalidate the live lag label's native candid
     h.button.removeAttribute("aria-disabled");
     await waitForCondition(() => h.button.hasAttribute(PATCHED_ATTR));
     assert.ok(scans > 0);
+});
+
+test("when no live button exists media events stay scoped to the player and a late button is discovered", async (t) => {
+    const h = fixture(t);
+    const controls = h.button.parentElement;
+    h.button.remove();
+    const other = h.document.createElement("button");
+    other.textContent = "관련 없는 버튼";
+    h.document.body.append(other);
+    await waitForCondition(() => h.document.getElementById(LABEL_ID));
+    const attr = other.getAttribute.bind(other);
+    let reads = 0;
+    other.getAttribute = (key) => {
+        if (key === "aria-label") reads++;
+        return attr(key);
+    };
+    h.main.currentTime = 40;
+    h.main.dispatchEvent(new h.window.Event("timeupdate"));
+    await waitForCondition(() => h.document.getElementById(LABEL_ID)?.textContent.startsWith("-1:"));
+    assert.equal(reads, 0);
+    controls.prepend(h.button);
+    await waitForCondition(() => h.button.hasAttribute(PATCHED_ATTR));
+    assert.equal(h.document.getElementById(LABEL_ID), null);
+});
+
+test("a live edge control outside the video wrapper can become visible without a DOM mutation", async (t) => {
+    const h = fixture(t);
+    const bar = h.document.createElement("div");
+    h.document.body.append(bar);
+    bar.append(h.button);
+    const rect = h.button.getBoundingClientRect.bind(h.button);
+    let shown = false;
+    h.button.getBoundingClientRect = () =>
+        shown ? rect() : { top: 0, left: 0, right: 0, bottom: 0, width: 0, height: 0 };
+    await waitForCondition(() => h.document.getElementById(LABEL_ID));
+    const other = h.document.createElement("button");
+    other.textContent = "채널 정보";
+    h.document.body.append(other);
+    const scans = t.mock.method(h.document, "querySelectorAll");
+    const fullSearch = () => scans.mock.calls.filter((call) => String(call.arguments[0]).includes("LiveButton")).length;
+    await waitForCondition(() => fullSearch() > 0);
+    const before = fullSearch();
+    shown = true;
+    h.main.dispatchEvent(new h.window.Event("timeupdate"));
+    await waitForCondition(() => h.button.hasAttribute(PATCHED_ATTR), { timeoutMs: 900 });
+    assert.equal(h.document.getElementById(LABEL_ID), null);
+    assert.equal(fullSearch(), before, "a visibility-only change should not scan all other page controls");
+    shown = false;
+    h.main.dispatchEvent(new h.window.Event("timeupdate"));
+    await waitForCondition(() => h.document.getElementById(LABEL_ID));
+    assert.equal(h.button.textContent, "실시간");
 });
 
 test("fallback lag reuses its button candidate while checking style changes, resize and enabled controls", async (t) => {

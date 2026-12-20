@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -495,7 +496,7 @@ function evalRepoScript(dom, ...parts) {
 function evalSidebarScripts(dom) {
     evalRepoScript(dom, "features", "routeBridgePage.js");
     evalRepoScript(dom, "shared", "settings.js");
-    evalRepoScript(dom, "shared", "data.js");
+    for (const file of dataScripts) evalRepoScript(dom, ...file.split("/"));
     evalRepoScript(dom, "shared", "selectors.js");
     evalRepoScript(dom, "content.js");
     evalRepoScript(dom, "shared", "uiTheme.js");

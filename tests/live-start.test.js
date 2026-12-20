@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -159,7 +160,7 @@ function monitor(options = {}) {
     });
     for (const file of [
         "shared/settings.js",
-        "shared/data.js",
+        ...dataScripts,
         "shared/liveStart.js",
         "shared/liveStartMonitor.js",
         "shared/settingsBackup.js",
@@ -1296,7 +1297,7 @@ test("a channel lookup that finishes after the user moved focus elsewhere leaves
     for (const file of [
         ["shared", "settings.js"],
         ["options.js"],
-        ["shared", "data.js"],
+        ...dataScripts.map((file) => file.split("/")),
         ["shared", "liveStart.js"],
         ["optionsLiveStart.js"],
     ])
@@ -1341,7 +1342,7 @@ test("channel editor validates, adds, toggles, deletes and reports failed saves 
     for (const file of [
         ["shared", "settings.js"],
         ["options.js"],
-        ["shared", "data.js"],
+        ...dataScripts.map((file) => file.split("/")),
         ["shared", "liveStart.js"],
         ["optionsLiveStart.js"],
     ])
@@ -1409,7 +1410,7 @@ test("channel editor asks for withheld API site access in a click before looking
     for (const file of [
         ["shared", "settings.js"],
         ["options.js"],
-        ["shared", "data.js"],
+        ...dataScripts.map((file) => file.split("/")),
         ["shared", "liveStart.js"],
         ["optionsLiveStart.js"],
     ])

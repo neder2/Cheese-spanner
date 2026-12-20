@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
@@ -27,7 +28,7 @@ function fixture(t, feature, pathname, overrides = {}) {
         return id;
     };
     window.cancelAnimationFrame = (id) => frames.delete(id);
-    for (const file of ["shared/settings.js", "shared/data.js", "content.js", "shared/vodTimeline.js"]) {
+    for (const file of ["shared/settings.js", ...dataScripts, "content.js", "shared/vodTimeline.js"]) {
         evalRepoScript(dom, file);
     }
     let applyOptions;
@@ -111,7 +112,7 @@ test("throttled DOM scheduling cancels timers and frames, ignores stale callback
         return key;
     };
     window.cancelAnimationFrame = (key) => frames.delete(key);
-    for (const file of ["shared/settings.js", "shared/data.js", "content.js"]) evalRepoScript(dom, file);
+    for (const file of ["shared/settings.js", ...dataScripts, "content.js"]) evalRepoScript(dom, file);
     const schedule = window.CheeseSpanner.utils.createThrottledDomSync(() => calls++, 160);
     schedule();
     const staleTimer = [...timers.values()][0];

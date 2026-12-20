@@ -18,23 +18,23 @@
     const MAX_FILE_BYTES = 1024 * 1024;
     const STORE_MESSAGE_TYPE = "cheese-spanner:settings-store";
     const BACKUP_MESSAGE_TYPE = "cheese-spanner:settings-backup";
-    const PINS_KEY = "betterchzzkPinnedFollowingChannelIds";
+    const PINS_KEY = globalThis.CheeseSpannerLegacyIdentifiers.sync.pinnedChannels;
     const MAX_PINS = 64;
-    const FOLDERS_KEY = "betterchzzk:following-folders:v1";
-    const CHAT_MULTIVIEW_KEY = "betterchzzk:chat-multiview:v1";
+    const FOLDERS_KEY = globalThis.CheeseSpannerLegacyIdentifiers.sync.followingFolders;
+    const CHAT_MULTIVIEW_KEY = globalThis.CheeseSpannerLegacyIdentifiers.local.chatMultiview;
     const PANEL_KEYS = Object.freeze({
-        sidebarWidth: "betterchzzk:panel-resize:sidebar-width:v1",
-        chatWidth: "betterchzzk:panel-resize:chat-width:v1",
-        chatHeight: "betterchzzk:panel-resize:chat-height:v1",
+        sidebarWidth: globalThis.CheeseSpannerLegacyIdentifiers.local.sidebarWidth,
+        chatWidth: globalThis.CheeseSpannerLegacyIdentifiers.local.chatWidth,
+        chatHeight: globalThis.CheeseSpannerLegacyIdentifiers.local.chatHeight,
     });
-    const LIVE_START_CHANNELS_KEY = "betterchzzk:live-start-channels";
-    const MULTIVIEW_DELAY_PREFIX = "betterChzzkMultiviewDelay:";
-    const MULTIVIEW_QUALITY_PREFIX = "betterChzzkMultiviewQuality:";
+    const LIVE_START_CHANNELS_KEY = globalThis.CheeseSpannerLegacyIdentifiers.local.liveStartChannels;
+    const MULTIVIEW_DELAY_PREFIX = globalThis.CheeseSpannerLegacyIdentifiers.local.multiviewDelayPrefix;
+    const MULTIVIEW_QUALITY_PREFIX = globalThis.CheeseSpannerLegacyIdentifiers.local.multiviewQualityPrefix;
     // Channels with a saved multiview delay, and separately with a saved quality. Storage keeps one key per
     // channel without a cap, so the bound comes from the file: both sections full with the longest valid values,
     // as written by the options page (2-space indent), take about 0.8 MiB and leave room within MAX_FILE_BYTES.
     // Export and import share it; export leaves out a larger section and reports it in `omitted`.
-    const FOLLOWING_LIST_KEY = "betterchzzk:following-list-state";
+    const FOLLOWING_LIST_KEY = globalThis.CheeseSpannerLegacyIdentifiers.local.followingList;
     const MAX_MULTIVIEW_CHANNELS = 4000;
     const MULTIVIEW_CHANNEL = /^[a-f0-9]{32}$/;
     const LIVE_START_CHANNEL = /^[a-f0-9]{32}$/;

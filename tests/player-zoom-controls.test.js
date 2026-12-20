@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
@@ -91,7 +92,7 @@ async function fixture(t, route) {
     });
     for (const file of [
         "shared/settings.js",
-        "shared/data.js",
+        ...dataScripts,
         "shared/selectors.js",
         "content.js",
         "shared/volumeControls.js",

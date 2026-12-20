@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -144,7 +145,7 @@ function loadPageBridge(dom) {
 function loadChatTools(dom) {
     for (const parts of [
         ["shared", "settings.js"],
-        ["shared", "data.js"],
+        ...dataScripts.map((file) => file.split("/")),
         ["content.js"],
         ["shared", "uiTheme.js"],
         ["features", "chatTools", "parser.js"],

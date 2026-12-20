@@ -1035,7 +1035,7 @@ test("manifest loads shared and playback scripts in the expected worlds", () => 
 
     assert.ok(mainScript);
     assert.ok(isolatedScript);
-    assert.equal(manifest.version, "1.5.4");
+    assert.equal(manifest.version, "1.5.5");
     assert.equal(packageJson.version, manifest.version);
     assert.equal(packageLock.version, manifest.version);
     assert.equal(packageLock.packages[""].version, manifest.version);
@@ -3377,9 +3377,14 @@ test("audio compressor button tooltip reports graph setup failures", async () =>
     assert.equal(button.getAttribute("aria-label"), "오디오 컴프레서(사용할 수 없음)");
 });
 
-test("audio compressor scales slider max up to 300% and clamps when the max option is lowered", async (t) => {
-    const { dom, chrome, document } = createAudioCompressorFixture();
+test("audio compressor keeps the native slider color above 100% and clamps when the max option is lowered", async (t) => {
+    const { dom, chrome, document, volumeControl } = createAudioCompressorFixture();
     t.after(() => dom.window.close());
+
+    const nativeFill = document.createElement("div");
+    nativeFill.className = "pzp-ui-progress__volume";
+    nativeFill.style.backgroundColor = "white";
+    volumeControl.append(nativeFill);
 
     const gainWrites = [];
     const savedState = { active: true, volume: 1 };
@@ -3439,13 +3444,14 @@ test("audio compressor scales slider max up to 300% and clamps when the max opti
     assert.equal(slider.max, "250");
     assert.equal(slider.value, "100");
     assert.equal(slider.style.getPropertyValue("--bcac-volume"), "40%");
-    assert.equal(slider.getAttribute("data-bcac-boost"), "0");
+    const nativeColor = dom.window.getComputedStyle(nativeFill).backgroundColor;
+    assert.equal(dom.window.getComputedStyle(slider).getPropertyValue("--bcac-fill"), nativeColor);
 
     slider.value = "220";
     dispatchTrusted(slider, new dom.window.Event("input", { bubbles: true }));
     assert.equal(slider.value, "220");
     assert.equal(slider.style.getPropertyValue("--bcac-volume"), "88%");
-    assert.equal(slider.getAttribute("data-bcac-boost"), "1");
+    assert.equal(dom.window.getComputedStyle(slider).getPropertyValue("--bcac-fill"), nativeColor);
     assert.equal(slider.getAttribute("aria-valuetext"), "220%");
     assert.equal(savedState.volume, 2.2);
     assert.equal(gainWrites.at(-1), 2.2);
@@ -7909,7 +7915,10 @@ async function createVolumeTooltipPage(t, pathname = "/live/test-channel") {
     evalVolumeWheelScripts(dom);
     evalRepoScript(dom, "features", "volumeTooltip.js");
     document.dispatchEvent(new dom.window.Event("DOMContentLoaded", { bubbles: true }));
-    await waitForAsyncCallbacks();
+    // The compressor waits for a second asynchronous response after the options read.
+    await waitForCondition(() =>
+        document.querySelector("#cheese-spanner-audio-compressor .cheese-spanner-player-tooltip")
+    );
     const hover = (id) =>
         document.getElementById(id).dispatchEvent(
             new dom.window.MouseEvent("mouseover", {

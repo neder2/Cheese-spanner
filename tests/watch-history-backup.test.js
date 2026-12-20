@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -11,7 +12,11 @@ const repoRoot = path.join(__dirname, "..");
 
 function load() {
     const context = vm.createContext({ URL, console });
-    for (const filename of ["data.js", "watchHistoryStore.js", "watchHistoryBackup.js"]) {
+    for (const filename of [
+        ...dataScripts.map((file) => file.slice("shared/".length)),
+        "watchHistoryStore.js",
+        "watchHistoryBackup.js",
+    ]) {
         vm.runInContext(fs.readFileSync(path.join(repoRoot, "shared", filename), "utf8"), context, { filename });
     }
     return { api: context.CheeseSpannerWatchHistoryBackup, store: context.CheeseSpannerWatchHistoryStore };

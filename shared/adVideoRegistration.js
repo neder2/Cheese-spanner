@@ -6,7 +6,7 @@
     "use strict";
 
     const CONTENT_SCRIPT = Object.freeze({
-        id: "betterchzzk-ad-video",
+        id: globalThis.CheeseSpannerLegacyIdentifiers.registration.adVideo,
         matches: Object.freeze(["https://chzzk.naver.com/*"]),
         js: Object.freeze(["features/adVideoPage.js"]),
         runAt: "document_start",

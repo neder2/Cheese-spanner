@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -13,6 +14,12 @@ const {
 } = require("./helpers/bct-theme-assertions.js");
 
 const repoRoot = path.join(__dirname, "..");
+const folderViews = [
+    "features/followingFolders/dragController.js",
+    "features/followingFolders/headerView.js",
+    "features/followingFolders/menuView.js",
+    "features/followingFolders/pickerView.js",
+];
 const KEY = "betterchzzk:following-folders:v1";
 const LAYER_SELECTOR = "#cheese-spanner-following-folders-layer";
 const TOAST_SELECTOR = "#cheese-spanner-following-folders-toast";
@@ -53,6 +60,7 @@ function stateOf(...folders) {
 
 function loadPureModule() {
     const context = vm.createContext({});
+    vm.runInContext(readRepoFile("shared/legacyIdentifiers.js"), context);
     vm.runInContext(readRepoFile("shared", "followingFolders.js"), context);
     return context.CheeseSpannerFollowingFolders;
 }
@@ -274,7 +282,9 @@ test("shared module stays DOM- and chrome-independent and the feature writes onl
     for (const name of ["document", "window", "chrome", "navigator", "localStorage", "fetch"]) {
         assert.equal(new RegExp(`\\b${name}\\b`).test(shared), false, `shared module references ${name}`);
     }
-    const feature = stripComments(readRepoFile("features", "followingFolders.js"));
+    const feature = stripComments(
+        [...folderViews, "features/followingFolders.js"].map((file) => readRepoFile(file)).join("\n")
+    );
     assert.match(feature, /settingsStoreSet\("sync", \{ \[STORAGE_KEY\]: state \}/);
     for (const forbidden of [/storageSet\b/, /\.sync\.set\b/, /\bset\(\s*\{\s*\[STORAGE_KEY\]/, /runtimeSendMessage/]) {
         assert.equal(forbidden.test(feature), false, `feature must not write folders directly: ${forbidden}`);
@@ -509,7 +519,7 @@ function loadFeature(dom, chrome, { pin = false, listState = false } = {}) {
     for (const parts of [
         ["features", "routeBridgePage.js"],
         ["shared", "settings.js"],
-        ["shared", "data.js"],
+        ...dataScripts.map((file) => file.split("/")),
         ["shared", "selectors.js"],
         ["content.js"],
         ["shared", "uiTheme.js"],
@@ -520,6 +530,7 @@ function loadFeature(dom, chrome, { pin = false, listState = false } = {}) {
     if (pin) dom.window.eval(readRepoFile("features", "sidebarCustomization.js"));
     if (listState) dom.window.eval(readRepoFile("features", "followingListState.js"));
     const store = installSettingsStore(dom, chrome);
+    for (const file of folderViews) dom.window.eval(readRepoFile(file));
     dom.window.eval(readRepoFile("features", "followingFolders.js"));
     return store;
 }

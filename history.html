@@ -427,7 +427,11 @@
                             </button>
                         </div>
                         <div class="history-list-footer">
-                            <span>모든 달의 시청·채팅·후원 기록 삭제. 복구 불가.</span
+                            <span
+                                >모든 달의 시청·채팅·후원 기록 삭제. 복구 불가.
+                                <span id="historyPendingWatches" hidden
+                                    >방송 확인을 기다리는 시청분도 함께 삭제.</span
+                                > </span
                             ><button id="clearHistory" class="secondary-button danger-button" type="button">
                                 전체 삭제
                             </button>
@@ -458,6 +462,36 @@
                             >
                             <p>프로필·설치 방식에 따라 경로가 다르며 별도 문서가 아닌 브라우저 데이터로 저장</p>
                         </details>
+                        <details class="history-storage-guide" id="historyRollback">
+                            <summary>1.5.2로 되돌리기</summary>
+                            <p id="historyRollbackScope">
+                                1.5.2에서 시청·채팅·후원 기록과 삭제 시점을 읽을 수 있도록 이 프로필에 임시 사본 생성.
+                                1.5.3 이상은 준비 불필요.
+                            </p>
+                            <p>
+                                먼저 시청 탭을 모두 닫고 전환 준비. 완료 후 확장을 삭제하지 않고 같은 ID로 1.5.2를 바로
+                                불러오기. 다시 업데이트할 때는 이 기능이 있는 버전으로 복귀.
+                            </p>
+                            <div class="history-backup-actions">
+                                <button
+                                    id="historyRollbackPrepare"
+                                    type="button"
+                                    class="secondary-button"
+                                    aria-describedby="historyRollbackScope"
+                                >
+                                    1.5.2 전환 준비
+                                </button>
+                                <button id="historyRollbackCancel" type="button" class="secondary-button">
+                                    준비 취소
+                                </button>
+                            </div>
+                            <p
+                                id="historyRollbackStatus"
+                                class="history-import-status"
+                                role="status"
+                                aria-live="polite"
+                            ></p>
+                        </details>
                     </div>
                 </div>
             </section>
@@ -470,11 +504,25 @@
             <p id="message" class="message hidden" role="status" aria-live="polite"></p>
         </main>
         <script src="shared/settings.js"></script>
+        <script src="shared/legacyIdentifiers.js"></script>
+        <script src="shared/data/dateTime.js"></script>
+        <script src="shared/data/titleHistory.js"></script>
+        <script src="shared/data/request.js"></script>
+        <script src="shared/data/requestCache.js"></script>
+        <script src="shared/data/comments.js"></script>
+        <script src="shared/data/watchHistoryReader.js"></script>
+        <script src="shared/data/watchRanges.js"></script>
         <script src="shared/data.js"></script>
         <script src="shared/vodTimeline.js"></script>
         <script src="shared/donationHistory.js"></script>
         <script src="shared/watchHistoryBackup.js"></script>
         <script src="historyBackup.js"></script>
+        <script src="history/formatters.js"></script>
+        <script src="history/calendarView.js"></script>
+        <script src="history/patternView.js"></script>
+        <script src="history/rankingView.js"></script>
+        <script src="history/activityView.js"></script>
+        <script src="history/listView.js"></script>
         <script src="history.js"></script>
     </body>
 </html>

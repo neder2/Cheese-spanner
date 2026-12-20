@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -14,7 +15,7 @@ function evalRepoScript(...parts) {
     dom.window.eval(fs.readFileSync(path.join(repoRoot, ...parts), "utf8"));
 }
 
-evalRepoScript("shared", "data.js");
+for (const file of dataScripts) evalRepoScript(...file.split("/"));
 evalRepoScript("shared", "vodTimeline.js");
 
 const { mergeBroadcastSegment, normalizeVideoDetail, resolveSegmentStartInfo } = dom.window.CheeseSpanner.vodTimeline;

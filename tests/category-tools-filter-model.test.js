@@ -6,7 +6,11 @@ const vm = require("node:vm");
 
 function loadFilterModel() {
     const context = vm.createContext({});
-    for (const file of ["shared/categoryExclusions.js", "features/categoryTools/filterModel.js"]) {
+    for (const file of [
+        "shared/legacyIdentifiers.js",
+        "shared/categoryExclusions.js",
+        "features/categoryTools/filterModel.js",
+    ]) {
         vm.runInContext(fs.readFileSync(path.join(__dirname, "..", file), "utf8"), context);
     }
     return context.CheeseSpanner.categoryToolsFilterModel;
@@ -51,6 +55,11 @@ test("category models, repository and search controller load before their runtim
         "features/categoryTools/filterModel.js",
         "features/categoryTools/repository.js",
         "features/categoryTools/searchController.js",
+        "features/categoryTools/filterSession.js",
+        "features/categoryTools/cardReader.js",
+        "features/categoryTools/exclusionController.js",
+        "features/categoryTools/exclusionView.js",
+        "features/categoryTools/filterView.js",
         "features/categoryTools.js",
     ]) {
         const index = isolated.js.indexOf(file);
@@ -374,7 +383,11 @@ test("category count filters include both boundaries and treat unavailable count
 
 test("tag exclusions compare normalized whole tags only and never partial words", () => {
     const context = vm.createContext({});
-    for (const file of ["shared/categoryExclusions.js", "features/categoryTools/filterModel.js"]) {
+    for (const file of [
+        "shared/legacyIdentifiers.js",
+        "shared/categoryExclusions.js",
+        "features/categoryTools/filterModel.js",
+    ]) {
         vm.runInContext(fs.readFileSync(path.join(__dirname, "..", file), "utf8"), context);
     }
     const exclusions = context.CheeseSpanner.categoryExclusions;

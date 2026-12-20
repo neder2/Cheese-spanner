@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -19,7 +20,7 @@ function createModules(t, rows = "") {
     });
     for (const filename of [
         "shared/settings.js",
-        "shared/data.js",
+        ...dataScripts,
         "content.js",
         "features/chatTools/parser.js",
         "features/chatTools/messageStore.js",

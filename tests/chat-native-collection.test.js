@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -76,7 +77,7 @@ function createModules(t, rows = nativeRow(), { nativeBridge = true } = {}) {
     const { window } = dom;
     load(dom, [
         "shared/settings.js",
-        "shared/data.js",
+        ...dataScripts,
         "content.js",
         ...(nativeBridge ? ["features/chatTimestampPage.js"] : []),
         "features/chatTools/parser.js",
@@ -169,7 +170,7 @@ function createController(t, rows, { url = `/live/${CHANNEL_A}` } = {}) {
     };
     load(dom, [
         "shared/settings.js",
-        "shared/data.js",
+        ...dataScripts,
         "content.js",
         "shared/uiTheme.js",
         "features/routeBridgePage.js",

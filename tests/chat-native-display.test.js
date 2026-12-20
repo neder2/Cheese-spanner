@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -144,7 +145,7 @@ function fixture(t, cases, { url = `/live/${CHANNEL_A}`, options = {}, extra = "
         "features/routeBridgePage.js",
         "features/chatTimestampPage.js",
         "shared/settings.js",
-        "shared/data.js",
+        ...dataScripts,
         "content.js",
         "shared/uiTheme.js",
         "features/chatTools/parser.js",

@@ -224,6 +224,58 @@
         return Boolean(root && (root.matches(".pzp-pc--adbreak") || root.querySelector(".pzp-pc--adbreak")));
     }
 
+    // Only one world owns a gesture. The isolated world also knows the level above 100%.
+    let volumeApplyToken = 0;
+
+    function cancelVolumeWheel() {
+        volumeApplyToken++;
+    }
+
+    function commitVideoVolume(video, ratio) {
+        if (ratio <= 0) {
+            video.volume = 0;
+            video.muted = true;
+            return;
+        }
+        if (video.muted) video.muted = false;
+        video.volume = ratio;
+        if (video.muted) video.muted = false;
+    }
+
+    function scheduleVolumeCommit(video, ratio, token) {
+        const path = location.pathname;
+        const apply = () => {
+            if (token !== volumeApplyToken || location.pathname !== path || !video.isConnected) return;
+            commitVideoVolume(video, ratio);
+        };
+        queueMicrotask(apply);
+        if (typeof requestAnimationFrame === "function") requestAnimationFrame(apply);
+        setTimeout(apply, 0);
+    }
+
+    function applyVolumeWheel(event, step, auxiliary, boost) {
+        if (event.ctrlKey || !Number.isFinite(event.deltaY) || !event.deltaY) return;
+        const controls = getVolumeControlCandidates(event, auxiliary?.root);
+        if (!controls.length) return;
+        const video = auxiliary?.media || getMainVideoElement();
+        if (!(video instanceof HTMLVideoElement) || !getVolumeControlForVideo(controls, video)) return;
+        if (auxiliary ? auxiliary.root.classList.contains("pzp-pc--adbreak") : isNativeAdBreakActive()) return;
+
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        const target = auxiliary?.player || video;
+        const current = target.muted || !Number.isFinite(target.volume) ? 0 : target.volume;
+        const delta = (event.deltaY < 0 ? step : -step) / 100;
+        const requested = boost ? boost(video, current, delta) : current + delta;
+        // Remove binary residue so repeated steps can reach the mute branch.
+        const next = Math.min(1, Math.max(0, Math.round(requested * 1000) / 1000));
+        const token = ++volumeApplyToken;
+        if (boost && current === 1 && next === 1) return;
+        commitVideoVolume(target, next);
+        // Don't let a queued 100% write overwrite a manual slider edit after entering boost.
+        if (target instanceof HTMLVideoElement && !(boost && requested > 1)) scheduleVolumeCommit(target, next, token);
+    }
+
     const soloDisplayEvent = "cheese-spanner:multiview:refresh-volume-display";
     const temporaryChanges = new WeakMap();
     const manualChanges = new WeakSet();
@@ -291,6 +343,8 @@
     }
 
     globalThis.CheeseSpannerVolumeControls = Object.freeze({
+        applyVolumeWheel,
+        cancelVolumeWheel,
         finishTemporaryMainAudio,
         setTemporaryMainAudio,
         preserveManualVolumeEvent: (event) => manualChanges.add(event),

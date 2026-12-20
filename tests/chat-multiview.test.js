@@ -1,3 +1,5 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
+require("../shared/legacyIdentifiers.js");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -19,7 +21,7 @@ const MAIN_CHANNEL = "f".repeat(32);
 const THEME_SCRIPT = "shared/uiTheme.js";
 const SCRIPTS = [
     "shared/settings.js",
-    "shared/data.js",
+    ...dataScripts,
     "content.js",
     "shared/chatMultiview.js",
     "features/chatWeeklyRanking.js",
@@ -2195,7 +2197,7 @@ test("integration: manifest loads the pure model before the isolated top-frame f
     const featureIndex = files.indexOf("features/chatMultiview.js");
     for (const dependency of [
         "shared/settings.js",
-        "shared/data.js",
+        ...dataScripts,
         "content.js",
         THEME_SCRIPT,
         "shared/chatMultiview.js",

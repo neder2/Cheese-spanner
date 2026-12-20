@@ -1,3 +1,4 @@
+require("../shared/legacyIdentifiers.js");
 const assert = require("node:assert/strict");
 const test = require("node:test");
 require("../shared/settings.js");

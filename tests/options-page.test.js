@@ -707,6 +707,36 @@ test("options retain responsive popup controls and visible keyboard focus", (t) 
     }
 });
 
+test("keyboard focus stays between the current toolbar and save row without moving visible controls", async (t) => {
+    const dom = createDom("options.html", "options.html");
+    t.after(() => dom.window.close());
+    const w = dom.window;
+    const { document } = w;
+    const moves = [];
+    w.scrollBy = ({ top }) => moves.push(top);
+    evalRepoScript(dom, "shared", "settings.js");
+    evalRepoScript(dom, "options.js");
+    const focus = async (key, top, shiftKey = false) => {
+        const field = queryOption(document, key);
+        field.getBoundingClientRect = () => ({ top, bottom: top + 24, height: 24 });
+        document.activeElement.dispatchEvent(new w.KeyboardEvent("keydown", { key: "Tab", shiftKey, bubbles: true }));
+        field.focus();
+        await new Promise((resolve) => w.requestAnimationFrame(resolve));
+        assert.equal(document.activeElement, field);
+    };
+    document.querySelector(".settings-toolbar").getBoundingClientRect = () => ({ bottom: 140 });
+    document.querySelector(".save-row").getBoundingClientRect = () => ({ top: 535 });
+    await focus("offlineLiveReloadEnabled", 554);
+    assert.equal(moves.length, 1);
+    assert.ok(moves[0] >= 43);
+    await focus("rewardAutoCollectEnabled", 260, true);
+    assert.equal(moves.length, 1);
+    document.querySelector(".settings-toolbar").getBoundingClientRect = () => ({ bottom: 180 });
+    await focus("autoQualityEnabled", 150, true);
+    assert.equal(moves.length, 2);
+    assert.ok(moves[1] <= -30);
+});
+
 test("restored and keyboard-selected tabs scroll into view without moving the page", (t) => {
     const dom = createDom("options.html", "options.html");
     t.after(() => dom.window.close());
@@ -1743,6 +1773,29 @@ test("settings search combines words within the same setting in either order", a
     assert.equal(search("videoRecorderFolder autoQualityPreferred"), "0개 항목");
 });
 
+test("wheel boost is opt-in, follows the wheel switch and saves independently of the compressor", async (t) => {
+    const chrome = createFakeChrome();
+    const dom = createDom("options.html", "options.html", chrome);
+    t.after(() => dom.window.close());
+    evalRepoScript(dom, "shared", "settings.js");
+    evalRepoScript(dom, "options.js");
+    await waitForAsyncCallbacks();
+    const { document } = dom.window;
+    const wheel = queryOption(document, "volumeWheelEnabled");
+    const boost = queryOption(document, "volumeWheelBoostEnabled");
+    assert.equal(boost.checked, false);
+    assert.equal(boost.disabled, false);
+    boost.click();
+    wheel.click();
+    assert.equal(boost.disabled, true);
+    wheel.click();
+    assert.equal(boost.checked, true);
+    document.getElementById("save").click();
+    await waitForCondition(() => chrome.testState.sync.volumeWheelBoostEnabled === true);
+    await waitForCondition(() => document.getElementById("notice").dataset.state === "saved");
+    assert.equal(queryOption(document, "audioCompressorEnabled").checked, false);
+});
+
 test("compressor presets edit the existing six controls and follow save, discard, custom and disabled states", async (t) => {
     const chrome = createFakeChrome({ sync: { audioCompressorEnabled: true } });
     const dom = createDom("options.html", "options.html", chrome);
@@ -1769,6 +1822,7 @@ test("compressor presets edit the existing six controls and follow save, discard
     set("light");
     document.getElementById("save").click();
     await waitForCondition(() => chrome.testState.sync.audioCompressorRatio === 2);
+    await waitForCondition(() => document.getElementById("notice").dataset.state === "saved");
     assert.equal(chrome.testState.sync.audioCompressorThreshold, -10);
     assert.equal(chrome.testState.sync.audioCompressorKnee, 4);
     assert(!Object.hasOwn(chrome.testState.sync, "compressorPreset"));

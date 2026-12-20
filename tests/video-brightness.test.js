@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
@@ -45,7 +46,7 @@ function fixture(t, sync = { videoBrightnessEnabled: true }, path = "/live/test-
             ? { x: 0, y: 0, left: 0, top: 0, width: 1280, height: 720, right: 1280, bottom: 720 }
             : { x: 0, y: 0, left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 };
     };
-    for (const file of ["shared/settings.js", "shared/data.js", "content.js", "shared/uiTheme.js"]) {
+    for (const file of ["shared/settings.js", ...dataScripts, "content.js", "shared/uiTheme.js"]) {
         w.eval(readRepoFile(file));
     }
     w.eval(readRepoFile("features/videoBrightness.js"));

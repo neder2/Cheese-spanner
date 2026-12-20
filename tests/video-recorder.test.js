@@ -1,3 +1,5 @@
+const { dataSource } = require("./helpers/data-scripts.js");
+require("../shared/legacyIdentifiers.js");
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
@@ -217,7 +219,7 @@ function fixture(
     };
 
     w.eval(readRepoFile("shared", "settings.js"));
-    w.eval(readRepoFile("shared", "data.js"));
+    w.eval(dataSource());
     w.eval(readRepoFile("content.js"));
     w.eval(readRepoFile("features", "videoRecorder.js"));
     t.after(async () => {

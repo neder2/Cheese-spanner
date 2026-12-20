@@ -17,7 +17,8 @@
         startStorageChangeListener,
         storageGet,
     } = CheeseSpanner.utils;
-    const FAST_WAIT_KEY = globalThis.CheeseSpannerLiveStart?.FAST_WAIT_KEY || "betterchzzk:live-start-fast-wait";
+    const FAST_WAIT_KEY =
+        globalThis.CheeseSpannerLiveStart?.FAST_WAIT_KEY || globalThis.CheeseSpannerLegacyIdentifiers.local.fastWait;
     const PLAYER_SELECTOR = "[class*='_player_']";
     const END_SELECTOR = `#layout-body ${PLAYER_SELECTOR} :is(p, strong)`;
     const POLL_MS = 30000;

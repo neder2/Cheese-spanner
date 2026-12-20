@@ -50,6 +50,139 @@ test("sidebar row churn does not schedule a known broadcast grid, while discover
     );
 });
 
+test("steady cards keep their IDs and a plain text update invalidates only the changed card without filters", async (t) => {
+    const f = createFixture(t);
+    await f.apply();
+    const records = await recordMutations(f, () => f.apply());
+    assert.equal(records.filter((r) => r.attributeName === "data-bcgt-card-id").length, 0);
+    const card = f.document.getElementById("card-1");
+    const text = card.querySelector(".title strong").firstChild;
+    text.data = "바뀐 방제";
+    const update = { type: "characterData", target: text };
+    const ignore = (list) => f.observer().shouldIgnoreMutations(list);
+    assert.equal(ignore([update]), true);
+    const replacement = { type: "childList", target: text.parentElement, addedNodes: [text], removedNodes: [] };
+    assert.equal(ignore([replacement]), true);
+    assert.equal(ignore([{ ...replacement, removedNodes: [f.document.createElement("img")] }]), false);
+    const href = { type: "attributes", target: card.querySelector(".thumb"), attributeName: "href" };
+    assert.equal(ignore([update, href]), false);
+    const input = f.document.querySelector('#cheese-spanner-category-tools input[type="search"]');
+    input.value = "바뀐";
+    input.dispatchEvent(new f.window.Event("input", { bubbles: true }));
+    input.dispatchEvent(new f.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await f.apply();
+    assert.deepEqual(f.visibleCardIds(), ["card-1"]);
+    text.data = "다른 방제";
+    assert.equal(ignore([update]), false);
+    assert.equal(ignore([replacement]), false);
+    await f.apply();
+    assert.deepEqual(f.visibleCardIds(), []);
+});
+
+test("search-only text mutations skip the grid only while every positive and negative word has the same match", async (t) => {
+    const f = createFixture(t, { cards: 5 });
+    await f.apply();
+    const input = f.document.querySelector('#cheese-spanner-category-tools input[type="search"]');
+    const search = async (text) => {
+        input.value = text;
+        input.dispatchEvent(new f.window.Event("input", { bubbles: true }));
+        input.dispatchEvent(new f.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+        await f.apply();
+    };
+    const ignore = (...records) => f.observer().shouldIgnoreMutations(records);
+    const card = f.document.getElementById("card-2");
+    const label = card.querySelector(".title strong");
+    const viewers = Array.from(card.children).find((el) => el.textContent === "102명");
+    assert.ok(viewers);
+    const edit = (el, text) => {
+        el.firstChild.data = text;
+        return { type: "characterData", target: el.firstChild };
+    };
+    const replace = (el, text) => {
+        const previous = el.firstChild;
+        el.textContent = text;
+        return { type: "childList", target: el, addedNodes: [el.firstChild], removedNodes: [previous] };
+    };
+    await search("channel 고유어 -제외어");
+    assert.deepEqual(f.visibleCardIds(), []);
+    assert.equal(ignore(edit(viewers, "510명")), true);
+    assert.equal(ignore(replace(viewers, "511명")), true);
+    assert.equal(ignore(edit(label, "고유어 입니다")), false);
+    await f.apply();
+    assert.deepEqual(f.visibleCardIds(), ["card-2"]);
+    assert.equal(ignore(edit(label, "고유어 변경"), edit(viewers, "512명")), true);
+    assert.equal(ignore(replace(label, "고유어와 제외어")), false);
+    await f.apply();
+    assert.deepEqual(f.visibleCardIds(), []);
+    assert.equal(ignore(edit(label, "고유어 다시")), false);
+    await f.apply();
+    assert.deepEqual(f.visibleCardIds(), ["card-2"]);
+    assert.equal(
+        ignore(edit(viewers, "513명"), {
+            type: "attributes",
+            target: card.querySelector(".thumb"),
+            attributeName: "href",
+        }),
+        false
+    );
+    await search("513명");
+    assert.deepEqual(f.visibleCardIds(), ["card-2"]);
+    assert.equal(ignore(edit(viewers, "514명")), false);
+    await f.apply();
+    assert.deepEqual(f.visibleCardIds(), []);
+});
+
+test("metadata may supply another word so a changed DOM hit needs evaluation even when DOM alone never matched", async (t) => {
+    const f = createFixture(t, { cards: 4 });
+    const card = f.document.getElementById("card-1");
+    const label = card.querySelector(".title strong");
+    label.textContent = "일반 방송";
+    await f.apply();
+    const input = f.document.querySelector('#cheese-spanner-category-tools input[type="search"]');
+    input.value = "Title 추가검색";
+    input.dispatchEvent(new f.window.Event("input", { bubbles: true }));
+    input.dispatchEvent(new f.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    await f.apply();
+    assert.deepEqual(f.visibleCardIds(), []);
+    label.firstChild.data = "추가검색을 위한 이름";
+    assert.equal(f.observer().shouldIgnoreMutations([{ type: "characterData", target: label.firstChild }]), false);
+    await f.apply();
+    assert.deepEqual(f.visibleCardIds(), ["card-1"]);
+});
+
+for (const wrapper of ["document", "stage"]) {
+    test("short broadcast grids never treat the entire " + wrapper + " as a single card", async (t) => {
+        const f = createFixture(t, { cards: 4 });
+        const { document } = f;
+        const grid = document.getElementById("grid");
+        const outer = wrapper === "document" ? document.documentElement : document.createElement("div");
+        if (wrapper === "stage") {
+            grid.before(outer);
+            outer.append(grid);
+        }
+        // Styles are direct children of HTML in the extension and toolbar wrappers can have unrelated children.
+        for (let i = 0; i < 30; i++) outer.append(document.createElement(wrapper === "document" ? "style" : "div"));
+        outer.getBoundingClientRect = () => grid.getBoundingClientRect();
+        document.body.getBoundingClientRect = () => grid.getBoundingClientRect();
+        await f.apply();
+        const marked = () => Array.from(document.querySelectorAll('[data-bcgt-card="1"]'), (card) => card.id);
+        assert.deepEqual(marked(), ["card-0", "card-1", "card-2", "card-3"]);
+        const input = document.querySelector('#cheese-spanner-category-tools input[type="search"]');
+        const search = async (query) => {
+            input.value = query;
+            input.dispatchEvent(new f.window.Event("input", { bubbles: true }));
+            input.dispatchEvent(new f.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+            await f.apply();
+            assert.equal(input.closest("[data-bcgt-hide]"), null);
+            assert.equal(grid.closest("[data-bcgt-hide]"), null);
+        };
+        await search("없는방송");
+        assert.deepEqual(f.visibleCardIds(), []);
+        await search("Title");
+        assert.equal(f.visibleCardIds().length, 4);
+    });
+}
+
 test("steady global list applies reuse the found sort row and tab line instead of walking every page link", async (t) => {
     const fixture = createFixture(t);
     await fixture.apply();

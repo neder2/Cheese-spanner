@@ -1,3 +1,4 @@
+const { dataSource } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
@@ -110,7 +111,7 @@ function fixture(t, sync = { ambientEnabled: true }, path = "/live/test-channel"
     const panels = () => [doc.getElementById("sidebar").outerHTML, doc.getElementById("aside-chatting").outerHTML];
     const nativePanels = panels();
     w.eval(readRepoFile("shared", "settings.js"));
-    w.eval(readRepoFile("shared", "data.js"));
+    w.eval(dataSource());
     w.eval(readRepoFile("content.js"));
     w.eval(readRepoFile("features", "ambientGlow.js"));
     t.after(() => {

@@ -3,7 +3,7 @@
 
     const root = (globalThis.CheeseSpanner = globalThis.CheeseSpanner || {});
     const MESSAGE_TYPE = "cheese-spanner:category-exclusions";
-    const STORAGE_KEY = "betterchzzkCategoryExclusionsV1";
+    const STORAGE_KEY = globalThis.CheeseSpannerLegacyIdentifiers.local.categoryExclusions;
     const VERSION = 1;
     const MAX_CATEGORIES = 100;
     const CATEGORY_FIELDS = ["categoryType", "categoryId", "categoryValue"];
