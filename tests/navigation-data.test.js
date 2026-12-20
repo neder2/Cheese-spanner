@@ -1,3 +1,4 @@
+const { dataScripts, dataSource } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -48,7 +49,7 @@ function evaluateFeature(fileName, { url, options = {}, utils = {}, namespaces =
             ...options,
         }),
     };
-    window.eval(fs.readFileSync(path.join(repoRoot, "shared/data.js"), "utf8"));
+    window.eval(dataSource());
     window.eval(fs.readFileSync(path.join(repoRoot, "content.js"), "utf8"));
     window.CheeseSpanner = {
         ...namespaces,
@@ -135,6 +136,32 @@ function evaluateFeature(fileName, { url, options = {}, utils = {}, namespaces =
     window.eval(instrumented);
     return { dom, hooks: window.__navigationDataHooks };
 }
+
+test("channel video pages are released on navigation, page hide and the last route subscriber leaving", (t) => {
+    const { window } = new JSDOM("<!doctype html>", {
+        url: "https://chzzk.naver.com/one/videos",
+        runScripts: "outside-only",
+    });
+    t.after(() => window.close());
+    for (const file of [...dataScripts, "content.js"]) {
+        window.eval(fs.readFileSync(path.join(repoRoot, file), "utf8"));
+    }
+    const { channelVideoPages, startPageChangeDetection } = window.CheeseSpanner.utils;
+    const stopFirst = startPageChangeDetection(() => {});
+    const stopLast = startPageChangeDetection(() => {});
+    const current = channelVideoPages.open("one", "search");
+    stopFirst();
+    assert.equal(channelVideoPages.open("one", "monthly"), current);
+    window.history.replaceState({}, "", "/two/videos");
+    window.dispatchEvent(new window.Event("popstate"));
+    assert.equal(current.pages, null);
+    const next = channelVideoPages.open("two", "monthly");
+    window.dispatchEvent(new window.Event("pagehide"));
+    assert.equal(next.pages, null);
+    const restored = channelVideoPages.open("two", "search");
+    stopLast();
+    assert.equal(restored.pages, null);
+});
 
 test("category metadata backs off persistent failures and recovers", async () => {
     let requestCount = 0;

@@ -2,29 +2,8 @@ const assert = require("node:assert/strict");
 const test = require("node:test");
 const fakeIDB = require("fake-indexeddb");
 const { harness, request, mutation } = require("./helpers/watch-history-background.js");
+const { openWorker, rollingSnapshot, trackDatabase } = require("./helpers/watch-history-database.js");
 const { NOW, ENTERED, load, snapshot, chat, plain } = require("./helpers/watch-history-backup-fixture.js");
-
-function openWorker({ indexedDB = new fakeIDB.IDBFactory(), local = {} } = {}) {
-    const h = harness({ indexedDB, local });
-    const { watchHistoryStorage: storage } = h.context.CheeseSpanner.utils;
-    const live = { id: h.sender.id, frameId: 0, tab: { id: 2 }, url: "https://chzzk.naver.com/live/channel-a" };
-    const query = (since = 0) => ({ type: storage.readType, version: 1, since });
-    return {
-        ...h,
-        indexedDB,
-        storage,
-        live,
-        query,
-        restart: () => openWorker({ indexedDB, local }),
-        read: h.context.readWatchHistory,
-        mutate: h.context.enqueueWatchHistoryMutation,
-        view: async (since, sender) => {
-            const response = await h.send(query(since), sender);
-            assert.equal(response.ok, true);
-            return plain(response.history);
-        },
-    };
-}
 
 function oldRows(count) {
     return Array.from({ length: count }, (_, index) => ({
@@ -44,37 +23,6 @@ function fragmentedSession() {
             return { startAt, endAt: startAt + 300 };
         }),
     };
-}
-
-// One-second samples separated by real one-millisecond gaps, all on the same KST date.
-function rollingSnapshot(count, id = "live:100", windowSize = 200) {
-    const enteredAt = NOW - 9_000_000;
-    const op = snapshot({ id, sessionId: "tab-" + id, enteredAt, seconds: count });
-    op.entry.lastWatchedAt = op.session.leftAt = enteredAt + count * 1001;
-    const length = Math.min(windowSize, count);
-    op.session.watchedRanges = Array.from({ length }, (_, i) => {
-        const endAt = enteredAt + (i + 1 + count - length) * 1001;
-        return { startAt: endAt - 1000, endAt };
-    });
-    return op;
-}
-
-function trackDatabase(t) {
-    const calls = [];
-    for (const method of ["get", "getAll", "put", "add", "delete", "clear"]) {
-        const original = fakeIDB.IDBObjectStore.prototype[method];
-        t.mock.method(fakeIDB.IDBObjectStore.prototype, method, function (...args) {
-            const key = method === "put" || method === "add" ? args[0]?.entry?.id || args[1] : args[0];
-            calls.push([this.name, method, key]);
-            return original.apply(this, args);
-        });
-    }
-    const openCursor = fakeIDB.IDBIndex.prototype.openCursor;
-    t.mock.method(fakeIDB.IDBIndex.prototype, "openCursor", function (...args) {
-        calls.push([this.name, "openCursor"]);
-        return openCursor.apply(this, args);
-    });
-    return calls;
 }
 
 for (const shape of ["array", "map", "recent"]) {
@@ -445,6 +393,78 @@ test("a committed bulk deletion rereads only newer survivors for the exact page 
     assert.equal((await h.view(page.updatedAt)).partial, true);
     await h.mutate({ kind: "clearHistory", cutoffAt: NOW });
     assert.deepEqual((await h.view(before.updatedAt)).entries, {});
+});
+
+test("only a verified history page can request packed ranges and every millisecond survives the round trip", async () => {
+    const h = openWorker();
+    const query = { ...h.query(), view: "page" };
+    for (const sender of [h.live, { ...h.sender, frameId: 1 }, { ...h.sender, documentId: "" }]) {
+        assert.equal((await h.send(query, sender)).ok, false);
+    }
+    assert.equal((await h.send({ ...query, channelId: "b".repeat(32) })).ok, false);
+    assert.deepEqual(h.counts(), { reads: 0, writes: 0 });
+    await h.mutate(rollingSnapshot(200));
+    await h.mutate(rollingSnapshot(300));
+    await h.mutate(rollingSnapshot(200, "live:101"));
+    const original = await h.view(0);
+    const ranges = (history, id = "live:100") => history.entries[id].sessionDetails[0].watchedRanges;
+    const wire = plain(await h.send(query));
+    assert.equal(wire.ok, true);
+    assert.equal(ranges(wire.history).deltaMs.length, 600);
+    assert.deepEqual(ranges(wire.history).deltaMs.slice(0, 6), [ranges(original)[0].startAt, 1000, 1, 1000, 1, 1000]);
+    assert.deepEqual(ranges(wire.history, "live:101"), ranges(original, "live:101"));
+    assert.deepEqual(ranges(await h.view(0, h.live)), ranges(original));
+    assert.deepEqual(await h.view(0), original);
+    const runtime = h.context.chrome.runtime;
+    runtime.sendMessage = (message, reply) => h.send(message).then((result) => reply(plain(result)));
+    const read = (since = 0) => h.storage.read(h.context.chrome.storage.local, { since, view: "page" });
+    assert.deepEqual(plain(await read()), original);
+    await h.mutate(rollingSnapshot(400));
+    const patch = await read(original.updatedAt);
+    assert.equal(patch.partial, true);
+    assert.deepEqual(plain(patch), await h.view(original.updatedAt));
+    const all = await h.view(0);
+    assert.deepEqual(plain(h.storage.patch(original, patch)).entries, all.entries);
+    assert.deepEqual(await h.restart().view(0), all);
+});
+
+test("page range encoding bounds, rejects damaged pairs and preserves tombstones and full-precision values", async () => {
+    const h = openWorker();
+    const all = rollingSnapshot(8192, "live:100", 8192).session.watchedRanges;
+    const fractional = all.map(({ startAt, endAt }) => ({ startAt: startAt + 0.5, endAt }));
+    const snapshot = {
+        partial: true,
+        updatedAt: 50,
+        entries: {
+            "live:100": { sessionDetails: [{ watchedRanges: all }, { watchedRanges: fractional }] },
+            "live:101": null,
+        },
+    };
+    const compact = h.storage.packPage(snapshot);
+    const [encoded, direct] = compact.entries["live:100"].sessionDetails;
+    assert.equal(encoded.watchedRanges.deltaMs.length, 16384);
+    assert.equal(snapshot.entries["live:100"].sessionDetails[0].watchedRanges, all);
+    assert.equal(direct.watchedRanges, fractional);
+    assert.equal(compact.entries["live:101"], null);
+    h.context.chrome.runtime.sendMessage = (_, reply) => reply({ ok: true, history: compact });
+    const read = () => h.storage.read(h.context.chrome.storage.local, { since: 10, view: "page" });
+    assert.deepEqual(plain(await read()), snapshot);
+    for (const invalid of [
+        [],
+        [1],
+        [-1, 1],
+        [0, 100],
+        [10, 0],
+        [10, 5, -1, 2],
+        [1, "2"],
+        [1, 0.5],
+        [Number.MAX_SAFE_INTEGER, 2],
+        [8.64e15 - 3, 2, 1, 1],
+        Array(16386).fill(1),
+    ]) {
+        encoded.watchedRanges.deltaMs = invalid;
+        await assert.rejects(read(), /Invalid watch range/);
+    }
 });
 
 test("only trusted readers can request history, and a CHZZK frame cannot choose the history page projection", async () => {

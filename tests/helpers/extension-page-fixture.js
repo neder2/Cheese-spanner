@@ -1,10 +1,11 @@
+const { dataScripts } = require("./data-scripts.js");
 const fs = require("node:fs");
 const path = require("node:path");
 const { JSDOM } = require("jsdom");
 const { waitForCondition } = require("./wait-for-condition.js");
 const { forwardSettingsStore } = require("./settings-store-emulation.js");
 
-require("../../shared/data.js");
+for (const file of dataScripts) require("../../" + file);
 require("../../shared/watchHistoryStore.js");
 
 const watchHistoryStore = globalThis.CheeseSpannerWatchHistoryStore;
@@ -127,7 +128,23 @@ function createDom(htmlFile, urlPath, chrome) {
 }
 
 function evalRepoScript(dom, ...parts) {
-    dom.window.eval(readRepoFile(...parts));
+    const file = parts.join("/");
+    if (file === "history.js") {
+        dom.window.eval(require("./history-scripts.js").historyPageSource());
+        return;
+    }
+    if (file === "shared/data.js" && !dom.window.CheeseSpannerData) {
+        for (const dependency of dataScripts) dom.window.eval(readRepoFile(dependency));
+        return;
+    }
+    const source = readRepoFile(...parts);
+    if (
+        file !== "shared/legacyIdentifiers.js" &&
+        source.includes("CheeseSpannerLegacyIdentifiers") &&
+        !dom.window.CheeseSpannerLegacyIdentifiers
+    )
+        dom.window.eval(readRepoFile("shared/legacyIdentifiers.js"));
+    dom.window.eval(source);
 }
 
 function evalFeatureModules(dom, folder) {

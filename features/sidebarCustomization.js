@@ -22,7 +22,7 @@
  * 옵션 키: sidebarCheeseFarmHidden, followingPinEnabled, followingPinOfflineToTopEnabled, followingOfflineHidden.
  *   sidebarPopularCategoriesHidden, sidebarUpcomingScheduleHidden, sidebarPartnerStreamersHidden,
  *   sidebarServiceLinksHidden.
- * 저장 키: chrome.storage.sync.betterchzzkPinnedFollowingChannelIds (채널 ID 배열, 최대 64개).
+ * 저장 키: chrome.storage.sync의 고정 채널 목록 (채널 ID 배열, 최대 64개).
  * DOM 마커: #cheese-spanner-sidebar-customization-style, #cheese-spanner-following-pin-mode, data-bcsf-* 속성.
  */
 (() => {
@@ -44,7 +44,7 @@
         startPageChangeDetection,
     } = CheeseSpanner.utils;
 
-    const STORAGE_KEY = "betterchzzkPinnedFollowingChannelIds";
+    const STORAGE_KEY = globalThis.CheeseSpannerLegacyIdentifiers.sync.pinnedChannels;
     const MAX_PINNED_CHANNELS = 64;
     const MAX_PIN_WRITE_ATTEMPTS = 3;
     const STYLE_ID = "cheese-spanner-sidebar-customization-style";

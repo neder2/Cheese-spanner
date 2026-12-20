@@ -27,19 +27,8 @@
  *   cheese-spanner-category-filter-chips(적용 조건 줄),
  *   cheese-spanner-category-tools-fallback(정렬 줄을 못 찾을 때 대체 호스트), cheese-spanner-category-tools-style;
  *   data-bcgt-* 프리픽스 속성들(카드/주입/숨김/순서/배지 마킹용).
- * 구조 (위→아래 순서):
- *   - 상수/전역 상태, CheeseSpanner.utils 구조분해, 옵션 게터 함수들.
- *   - 라우트 판별(getRoute)과 탭 줄·정렬 줄·콘텐츠 좌표 탐색 함수들.
- *   - 카드 링크/그리드 탐색과 카드 엔트리 생성(findGrid, getCardEntries 등).
- *   - repository.js가 소유하는 메타데이터·팔로워 조회를 화면의 대상 ID와 연결한다.
- *   - 종류별 필터 상태(filterStates의 mode·min·max)와 검색 단어, 팔로워 배지 갱신 대상 DOM을 관리한다.
- *   - 필터 모델(categoryTools/filterModel.js)의 모드·조건 문구·검색 단어·탭 기록 계산을 이용한 필터 메뉴
- *     빌드(buildMenu)와 위치 계산(positionMenu), 적용 조건 줄(syncAppliedConditions)과 탭 기록 저장·복원.
- *   - 주입 카드 생성(buildInjectedCard/buildInjectedLiveCard)과 팔로워·경과시간 배지 동기화.
- *   - 툴바 빌드/마운트(buildToolbar, mountToolbar)와 메인 적용 루프(applyTools).
- *     searchController.js는 다음 페이지 탐색·대기·취소를 소유하고 화면은 스크롤 여유를 전달한다.
- *   - MutationObserver 설정(startObserver)과 전역 리스너 설치/해체, 런타임 설치/해체(installRuntime/teardownRuntime).
- *   - 옵션 변경 반영(applyOptions)과 초기 구동(bindFeatureOptions, onReady).
+ * categoryTools/가 카드 판독·제외 요청과 화면·필터 메뉴·세션을 담당한다.
+ * 이 파일은 라우트와 DOM 수명, 적용 예약과 카드 갱신을 조정한다.
  */
 (() => {
     const BAR_ID = "cheese-spanner-category-tools";
@@ -83,8 +72,6 @@
         "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2080%2080'%3E%3Crect%20width='80'%20height='80'%20rx='40'%20fill='%23E7EAEE'/%3E%3Ccircle%20cx='40'%20cy='31'%20r='14'%20fill='%239DA5B6'/%3E%3Cpath%20d='M18%2068c3-15%2015-24%2022-24s19%209%2022%2024'%20fill='%239DA5B6'/%3E%3C/svg%3E";
     const APPLIED_CONDITIONS_ID = "cheese-spanner-category-filter-chips";
     const SEARCH_HINT_ID = "cheese-spanner-category-search-hint";
-    // 검색어·숫자·등급 조건은 이 탭의 사이트 sessionStorage에 목록 주소별로 둔다(탭을 닫으면 사라진다).
-    const LIST_FILTER_SESSION_KEY = "betterChzzkListFilterSession";
     let currentQuery = "";
     let filterStates = null;
     let durationFilterAvailable = true;
@@ -130,11 +117,7 @@
     // 그 값은 지금 판정에만 쓰고 기억을 덮지 않는다.
     let confirmedGlobalSort = { routeKey: "", key: "", staleKey: "" };
     const tabLineCache = new Map();
-    // 카드 링크의 카테고리·태그 해석은 href 문자열에만 달려 있어 문자열마다 한 번만 한다.
-    const HREF_PARSE_CACHE_LIMIT = 2000;
-    const categoryHrefCache = new Map();
-    const tagHrefCache = new Map();
-    let cardHrefMemo = null;
+
     let tagSearchHiddenHost = null;
     let tagSearchAnchor = null;
     let runtimeInstalled = false;
@@ -143,42 +126,28 @@
     let injectedRenderKey = "";
     let injectedRenderLimit = 24;
     let pendingInjectedRender = false;
-    let categoryState = null;
-    let categoryKeys = new Set();
-    let categoryTagKeys = new Set();
-    let categoryStateEpoch = 0;
-    let categoryStoreGeneration = 0;
-    let categoryReadGeneration = 0;
-    const CATEGORY_ENTRY_RETRY_DELAYS = [200, 800, 1800];
-    let categoryReadRetryTimer = 0;
-    let categoryStoreLoading = false;
-    let categoryStoreError = null;
-    let categorySubscription = null;
-    let removeCategoryListener = null;
-    let categoryStateRestored = false;
+    const exclusions = {
+        state: null,
+        keys: new Set(),
+        tagKeys: new Set(),
+        stateEpoch: 0,
+        storeGeneration: 0,
+        storeLoading: false,
+        storeError: null,
+        stateRestored: false,
+        addView: null,
+        summaryView: null,
+        pending: new Map(),
+    };
+
     const CATEGORY_ADD_ID = "cheese-spanner-category-add-panel";
     const CATEGORY_SUMMARY_ID = "cheese-spanner-category-exclusions";
-    const CATEGORY_APPLY_KEY = Symbol("setApplied");
+
     const TAG_RESULTS_PER_PAGE = 50;
-    let categorySummaryHost = null;
-    let categoryAddView = null;
-    let categorySummaryView = null;
-    let categorySearchGeneration = 0;
+
     let documentEnded = false;
-    const categoryPending = new Map();
+
     const injectedCategoryBindings = new WeakMap();
-    const {
-        MESSAGE_TYPE: CATEGORY_MESSAGE_TYPE,
-        STORAGE_KEY: CATEGORY_STORAGE_KEY,
-        TAG_TYPE: CATEGORY_TAG_TYPE,
-        categoryKey,
-        normalizeCategory,
-        tagMatchKey,
-        createTagExclusion,
-        isTagExclusion,
-        normalizeState: normalizeCategoryState,
-        createEmptyState: createEmptyCategoryState,
-    } = CheeseSpanner.categoryExclusions;
 
     // 검색/필터 자동 탐색은 화면 아래 여유가 생기면 멈췄다가 바닥 근처에서 이어서 탐색한다.
     const AUTO_LOAD_BOTTOM_MARGIN_PX = 600;
@@ -206,28 +175,18 @@
     } = CheeseSpanner.utils;
     const {
         FILTER_KINDS,
-        STREAMER_GRADES,
         STREAMER_GRADE_LABELS,
         normalizeStreamerGrades,
         passesCountRange,
-        parseFilterInputForKind,
-        formatFilterInputForKind,
-        getFilterPresetValues,
         createFilterState,
         effectiveRange,
         isActiveRange,
-        setFilterMode,
-        setFilterSingleValue,
-        setFilterRangeValue,
-        formatConditionValue,
         formatConditionLabel,
         normalizeSearchText,
         parseSearchTerms,
         hasSearchTerms,
         matchesSearchTerms,
         removeSearchTerm,
-        readListFilterSession,
-        writeListFilterRoute,
         passesCategoryExclusions,
         passesTagExclusions,
     } = CheeseSpanner.categoryToolsFilterModel;
@@ -344,919 +303,17 @@
     function hasCategoryExclusions() {
         return (
             isCategoryExclusionRoute() &&
-            categoryState !== null &&
-            categoryState.applied !== false &&
-            categoryKeys.size > 0
+            exclusions.state !== null &&
+            exclusions.state.applied !== false &&
+            exclusions.keys.size > 0
         );
-    }
-
-    function isContextInvalidatedError(error) {
-        return (
-            /Extension context invalidated/i.test(String(error?.message || error || "")) ||
-            (Boolean(globalThis.chrome?.runtime) &&
-                Object.hasOwn(globalThis.chrome.runtime, "id") &&
-                !globalThis.chrome.runtime.id)
-        );
-    }
-
-    function categoryErrorText(error) {
-        if (!error) return "";
-        if (error.code === "context-invalidated") return "확장이 새로고침되어 페이지 새로고침이 필요해요.";
-        if (error.code === "limit-reached") return "카테고리는 최대 100개까지 제외 가능. 기존 항목 해제 후 재선택.";
-        if (error.code === "invalid-stored-state" || error.code === "unsupported-version")
-            return "제외 목록 확인 실패(기존 목록 보존됨, 다시 불러오기 가능).";
-        return error.kind === "get" ? "제외 목록 불러오기 실패." : "제외 목록 변경사항 저장 실패. 다시 시도해 주세요.";
-    }
-
-    function sendCategoryOperation(operation) {
-        return new Promise((resolve, reject) => {
-            try {
-                if (typeof globalThis.chrome?.runtime?.sendMessage !== "function") {
-                    reject(new Error("storage-unavailable"));
-                    return;
-                }
-                if (Object.hasOwn(globalThis.chrome.runtime, "id") && !globalThis.chrome.runtime.id) {
-                    reject(new Error("context-invalidated"));
-                    return;
-                }
-                chrome.runtime.sendMessage({ type: CATEGORY_MESSAGE_TYPE, version: 1, operation }, (response) => {
-                    const error = chrome.runtime.lastError;
-                    if (error || response == null) {
-                        reject(
-                            new Error(isContextInvalidatedError(error) ? "context-invalidated" : "message-unavailable")
-                        );
-                        return;
-                    }
-                    const state = response?.ok === true ? normalizeCategoryState(response.state) : null;
-                    if (!state) {
-                        reject(
-                            new Error(
-                                response?.ok === false && typeof response.error === "string"
-                                    ? response.error
-                                    : "invalid-stored-state"
-                            )
-                        );
-                        return;
-                    }
-                    resolve(state);
-                });
-            } catch (error) {
-                reject(new Error(isContextInvalidatedError(error) ? "context-invalidated" : "message-unavailable"));
-            }
-        });
-    }
-
-    function acceptCategoryState(state) {
-        if (documentEnded || (categoryStateRestored && categoryState && state.revision < categoryState.revision))
-            return;
-        // 구독을 쉬는 동안 키가 삭제·재생성될 수 있어 새 구독의 첫 정상 자료부터 revision을 비교한다.
-        categoryStateRestored = true;
-        const changed = JSON.stringify(categoryState) !== JSON.stringify(state);
-        categoryState = state;
-        categoryKeys = new Set(state.categories.map(categoryKey));
-        categoryTagKeys = new Set(
-            state.categories.filter(isTagExclusion).map((category) => tagMatchKey(category.categoryId))
-        );
-        categoryTagKeys.delete("");
-        categoryStoreError = null;
-        categoryStoreLoading = false;
-        if (changed) categoryStateEpoch++;
-        if (!isCategoryExclusionRoute()) return;
-        updateUiState();
-        if (changed) scheduleApply();
-    }
-
-    function cancelCategoryReadRetry() {
-        if (categoryReadRetryTimer) window.clearTimeout(categoryReadRetryTimer);
-        categoryReadRetryTimer = 0;
-    }
-
-    function readCategoryState(entryAttempt = -1) {
-        cancelCategoryReadRetry();
-        if (!isCategoryExclusionRoute()) return;
-        const generation = ++categoryReadGeneration;
-        const storeGeneration = categoryStoreGeneration;
-        const subscription = categorySubscription;
-        // 읽는 동안 다른 탭에서 정상 목록을 받았다면 늦게 도착한 실패로 경고를 띄우지 않는다.
-        const stateAtRequest = categoryState;
-        categoryStoreLoading = true;
-        categoryStoreError = null;
-        syncCategoryAdd();
-        void sendCategoryOperation({ kind: "get" }).then(
-            (state) => {
-                if (
-                    generation !== categoryReadGeneration ||
-                    storeGeneration !== categoryStoreGeneration ||
-                    subscription !== categorySubscription ||
-                    !isCategoryExclusionRoute()
-                )
-                    return;
-                categoryStoreLoading = false;
-                acceptCategoryState(state);
-                syncCategoryAdd();
-            },
-            (error) => {
-                if (
-                    generation !== categoryReadGeneration ||
-                    storeGeneration !== categoryStoreGeneration ||
-                    subscription !== categorySubscription ||
-                    categoryState !== stateAtRequest ||
-                    !isCategoryExclusionRoute()
-                )
-                    return;
-                const transient = ["untrusted-sender", "message-unavailable", "storage-read-failed"].includes(
-                    error.message
-                );
-                if (
-                    transient &&
-                    entryAttempt >= 0 &&
-                    !categoryStateRestored &&
-                    entryAttempt < CATEGORY_ENTRY_RETRY_DELAYS.length
-                ) {
-                    categoryReadRetryTimer = window.setTimeout(() => {
-                        if (generation === categoryReadGeneration && subscription === categorySubscription)
-                            readCategoryState(entryAttempt + 1);
-                    }, CATEGORY_ENTRY_RETRY_DELAYS[entryAttempt]);
-                    return;
-                }
-                categoryStoreLoading = false;
-                categoryStoreError = { kind: "get", code: error.message, retryOnShow: transient && entryAttempt >= 0 };
-                syncCategoryAdd();
-            }
-        );
-    }
-
-    function handleCategoryStorageChange(changes, areaName) {
-        if (!categorySubscription || areaName !== "local" || !Object.hasOwn(changes, CATEGORY_STORAGE_KEY)) return;
-        if (categoryReadRetryTimer) {
-            cancelCategoryReadRetry();
-            categoryReadGeneration++;
-            categoryStoreLoading = false;
-        }
-        const value = changes[CATEGORY_STORAGE_KEY]?.newValue;
-        if (value === undefined) {
-            categoryStoreGeneration++;
-            categoryReadGeneration++;
-            categoryStoreLoading = false;
-            categoryPending.clear();
-            categoryState = null;
-            acceptCategoryState(createEmptyCategoryState());
-            return;
-        }
-        const state = normalizeCategoryState(value);
-        if (!state) {
-            categoryStoreGeneration++;
-            categoryReadGeneration++;
-            categoryStoreLoading = false;
-            categoryPending.clear();
-            categoryStoreError = { kind: "get", code: "invalid-stored-state" };
-            syncCategoryAdd();
-            return;
-        }
-        acceptCategoryState(state);
-    }
-
-    function syncCategoryExclusionRuntime() {
-        if (!isCategoryExclusionRoute()) {
-            stopCategoryExclusionRuntime();
-            return;
-        }
-        if (categorySubscription) return;
-        const subscription = (changes, areaName) => {
-            if (categorySubscription === subscription) handleCategoryStorageChange(changes, areaName);
-        };
-        categorySubscription = subscription;
-        categoryStateRestored = false;
-        removeCategoryListener = CheeseSpanner.utils.startStorageChangeListener(subscription, "local");
-        readCategoryState(0);
-    }
-
-    function stopCategoryExclusionRuntime() {
-        cancelCategoryReadRetry();
-        removeCategoryListener?.();
-        removeCategoryListener = null;
-        categorySubscription = null;
-        categoryStateRestored = false;
-        categoryPending.clear();
-        categoryReadGeneration++;
-        categoryStoreLoading = false;
-        closeCategoryAdd();
-    }
-
-    function mutateCategory(category, kind, view, row, event) {
-        const key = categoryKey(category);
-        if (
-            !event.isTrusted ||
-            event.currentTarget !== row.button ||
-            row.button.disabled ||
-            !(kind === "remove" && view === categorySummaryView
-                ? isCategoryExclusionRoute() &&
-                  view.root.isConnected &&
-                  document.getElementById(CATEGORY_SUMMARY_ID) === view.root
-                : view === categoryAddView && isCurrentCategoryAdd(view)) ||
-            !view.root.contains(row.button) ||
-            view[`${kind === "add" ? "result" : "selected"}Rows`].get(key) !== row ||
-            !categoryState ||
-            categoryPending.has(key)
-        )
-            return;
-        if (kind === "add" && categoryKeys.has(key)) return;
-        if (kind === "remove" && !categoryKeys.has(key)) return;
-        const operation =
-            kind === "add"
-                ? { kind, category: normalizeCategory(category) }
-                : { kind, categoryType: category.categoryType, categoryId: category.categoryId };
-        if (kind === "add" && document.activeElement === row.button) view.input.focus({ preventScroll: true });
-        commitCategoryOperation(key, operation);
-    }
-
-    function commitCategoryOperation(key, operation, { onSuccess, onSettled } = {}) {
-        const storeGeneration = categoryStoreGeneration;
-        const subscription = categorySubscription;
-        const token = {};
-        categoryPending.set(key, token);
-        categoryStoreError = null;
-        syncCategoryAdd();
-        void sendCategoryOperation(operation)
-            .then(
-                (state) => {
-                    if (
-                        documentEnded ||
-                        storeGeneration !== categoryStoreGeneration ||
-                        subscription !== categorySubscription
-                    )
-                        return;
-                    acceptCategoryState(state);
-                    onSuccess?.();
-                },
-                (error) => {
-                    if (
-                        documentEnded ||
-                        storeGeneration !== categoryStoreGeneration ||
-                        subscription !== categorySubscription
-                    )
-                        return;
-                    categoryStoreError = { kind: operation.kind, code: error.message };
-                }
-            )
-            .finally(() => {
-                if (categoryPending.get(key) === token) categoryPending.delete(key);
-                if (
-                    !documentEnded &&
-                    storeGeneration === categoryStoreGeneration &&
-                    subscription === categorySubscription
-                ) {
-                    onSettled?.();
-                    syncCategoryAdd();
-                }
-            });
-    }
-
-    function handleCategoryAddKeydown(view, event) {
-        if (event.key !== "Enter" || !event.isTrusted) return;
-        if (event.isComposing || event.keyCode === 229) {
-            // 한글 조합을 확정하는 Enter는 태그 추가로 쓰지 않는다. 확정 뒤 한 번 더 누르면 추가된다.
-            view.compositionEnter = true;
-            return;
-        }
-        event.preventDefault();
-        event.stopPropagation();
-        if (
-            event.currentTarget !== view.input ||
-            event.repeat ||
-            view.compositionEnter ||
-            !isCurrentCategoryAdd(view) ||
-            !categoryState
-        )
-            return;
-        const typed = view.typed;
-        const category = createTagExclusion(typed);
-        if (!category) {
-            view.searchStatus = typed.trim() ? "tag-invalid" : "idle";
-            syncCategoryAdd();
-            return;
-        }
-        const key = categoryKey(category);
-        if (categoryPending.has(key)) return;
-        if (categoryKeys.has(key)) {
-            view.searchStatus = "tag-duplicate";
-            syncCategoryAdd();
-            return;
-        }
-        cancelCategoryAddSearch();
-        view.results = [];
-        view.tagResults = [];
-        view.searchStatus = "tag-saving";
-        commitCategoryOperation(
-            key,
-            { kind: "add", category },
-            {
-                onSuccess() {
-                    if (!isCurrentCategoryAdd(view) || view.typed !== typed) return;
-                    view.input.value = "";
-                    view.typed = "";
-                    view.addedTag = category.categoryValue;
-                    view.searchStatus = "tag-added";
-                },
-                onSettled() {
-                    if (view.searchStatus === "tag-saving") view.searchStatus = "idle";
-                },
-            }
-        );
-    }
-
-    function isCurrentCategoryAdd(view) {
-        return Boolean(
-            view &&
-            view === categoryAddView &&
-            isCategoryExclusionRoute() &&
-            view.menu.isConnected &&
-            document.getElementById(CATEGORY_ADD_ID) === view.menu &&
-            document.getElementById(CATEGORY_SUMMARY_ID) === categorySummaryView?.root &&
-            view.menu.getAttribute("data-open") === "1" &&
-            view.menu.contains(view.root)
-        );
-    }
-
-    function cancelCategoryAddSearch() {
-        categorySearchGeneration++;
-        const view = categoryAddView;
-        if (view?.timer) window.clearTimeout(view.timer);
-        if (view) {
-            view.timer = 0;
-            view.controller?.abort();
-            view.controller = null;
-        }
-        dataRepository.cancelCategorySearch();
-    }
-
-    function scheduleCategoryAddSearch(view) {
-        cancelCategoryAddSearch();
-        view.results = [];
-        view.tagResults = [];
-        view.tagLimit = TAG_RESULTS_PER_PAGE;
-        const keyword = view.typed.trim();
-        view.searchStatus = keyword ? "typing" : "idle";
-        if (keyword.length > 100) view.searchStatus = "long";
-        syncCategoryAdd();
-        if (!keyword || keyword.length > 100 || !isCurrentCategoryAdd(view)) return;
-        const generation = categorySearchGeneration;
-        view.timer = window.setTimeout(() => {
-            view.timer = 0;
-            void searchCategoryAdd(view, keyword, generation);
-        }, 300);
-    }
-
-    async function searchCategoryAdd(view, keyword, generation = categorySearchGeneration) {
-        if (!isCurrentCategoryAdd(view) || view.typed.trim() !== keyword || generation !== categorySearchGeneration)
-            return;
-        const controller = new AbortController();
-        view.controller = controller;
-        view.searchStatus = "loading";
-        syncCategoryAdd();
-        const isCurrent = () =>
-            generation === categorySearchGeneration &&
-            !controller.signal.aborted &&
-            isCurrentCategoryAdd(view) &&
-            view.typed.trim() === keyword;
-        let categories = [];
-        let categoryStatus = "loading";
-        let tagStatus = "tags-loading";
-        const query = tagMatchKey(keyword);
-        const searchText = normalizeSearchText(query);
-        const matches = new Map();
-        const publish = () => {
-            if (!isCurrent()) return;
-            const exact = matches.get(query);
-            const tags = [...matches.values()].filter((tag) => tag !== exact);
-            if (exact) tags.unshift(exact);
-            view.tagResults = tags;
-            view.results = categories;
-            if (categoryStatus === "error" || tagStatus === "error") view.searchStatus = "error";
-            else if (categoryStatus === "loading") view.searchStatus = "loading";
-            else if (tagStatus !== "done") view.searchStatus = tagStatus;
-            else view.searchStatus = tags.length || categories.length ? "success" : "empty";
-            syncCategoryAdd();
-            scheduleMenuPosition();
-        };
-        const addTags = (names) => {
-            if (!isCurrent() || !query) return;
-            const previousSize = matches.size;
-            for (const name of names) {
-                const key = tagMatchKey(name);
-                if (!normalizeSearchText(key).includes(searchText) || matches.has(key)) continue;
-                const tag = createTagExclusion(name);
-                if (tag) matches.set(key, tag);
-            }
-            if (matches.size !== previousSize) publish();
-        };
-        // 최신·추천 등 현재 정렬의 원본 태그를 먼저 보여 주고, 열린 검색에서만 화면 밖 방송도 찾는다.
-        if (query) {
-            const cards = document.querySelectorAll(`[${CARD_ATTR}="1"]:not([${INJECTED_ATTR}="1"])`);
-            addTags(Array.from(cards).flatMap(nativeCardTags));
-        }
-        await Promise.all([
-            dataRepository
-                .searchCategories(keyword, { signal: controller.signal })
-                .then(
-                    (results) => {
-                        categories = results;
-                        categoryStatus = "done";
-                    },
-                    () => {
-                        categoryStatus = "error";
-                    }
-                )
-                .then(publish),
-            (query ? dataRepository.loadLiveTagCatalog(controller.signal, addTags) : Promise.resolve(true))
-                .then(
-                    (complete) => {
-                        tagStatus = complete ? "done" : "more";
-                    },
-                    () => {
-                        tagStatus = "error";
-                    }
-                )
-                .then(publish),
-        ]);
-        if (isCurrent()) view.controller = null;
-    }
-
-    function syncCategoryRows(view, host, categories, mode) {
-        const records = view[mode === "add" ? "resultRows" : "selectedRows"];
-        const keys = new Set();
-        for (const category of categories) {
-            const key = categoryKey(category);
-            keys.add(key);
-            let row = records.get(key);
-            if (!row) {
-                const element = document.createElement("div");
-                element.className = "bcgt-category-row";
-                const name = document.createElement("span");
-                name.className = "bcgt-category-name";
-                // 제외 박스는 작게 유지하려고 유형을 화면 글자 대신 title로만 보여 준다.
-                const type = mode === "add" ? document.createElement("span") : null;
-                if (type) type.className = "bcgt-category-type";
-                const button = document.createElement("button");
-                button.type = "button";
-                button.className = "bcgt-category-button";
-                button.setAttribute(mode === "add" ? "data-category-add" : "data-category-remove", "");
-                element.append(...[name, type, button].filter(Boolean));
-                row = { element, name, type, button, category };
-                records.set(key, row);
-                button.addEventListener("click", (event) => mutateCategory(row.category, mode, view, row, event));
-            }
-            row.category = category;
-            setText(row.name, isTagExclusion(category) ? `#${category.categoryValue}` : category.categoryValue);
-            const typeLabel =
-                category.categoryType === "GAME"
-                    ? "게임"
-                    : category.categoryType === "ETC"
-                      ? "기타"
-                      : category.categoryType === CATEGORY_TAG_TYPE
-                        ? "태그"
-                        : category.categoryType;
-            if (row.type) {
-                setText(
-                    row.type,
-                    isTagExclusion(category)
-                        ? typeLabel
-                        : typeLabel +
-                              (Number.isSafeInteger(category.concurrentUserCount)
-                                  ? ` · 시청자 ${category.concurrentUserCount.toLocaleString("ko-KR")}명`
-                                  : " · 시청자 수 미확인")
-                );
-                row.type.title = row.type.textContent;
-            } else {
-                const title = `${category.categoryValue} · ${typeLabel}`;
-                if (row.element.title !== title) row.element.title = title;
-            }
-            const pending = categoryPending.has(key);
-            const selected = categoryKeys.has(key);
-            row.button.disabled = !categoryState || pending || (mode === "add" && selected);
-            const buttonName = isTagExclusion(category) ? `${category.categoryValue} 태그` : category.categoryValue;
-            row.button.setAttribute("aria-label", `${buttonName} ${mode === "add" ? "제외" : "제외 해제"}`);
-            row.button.setAttribute("aria-busy", pending ? "true" : "false");
-            setText(
-                row.button,
-                pending
-                    ? mode === "add"
-                        ? "저장 중…"
-                        : "해제 중…"
-                    : mode === "add"
-                      ? selected
-                          ? "제외 중"
-                          : "제외"
-                      : "제외 해제"
-            );
-            if (host.children[keys.size - 1] !== row.element)
-                host.insertBefore(row.element, host.children[keys.size - 1] || null);
-        }
-        for (const [key, row] of records) {
-            if (keys.has(key)) continue;
-            row.element.remove();
-            records.delete(key);
-        }
-    }
-
-    function setCategoryStatusText(element, text) {
-        if (element.textContent !== text) element.textContent = text;
-    }
-
-    function releaseCategorySummaryHost() {
-        categorySummaryHost?.removeAttribute(CATEGORY_SUMMARY_HOST_ATTR);
-        categorySummaryHost = null;
-    }
-
-    function placeCategorySummary(root, bar, findHost) {
-        let host = categorySummaryHost?.isConnected ? categorySummaryHost : null;
-        // 정렬(인기·최신·추천) 줄을 찾으면 같은 줄 오른쪽에 두고, 찾지 못하면 검색 바 아래 줄로 둔다.
-        // 문서 탐색은 툴바 장착 때와 줄이 떨어졌을 때만 해서 입력·상태 갱신마다 반복하지 않는다.
-        if (!host && (findHost || !root.isConnected)) host = findGlobalSortLine();
-        if (host !== categorySummaryHost) {
-            releaseCategorySummaryHost();
-            categorySummaryHost = host;
-        }
-        if (host) {
-            if (host.getAttribute(CATEGORY_SUMMARY_HOST_ATTR) !== "1")
-                host.setAttribute(CATEGORY_SUMMARY_HOST_ATTR, "1");
-            if (root.getAttribute("data-placement") !== "sort-line") root.setAttribute("data-placement", "sort-line");
-            if (host.lastElementChild !== root) host.appendChild(root);
-            return;
-        }
-        if (root.hasAttribute("data-placement")) root.removeAttribute("data-placement");
-        if (bar.nextElementSibling !== root) bar.after(root);
-    }
-
-    function syncCategorySummary({ findHost = false } = {}) {
-        const bar = document.getElementById(BAR_ID);
-        if (!bar || !isCategoryExclusionRoute()) {
-            closeCategoryAdd();
-            categoryAddView?.menu.remove();
-            categoryAddView = null;
-            categorySummaryView?.root.remove();
-            categorySummaryView = null;
-            releaseCategorySummaryHost();
-            return;
-        }
-        if (!categorySummaryView) {
-            categorySummaryView?.root.remove();
-            const root = document.createElement("section");
-            root.id = CATEGORY_SUMMARY_ID;
-            root.className = "bcgt-category-summary";
-            root.setAttribute("aria-label", "제외한 카테고리");
-            root.innerHTML = `<span class="bcgt-category-summary-label">카테고리 제외</span>
-<div class="bcgt-category-chips" data-category-selected></div>
-<span class="bcgt-category-summary-status" data-category-store-status role="status"></span>
-<button type="button" class="bcgt-category-button" data-category-store-retry hidden>제외 목록 다시 불러오기</button>
-<div class="bcgt-category-actions">
-  <button type="button" class="bcgt-category-button" data-category-add-open aria-label="카테고리·태그 제외 항목 추가" title="제외 항목 추가" aria-expanded="false"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false"><path d="M8 3v10M3 8h10"/></svg></button>
-  <button type="button" class="bcgt-category-switch" role="switch" aria-label="저장한 제외 목록 적용" title="저장한 제외 목록 적용" aria-checked="true"><span aria-hidden="true"></span></button>
-</div>`;
-            const applySwitch = root.querySelector(".bcgt-category-switch");
-            categorySummaryView = { root, applySwitch, selectedRows: new Map() };
-            applySwitch.addEventListener("click", (event) => {
-                if (
-                    !event.isTrusted ||
-                    !isCategoryExclusionRoute() ||
-                    categorySummaryView?.applySwitch !== applySwitch ||
-                    document.getElementById(CATEGORY_SUMMARY_ID) !== root ||
-                    !root.contains(applySwitch) ||
-                    !categoryStateRestored ||
-                    !categoryState ||
-                    categoryPending.has(CATEGORY_APPLY_KEY)
-                )
-                    return;
-                closeCategoryAdd();
-                commitCategoryOperation(CATEGORY_APPLY_KEY, {
-                    kind: "setApplied",
-                    applied: categoryState.applied === false,
-                });
-            });
-            const button = root.querySelector("[data-category-add-open]");
-            button.setAttribute("aria-controls", CATEGORY_ADD_ID);
-            button.addEventListener("click", () => {
-                if (categoryAddView?.menu.getAttribute("data-open") === "1") closeCategoryAdd();
-                else {
-                    closeMenu();
-                    if (!categoryAddView) buildCategoryAddPanel();
-                    categoryAddView.menu.setAttribute("data-open", "1");
-                    button.setAttribute("aria-expanded", "true");
-                    syncCategoryAdd();
-                    scheduleMenuPosition();
-                    categoryAddView.input.focus();
-                }
-            });
-            root.querySelector("[data-category-store-retry]").addEventListener("click", (event) => {
-                if (!isCategoryExclusionRoute() || categorySummaryView?.root !== root || !root.isConnected) return;
-                if (categoryStoreError?.code === "context-invalidated") {
-                    if (event.isTrusted) location.reload();
-                    return;
-                }
-                readCategoryState();
-            });
-        }
-        const view = categorySummaryView;
-        placeCategorySummary(view.root, bar, findHost);
-        const selected = categoryState?.categories || [];
-        view.root.hidden = false;
-        setAttributeIfChanged(view.applySwitch, "aria-checked", String(categoryState?.applied !== false));
-        setAttributeIfChanged(
-            view.applySwitch,
-            "aria-disabled",
-            String(!categoryStateRestored || categoryPending.has(CATEGORY_APPLY_KEY))
-        );
-        syncCategoryRows(view, view.root.querySelector(".bcgt-category-chips"), selected, "remove");
-        for (const row of view.selectedRows.values()) {
-            row.button.removeAttribute("data-category-remove");
-            if (!row.button.hasAttribute("data-category-summary-remove"))
-                row.button.setAttribute("data-category-summary-remove", "");
-            setText(row.button, categoryPending.has(categoryKey(row.category)) ? "…" : "×");
-        }
-        setCategoryStatusText(
-            view.root.querySelector(".bcgt-category-summary-status"),
-            categoryErrorText(categoryStoreError) || (categoryStoreLoading ? "제외 목록 불러오는 중…" : "")
-        );
-        const retry = view.root.querySelector("[data-category-store-retry]");
-        retry.hidden = !categoryStoreError;
-        retry.disabled = categoryStoreLoading;
-        setText(
-            retry,
-            categoryStoreError?.code === "context-invalidated" ? "페이지 새로고침" : "제외 목록 다시 불러오기"
-        );
-    }
-
-    function syncCategoryAdd() {
-        syncCategorySummary();
-        const view = categoryAddView;
-        if (!isCurrentCategoryAdd(view)) return;
-        const messages = {
-            idle: "",
-            typing: "검색어 입력 중…",
-            loading: "카테고리 검색 중…",
-            empty: "검색 결과 없음. Enter를 누르면 입력한 단어를 태그로 제외.",
-            "tags-loading": "전체 방송의 태그를 찾는 중…",
-            error: "일부 검색 실패. 다시 시도할 수 있어요.",
-            more: "확인한 방송의 태그를 표시했어요. 다음 방송에서도 이어서 찾을 수 있어요.",
-            long: "검색어는 100자 이하로 입력 필요.",
-            success: view.results.length >= 50 ? "카테고리 검색 결과 최대 50개 표시. 검색어 구체화 필요." : "",
-            "tag-saving": "태그 제외 저장 중…",
-            "tag-added": `‘${view.addedTag}’ 태그 제외됨.`,
-            "tag-duplicate": "이미 제외한 태그.",
-            "tag-invalid": "태그는 100자 이하로 입력 필요.",
-        };
-        setCategoryStatusText(view.searchStatusElement, messages[view.searchStatus]);
-        view.searchRetry.hidden = view.searchStatus !== "error" && view.searchStatus !== "more";
-        setText(view.searchRetry, view.searchStatus === "more" ? "태그 계속 찾기" : "검색 다시 시도");
-        const tags = view.tagResults.slice(0, view.tagLimit);
-        syncCategoryRows(view, view.resultsElement, [...tags, ...view.results], "add");
-        view.moreTags.hidden = view.tagResults.length <= tags.length;
-        if (!view.moreTags.hidden) setText(view.moreTags, `태그 더 보기 (${tags.length}/${view.tagResults.length})`);
-    }
-
-    function buildCategoryAddPanel() {
-        if (!isCategoryExclusionRoute()) return;
-        cancelCategoryAddSearch();
-        const menu = document.createElement("div");
-        menu.id = CATEGORY_ADD_ID;
-        menu.setAttribute("data-open", "0");
-        const root = document.createElement("section");
-        root.className = "bcgt-category-exclusions";
-        root.setAttribute("data-category-exclusions", "");
-        root.setAttribute("aria-label", "카테고리 제외");
-        root.innerHTML = `<div class="bcgt-filter-title">카테고리 제외</div>
-<label class="bcgt-category-search-label">카테고리·태그 검색<input type="search" data-category-search aria-label="제외할 카테고리 또는 방송 태그 검색" placeholder="카테고리 또는 태그 이름" autocomplete="off" spellcheck="false" maxlength="100" /></label>
-<div class="bcgt-category-hint">검색 결과에서 제외할 항목을 선택하세요. 목록에 없는 태그는 전체 이름을 입력하고 Enter를 누르세요.</div>
-<div data-category-search-status role="status" aria-live="polite"></div><button type="button" class="bcgt-category-button" data-category-search-retry hidden>검색 다시 시도</button>
-<div class="bcgt-category-list" data-category-results></div>
-<button type="button" class="bcgt-category-button" data-category-more-tags hidden>태그 더 보기</button>`;
-        menu.append(root);
-        document.body.append(menu);
-        const view = {
-            menu,
-            root,
-            input: root.querySelector("[data-category-search]"),
-            resultsElement: root.querySelector("[data-category-results]"),
-            searchStatusElement: root.querySelector("[data-category-search-status]"),
-            searchRetry: root.querySelector("[data-category-search-retry]"),
-            moreTags: root.querySelector("[data-category-more-tags]"),
-            results: [],
-            tagResults: [],
-            tagLimit: TAG_RESULTS_PER_PAGE,
-            resultRows: new Map(),
-            compositionEnter: false,
-            addedTag: "",
-            typed: "",
-            timer: 0,
-            controller: null,
-            searchStatus: "idle",
-        };
-        categoryAddView = view;
-        // 한글은 마지막 음절이 조합 중인 채로 입력이 멈출 수 있다. 바뀐 입력값으로 검색을 예약한다.
-        const updateSearchInput = (event) => {
-            if (!event.isTrusted || view.typed === view.input.value) return;
-            view.typed = view.input.value;
-            scheduleCategoryAddSearch(view);
-        };
-        view.input.addEventListener("input", updateSearchInput);
-        view.input.addEventListener("compositionend", updateSearchInput);
-        view.input.addEventListener("keydown", (event) => handleCategoryAddKeydown(view, event));
-        view.input.addEventListener("keyup", (event) => {
-            if (event.key === "Enter") view.compositionEnter = false;
-        });
-        view.input.addEventListener("blur", () => {
-            view.compositionEnter = false;
-        });
-        view.searchRetry.addEventListener("click", () => scheduleCategoryAddSearch(view));
-        view.moreTags.addEventListener("click", () => {
-            view.tagLimit += TAG_RESULTS_PER_PAGE;
-            syncCategoryAdd();
-            scheduleMenuPosition();
-        });
-        menu.addEventListener("keydown", (event) => {
-            if (event.key !== "Escape") return;
-            event.preventDefault();
-            event.stopPropagation();
-            closeCategoryAdd();
-            categorySummaryView?.root.querySelector("[data-category-add-open]")?.focus();
-        });
-    }
-
-    function closeCategoryAdd() {
-        cancelCategoryAddSearch();
-        const view = categoryAddView;
-        categorySummaryView?.root.querySelector("[data-category-add-open]")?.setAttribute("aria-expanded", "false");
-        if (!view) return;
-        view.menu.setAttribute("data-open", "0");
-        view.results = [];
-        view.tagResults = [];
-        view.typed = "";
-        view.input.value = "";
-        view.searchStatus = "idle";
-        view.compositionEnter = false;
-        view.resultsElement.replaceChildren();
-        view.resultRows.clear();
-        setCategoryStatusText(view.searchStatusElement, "");
-    }
-
-    function categoryFromMeta(meta) {
-        return normalizeCategory({
-            categoryType: meta?.categoryType,
-            categoryId: meta?.categoryId,
-            categoryValue: meta?.categoryName,
-        });
-    }
-
-    function categoryIdentityFromMeta(meta) {
-        return categoryKey(meta?.categoryType, meta?.categoryId)
-            ? { categoryType: meta.categoryType, categoryId: meta.categoryId }
-            : null;
-    }
-
-    function readCachedHref(cache, href, parse) {
-        if (cache.has(href)) return cache.get(href);
-        if (cache.size >= HREF_PARSE_CACHE_LIMIT) cache.clear();
-        const value = parse(href);
-        cache.set(href, value);
-        return value;
-    }
-
-    function parseCategoryHref(href) {
-        try {
-            const url = new URL(href, location.origin);
-            if (url.origin !== "https://chzzk.naver.com") return null;
-            const match = url.pathname.match(/^\/category\/([^/]+)\/([^/]+)\/lives\/?$/);
-            if (!match) return null;
-            const categoryType = decodeURIComponent(match[1]);
-            const categoryId = decodeURIComponent(match[2]);
-            return categoryKey(categoryType, categoryId) ? Object.freeze({ categoryType, categoryId }) : null;
-        } catch (_) {
-            return null;
-        }
-    }
-
-    function categoryFromHref(href) {
-        return readCachedHref(categoryHrefCache, String(href ?? ""), parseCategoryHref);
-    }
-
-    function categoryFromLink(anchor) {
-        return categoryFromHref(anchor.getAttribute("href"));
-    }
-
-    // 같은 동기 구간에서는 페이지가 카드 링크를 바꿀 수 없어 카드마다 링크 주소를 한 번만 읽는다.
-    // 다음 microtask에서 비우므로 await로 화면에 양보한 뒤의 재판정은 언제나 현재 DOM을 새로 읽는다.
-    function readCardLinks(card) {
-        if (!cardHrefMemo) {
-            cardHrefMemo = new WeakMap();
-            queueMicrotask(() => {
-                cardHrefMemo = null;
-            });
-        }
-        let links = cardHrefMemo.get(card);
-        if (!links) {
-            const anchors = Array.from(card.querySelectorAll("a[href]"));
-            links = { anchors, hrefs: anchors.map((anchor) => anchor.getAttribute("href") || "") };
-            cardHrefMemo.set(card, links);
-        }
-        return links;
-    }
-
-    function readCardHrefs(card) {
-        return readCardLinks(card).hrefs;
-    }
-
-    function currentRowCategory(row) {
-        const card = row?.entry?.card;
-        const route = getRoute();
-        if (!card?.isConnected || !isCurrentFollowerRow(route, row)) return null;
-        const binding = injectedCategoryBindings.get(card);
-        if (binding) {
-            const meta = row.meta;
-            if (
-                binding.id !== row.entry.id ||
-                binding.channelId !== meta?.channelId ||
-                !hasValidCategoryMetadataBinding(binding) ||
-                !hasValidCategoryMetadataBinding(meta) ||
-                binding.liveId !== meta?.liveId
-            )
-                return null;
-            return categoryIdentityFromMeta(meta);
-        }
-        const categories = readCardHrefs(card).map(categoryFromHref).filter(Boolean);
-        if (!categories.length || categories.some((category) => categoryKey(category) !== categoryKey(categories[0])))
-            return null;
-        return categories[0];
-    }
-
-    function parseTagHref(href) {
-        try {
-            const url = new URL(href, location.origin);
-            if (url.origin !== "https://chzzk.naver.com") return "";
-            if (url.pathname === "/watchparty/all") return "같이보기";
-            if (url.pathname === "/watchpartyPLUS/all") return "같이보기+";
-            // 대회 번호에는 이름이 없으므로 해당 카드의 현재 링크 글자를 읽는다.
-            if (/^\/watchparty\/\d+\/?$/.test(url.pathname)) return true;
-            if (url.hash === "#drops" && /^\/category\/[^/]+\/[^/]+\/lives\/?$/.test(url.pathname)) return "드롭스";
-            return url.searchParams.get("tags") || "";
-        } catch (_) {
-            return "";
-        }
-    }
-
-    function tagFromHref(href) {
-        return readCachedHref(tagHrefCache, String(href ?? ""), parseTagHref);
-    }
-
-    function nativeCardTags(card) {
-        const links = readCardLinks(card);
-        if (!links.tags) {
-            links.tags = [];
-            links.hasTagStrip = Boolean(card.querySelector("[class*='information'][class*='link']"));
-            links.hrefs.forEach((href, i) => {
-                const tag = tagFromHref(href);
-                if (tag) links.tags.push(tag === true ? links.anchors[i].textContent.trim() : tag);
-            });
-            // 프라임 등 링크 없는 배지도 네이티브 태그 요소 안의 이름만 사용한다.
-            for (const badge of card.querySelectorAll('[class*="item_tag"]:not(a)'))
-                links.tags.push(badge.textContent.trim());
-        }
-        return links.tags;
-    }
-
-    function currentRowTags(row) {
-        const card = row?.entry?.card;
-        const route = getRoute();
-        if (!card?.isConnected || !isCurrentFollowerRow(route, row)) return [];
-        const meta = row.meta;
-        const metaTags =
-            hasValidCategoryMetadataBinding(meta) && meta.id === row.entry.id && Array.isArray(meta.tags)
-                ? meta.tags
-                : [];
-        const binding = injectedCategoryBindings.get(card);
-        if (binding) {
-            // 추가 카드의 템플릿 태그 링크는 옛 값일 수 있어 결합이 확인된 메타데이터 태그만 쓴다.
-            return binding.id === row.entry.id &&
-                binding.channelId === meta?.channelId &&
-                hasValidCategoryMetadataBinding(binding) &&
-                binding.liveId === meta?.liveId
-                ? metaTags
-                : [];
-        }
-        // 원본 카드는 현재 태그 링크를 읽고, 카드에 일부 태그만 보일 수 있어 같은 채널의 메타데이터 태그도 함께 본다.
-        const nativeTags = nativeCardTags(card);
-        // 원본 태그 줄이 바뀌었으면 이전 응답의 대회·드롭스 배지를 되살리지 않는다.
-        const supplement =
-            readCardLinks(card).hasTagStrip && metaTags.length && Array.isArray(meta.cardTags)
-                ? meta.cardTags.filter((tag) => tag.kind === "tag").map((tag) => tag.name)
-                : metaTags;
-        return [...nativeTags, ...supplement];
     }
 
     function passesRowCategoryExclusions(row) {
         return (
             !hasCategoryExclusions() ||
-            (passesCategoryExclusions(currentRowCategory(row), categoryKeys) &&
-                (!categoryTagKeys.size || passesTagExclusions(currentRowTags(row), categoryTagKeys)))
+            (passesCategoryExclusions(currentRowCategory(row), exclusions.keys) &&
+                (!exclusions.tagKeys.size || passesTagExclusions(currentRowTags(row), exclusions.tagKeys)))
         );
     }
 
@@ -1264,8 +321,8 @@
         return (
             !hasCategoryExclusions() ||
             !hasValidCategoryMetadataBinding(meta) ||
-            (passesCategoryExclusions(categoryIdentityFromMeta(meta), categoryKeys) &&
-                passesTagExclusions(meta.tags, categoryTagKeys))
+            (passesCategoryExclusions(categoryIdentityFromMeta(meta), exclusions.keys) &&
+                passesTagExclusions(meta.tags, exclusions.tagKeys))
         );
     }
 
@@ -2595,21 +1652,29 @@
         if (!links) links = findCardLinks(route, document, context);
         if (links.length < 2) return null;
 
-        const counts = new Map();
+        // 격자의 직계 자식을 숨기므로 적어도 두 자식에 방송 링크가 있어야 한다.
+        // 스타일이 많은 html이나 다른 형제가 많은 상위 영역을 고르면 본문 전체가 한 카드가 된다.
+        const candidates = new Map();
         for (const link of links) {
-            let node = link.parentElement;
-            let depth = 0;
-            while (node && depth < 9) {
-                counts.set(node, (counts.get(node) || 0) + 1);
-                node = node.parentElement;
-                depth++;
+            let child = link;
+            for (let depth = 0; depth < 9; depth++) {
+                const node = child.parentElement;
+                if (!node || node === document.body || node === document.documentElement) break;
+                const info = candidates.get(node);
+                if (info) {
+                    info.count++;
+                    if (info.first !== child) info.multiple = true;
+                } else {
+                    candidates.set(node, { count: 1, first: child, multiple: false });
+                }
+                child = node;
             }
         }
 
         let best = null;
         let bestScore = -1;
-        for (const [node, count] of counts) {
-            if (count < Math.min(links.length, 3)) continue;
+        for (const [node, { count, multiple }] of candidates) {
+            if (!multiple || count < Math.min(links.length, 3)) continue;
             const rect = node.getBoundingClientRect();
             if (rect.width < 300 || rect.height < 80) continue;
             const childCount = node.children?.length || 0;
@@ -2693,7 +1758,7 @@
             removeFollowerBadge(card);
             removeLiveElapsedBadge(card);
         }
-        card.setAttribute(CARD_ID_ATTR, id);
+        setAttributeIfChanged(card, CARD_ID_ATTR, id);
         if (!card.hasAttribute(ORDER_ATTR)) {
             card.setAttribute(ORDER_ATTR, String(orderCounter++));
         }
@@ -2735,7 +1800,13 @@
 
     function getExistingCardEntries(route, entries, byCard, indexById) {
         for (const card of Array.from(document.querySelectorAll(`[${CARD_ATTR}="1"]`))) {
-            if (!(card instanceof HTMLElement) || !card.isConnected) continue;
+            if (
+                !(card instanceof HTMLElement) ||
+                !card.isConnected ||
+                card === document.body ||
+                card === document.documentElement
+            )
+                continue;
             const { anchors, hrefs } = readCardLinks(card);
             const index = hrefs.findIndex((href) => getItemId(route, href));
             const id = getItemId(route, hrefs[index]);
@@ -3748,7 +2819,7 @@
             return;
         }
 
-        if (categoryStoreError?.retryOnShow) readCategoryState();
+        if (exclusions.storeError?.retryOnShow) readCategoryState();
         if (document.querySelector(`[${LIVE_ELAPSED_BADGE_ATTR}="1"]`)) {
             updateLiveElapsedBadgesNow();
             ensureLiveElapsedTimer();
@@ -4457,158 +3528,6 @@
         return injectedEntries;
     }
 
-    const FILTER_GROUP_TITLES = Object.freeze({ followers: "팔로워 수", views: "조회수", duration: "진행 시간" });
-    const FILTER_MODE_LABELS = Object.freeze([
-        ["none", "전체"],
-        ["min", "이상"],
-        ["max", "이하"],
-        ["range", "범위"],
-    ]);
-    // 사용자가 직접 친 입력 원문. 값이 같으면 다시 그릴 때도 원문(예: 2천)을 그대로 보여 준다.
-    const filterInputDrafts = new Map();
-
-    function filterGroupHtml(kind) {
-        const title = FILTER_GROUP_TITLES[kind];
-        const inputMode = kind === "duration" ? "decimal" : "numeric";
-        const example = kind === "duration" ? "예: 1.5" : "예: 2천";
-        const modes = FILTER_MODE_LABELS.map(
-            ([mode, label]) =>
-                `<button type="button" class="bcgt-mode" data-filter-kind="${kind}" data-filter-mode="${mode}" aria-pressed="${mode === "none"}">${label}</button>`
-        ).join("");
-        return `
-  <section class="bcgt-filter-group" data-filter-group="${kind}" aria-labelledby="bcgt-filter-title-${kind}">
-    <div class="bcgt-filter-head">
-      <div class="bcgt-filter-title" id="bcgt-filter-title-${kind}">${title}</div>
-      <div class="bcgt-mode-list" role="group" aria-labelledby="bcgt-filter-title-${kind}">${modes}</div>
-    </div>
-    <div class="bcgt-filter-body" data-filter-body="single" hidden>
-      <div class="bcgt-quick-list" data-filter-quick="${kind}"></div>
-      <label class="bcgt-custom" data-custom-kind="${kind}">
-        <span>직접</span>
-        <input type="text" inputmode="${inputMode}" data-filter-value-input="${kind}" aria-label="${title} 기준값" placeholder="${example}" />
-        <span data-filter-suffix="${kind}"></span>
-      </label>
-    </div>
-    <div class="bcgt-filter-body" data-filter-body="range" hidden>
-      <div class="bcgt-custom" data-custom-kind="${kind}">
-        <input type="text" inputmode="${inputMode}" data-filter-min-input="${kind}" aria-label="최소 ${title}" placeholder="최소" />
-        <span>~</span>
-        <input type="text" inputmode="${inputMode}" data-filter-max-input="${kind}" aria-label="최대 ${title}" placeholder="최대" />
-        <span data-filter-unit="${kind}"></span>
-      </div>
-    </div>
-  </section>`;
-    }
-
-    function filterInputBound(input) {
-        if (input.hasAttribute("data-filter-value-input")) return "value";
-        if (input.hasAttribute("data-filter-max-input")) return "max";
-        return input.hasAttribute("data-filter-min-input") ? "min" : "";
-    }
-
-    function filterInputKind(input) {
-        return (
-            input.getAttribute("data-filter-value-input") ||
-            input.getAttribute("data-filter-min-input") ||
-            input.getAttribute("data-filter-max-input") ||
-            ""
-        );
-    }
-
-    function clearFilterInputDrafts(kind = "") {
-        for (const key of Array.from(filterInputDrafts.keys())) {
-            if (!kind || key.startsWith(`${kind}:`)) filterInputDrafts.delete(key);
-        }
-    }
-
-    function buildMenu() {
-        const menu = document.createElement("div");
-        menu.id = MENU_ID;
-        menu.className = "bcgt-menu";
-        menu.setAttribute("role", "group");
-        menu.setAttribute("aria-label", "목록 필터");
-        menu.setAttribute("data-open", "0");
-        menu.innerHTML = `
-<div class="bcgt-filter-groups">${FILTER_KINDS.map(filterGroupHtml).join("")}
-  <section class="bcgt-filter-group" aria-labelledby="bcgt-streamer-grade-title">
-    <div class="bcgt-filter-title" id="bcgt-streamer-grade-title">스트리머 등급</div>
-    <div class="bcgt-quick-list" role="group" aria-labelledby="bcgt-streamer-grade-title">
-      <button type="button" class="bcgt-quick" data-streamer-grade="" aria-pressed="true">전체</button>
-      ${STREAMER_GRADES.map((grade) => `<button type="button" class="bcgt-quick" data-streamer-grade="${grade}" aria-pressed="false">${STREAMER_GRADE_LABELS[grade]}</button>`).join("")}
-    </div>
-    <p class="bcgt-filter-note">여러 등급 선택 가능 · 프로/일반은 공개 구독 지원 여부 기준</p>
-  </section>
-</div>
-<div class="bcgt-reset-row">
-  <span class="bcgt-filter-note">방송 시청 후 복귀해도 현재 탭에서 유지</span>
-  <button type="button" class="bcgt-reset" data-filter-reset>필터 초기화</button>
-</div>
-`;
-        menu.addEventListener("click", (event) => {
-            const target = event.target?.closest?.("button, input");
-            if (!target || !menu.contains(target)) return;
-            event.stopPropagation();
-            if (!(target instanceof HTMLButtonElement)) return;
-            if (target.hasAttribute("data-streamer-grade")) {
-                const grade = target.getAttribute("data-streamer-grade");
-                streamerGrades = normalizeStreamerGrades(
-                    !grade
-                        ? []
-                        : streamerGrades.includes(grade)
-                          ? streamerGrades.filter((item) => item !== grade)
-                          : [...streamerGrades, grade]
-                );
-                commitFilterChange();
-                return;
-            }
-            const kind = target.getAttribute("data-filter-kind");
-            if (target.classList.contains("bcgt-mode")) {
-                setFilterState(kind, setFilterMode(filterStates[kind], target.getAttribute("data-filter-mode")));
-                commitFilterChange();
-                return;
-            }
-            if (target.classList.contains("bcgt-quick")) {
-                const value = Number(target.getAttribute("data-filter-value")) || 0;
-                const state = filterStates[kind];
-                const current = state.mode === "max" ? state.max : state.min;
-                // 고른 빠른 값을 다시 누르면 값만 비워 조건을 푼다.
-                setFilterState(kind, setFilterSingleValue(state, current === value ? 0 : value));
-                commitFilterChange();
-                return;
-            }
-            if (target.hasAttribute("data-filter-reset")) {
-                clearFilterInputDrafts();
-                resetFilterState();
-                commitFilterChange();
-                // 초기화하면 이 버튼이 비활성화돼 초점이 빠지므로 첫 조건 버튼으로 옮겨 Escape가 메뉴에 계속 닿게 한다.
-                menu.querySelector(".bcgt-mode")?.focus();
-            }
-        });
-        menu.addEventListener("input", (event) => {
-            const input = event.target;
-            if (!(input instanceof HTMLInputElement) || !menu.contains(input)) return;
-            const kind = filterInputKind(input);
-            const bound = filterInputBound(input);
-            if (!FILTER_KINDS.includes(kind) || !bound) return;
-            const value = parseFilterInputForKind(kind, input.value);
-            filterInputDrafts.set(`${kind}:${bound}`, input.value);
-            const state = filterStates[kind];
-            setFilterState(
-                kind,
-                bound === "value" ? setFilterSingleValue(state, value) : setFilterRangeValue(state, bound, value)
-            );
-            commitFilterChange();
-        });
-        menu.addEventListener("keydown", (event) => {
-            if (event.key !== "Escape") return;
-            event.preventDefault();
-            event.stopPropagation();
-            closeMenu();
-            document.getElementById(BAR_ID)?.querySelector(".bcgt-filter")?.focus();
-        });
-        return menu;
-    }
-
     function ensureMenu() {
         let menu = document.getElementById(MENU_ID);
         if (!menu) {
@@ -4630,7 +3549,7 @@
 
     function positionMenu() {
         positionPopup(document.getElementById(MENU_ID), document.getElementById(BAR_ID)?.querySelector(".bcgt-filter"));
-        positionPopup(categoryAddView?.menu, categorySummaryView?.root.querySelector("[data-category-add-open]"));
+        positionPopup(exclusions.addView?.menu, exclusions.summaryView?.root.querySelector("[data-category-add-open]"));
         positionSearchHint();
     }
 
@@ -4713,7 +3632,7 @@
         if (now > ignoreScrollTrackingUntil) lastUserScrollAt = now;
         if (
             menu.getAttribute("data-open") === "1" ||
-            categoryAddView?.menu.getAttribute("data-open") === "1" ||
+            exclusions.addView?.menu.getAttribute("data-open") === "1" ||
             isSearchHintOpen()
         )
             scheduleMenuPosition();
@@ -4726,97 +3645,6 @@
 
     function isLiveListRoute(route = getRoute()) {
         return route?.tab === "lives";
-    }
-
-    function filterUnit(kind, liveList) {
-        if (kind === "duration") return "시간";
-        return kind === "views" && !liveList ? "회" : "명";
-    }
-
-    function syncQuickButtons(menu, liveList) {
-        for (const kind of FILTER_KINDS) {
-            const list = menu.querySelector(`[data-filter-quick="${kind}"]`);
-            if (!list) continue;
-            const unit = filterUnit(kind, liveList);
-            const values = getFilterPresetValues(kind, featureOptions);
-            const renderKey = `${unit}|${values.join(",")}`;
-            if (list.__bcgtQuickKey === renderKey) continue;
-            list.innerHTML = values
-                .map(
-                    (value) =>
-                        `<button type="button" class="bcgt-quick" data-filter-kind="${kind}" data-filter-value="${value}" aria-pressed="false">${formatConditionValue(kind, value)}${unit}</button>`
-                )
-                .join("");
-            list.__bcgtQuickKey = renderKey;
-        }
-    }
-
-    function filterInputText(kind, bound, value) {
-        const draft = filterInputDrafts.get(`${kind}:${bound}`);
-        if (draft !== undefined && parseFilterInputForKind(kind, draft) === value) return draft;
-        return value ? formatFilterInputForKind(kind, value) : "";
-    }
-
-    function syncMenuState(menu, route) {
-        const liveList = isLiveListRoute(route);
-        const viewTitle = liveList ? "시청자 수" : "조회수";
-        syncQuickButtons(menu, liveList);
-        for (const kind of FILTER_KINDS) {
-            const group = menu.querySelector(`[data-filter-group="${kind}"]`);
-            if (!group) continue;
-            const title = kind === "views" ? viewTitle : FILTER_GROUP_TITLES[kind];
-            if (kind === "views") {
-                const titleEl = group.querySelector(".bcgt-filter-title");
-                if (titleEl && titleEl.textContent !== viewTitle) titleEl.textContent = viewTitle;
-            }
-            if (kind === "duration") group.hidden = !durationFilterAvailable;
-            const state = filterStates[kind];
-            const unit = filterUnit(kind, liveList);
-            const single = state.mode === "max" ? state.max : state.min;
-            for (const button of group.querySelectorAll(".bcgt-mode")) {
-                setAttributeIfChanged(
-                    button,
-                    "aria-pressed",
-                    String(button.getAttribute("data-filter-mode") === state.mode)
-                );
-            }
-            const singleBody = group.querySelector('[data-filter-body="single"]');
-            const rangeBody = group.querySelector('[data-filter-body="range"]');
-            if (singleBody) singleBody.hidden = state.mode !== "min" && state.mode !== "max";
-            if (rangeBody) rangeBody.hidden = state.mode !== "range";
-            for (const button of group.querySelectorAll(".bcgt-quick")) {
-                const pressed = Number(button.getAttribute("data-filter-value")) === single && single > 0;
-                setAttributeIfChanged(button, "aria-pressed", String(pressed));
-            }
-            const suffix = group.querySelector(`[data-filter-suffix="${kind}"]`);
-            const suffixText = `${unit} ${state.mode === "max" ? "이하" : "이상"}`;
-            if (suffix && suffix.textContent !== suffixText) suffix.textContent = suffixText;
-            const unitEl = group.querySelector(`[data-filter-unit="${kind}"]`);
-            if (unitEl && unitEl.textContent !== unit) unitEl.textContent = unit;
-            const inputs = [
-                [group.querySelector(`[data-filter-value-input="${kind}"]`), "value", single, `${title} 기준값`],
-                [group.querySelector(`[data-filter-min-input="${kind}"]`), "min", state.min, `최소 ${title}`],
-                [group.querySelector(`[data-filter-max-input="${kind}"]`), "max", state.max, `최대 ${title}`],
-            ];
-            for (const [input, bound, value, label] of inputs) {
-                if (!input) continue;
-                setAttributeIfChanged(input, "aria-label", label);
-                if (document.activeElement !== input) input.value = filterInputText(kind, bound, value);
-            }
-            for (const custom of group.querySelectorAll("[data-custom-kind]")) {
-                setAttributeIfChanged(custom, "data-active", isActiveRange(filterRange(kind)) ? "1" : "0");
-            }
-        }
-        const resetButton = menu.querySelector("[data-filter-reset]");
-        if (resetButton) resetButton.disabled = !hasMenuFilters();
-        for (const button of menu.querySelectorAll("[data-streamer-grade]")) {
-            const grade = button.getAttribute("data-streamer-grade");
-            setAttributeIfChanged(
-                button,
-                "aria-pressed",
-                String(grade ? streamerGrades.includes(grade) : !streamerGrades.length)
-            );
-        }
     }
 
     function updateUiState() {
@@ -5284,37 +4112,19 @@
         syncAppliedConditions();
     }
 
-    function readStoredListFilters() {
-        try {
-            return readListFilterSession(window.sessionStorage.getItem(LIST_FILTER_SESSION_KEY));
-        } catch (_) {
-            return null;
-        }
-    }
-
-    // 사용자가 조건을 바꿨을 때만 지금 목록 주소의 기록을 고친다. 경로 이동·도구 해제·기능 OFF 같은
-    // 자동 초기화는 기록을 지우지 않는다. 저장소를 쓸 수 없으면 이 문서의 메모리 조건만으로 계속 동작한다.
     function saveListFilters() {
         const route = getRoute();
         const key = route ? routeKey(route) : "";
         if (!key || key !== lastRouteKey || !isFeatureEnabled()) return;
-        const stored = readStoredListFilters();
-        if (!stored) return;
-        try {
-            const next = writeListFilterRoute(
-                stored,
-                key,
-                { query: currentQuery, filters: filterStates, streamerGrades },
-                Date.now()
-            );
-            window.sessionStorage.setItem(LIST_FILTER_SESSION_KEY, JSON.stringify(next));
-        } catch (_) {
-            // 용량·차단 오류는 화면 조건을 바꾸지 않는다.
-        }
+        CheeseSpanner.categoryToolsFilterSession.save(key, {
+            query: currentQuery,
+            filters: filterStates,
+            streamerGrades,
+        });
     }
 
     function restoreListFilters(key) {
-        const record = readStoredListFilters()?.routes?.[key];
+        const record = CheeseSpanner.categoryToolsFilterSession.read(key);
         if (!record) return false;
         currentQuery = record.query;
         streamerGrades = normalizeStreamerGrades(record.streamerGrades);
@@ -5334,7 +4144,7 @@
             lastListStateKey,
             currentSearchTerms().key,
             filterRangesKey(),
-            hasCategoryExclusions() ? categoryStateEpoch : 0,
+            hasCategoryExclusions() ? exclusions.stateEpoch : 0,
         ].join("|");
     }
 
@@ -5715,10 +4525,10 @@
 
     function removeTools({ preserveCount = false } = {}) {
         closeCategoryAdd();
-        categoryAddView?.menu.remove();
-        categoryAddView = null;
-        categorySummaryView?.root.remove();
-        categorySummaryView = null;
+        exclusions.addView?.menu.remove();
+        exclusions.addView = null;
+        exclusions.summaryView?.root.remove();
+        exclusions.summaryView = null;
         releaseCategorySummaryHost();
         scheduleThrottledApply.cancel?.();
         toolbarRescueGeneration++;
@@ -5833,7 +4643,7 @@
         if (node.getAttribute && node.getAttribute(LIVE_ELAPSED_BADGE_ATTR) === "1") return true;
         if (typeof node.closest === "function") {
             if (node.closest(`#${BAR_ID}`)) return true;
-            if (categorySummaryView?.root.contains(node)) return true;
+            if (exclusions.summaryView?.root.contains(node)) return true;
             if (node.closest(`#${MENU_ID}, #${CATEGORY_ADD_ID}`)) return true;
             if (node.closest(`#${GLOBAL_FALLBACK_ID}`)) return true;
             if (node.closest(`#${APPLIED_CONDITIONS_ID}`)) return true;
@@ -5923,6 +4733,28 @@
         return !Array.from(mutation.removedNodes || []).some(isOurNode);
     }
 
+    function sameCardSearchHits(card, previous, terms) {
+        if (!Array.isArray(previous)) return false;
+        const fields = getCardDomFields(card);
+        // 제목과 API 자료가 각기 다른 단어를 충족할 수도 있어 모든 단어의 일치 여부를 따로 대조한다.
+        for (const { word } of terms.tokens) {
+            if (previous.some((field) => field.includes(word)) !== fields.some((field) => field.includes(word))) {
+                invalidateCardText(card);
+                return false;
+            }
+        }
+        return true;
+    }
+
+    function isCardTextUpdate(mutation) {
+        if (mutation.type === "characterData") return true;
+        // textContent 교체도 글자만 바뀐 경우에 한정한다. 링크·이미지 제거는 복구 대상이다.
+        return (
+            mutation.type === "childList" &&
+            [...mutation.addedNodes, ...mutation.removedNodes].every((node) => node.nodeType === Node.TEXT_NODE)
+        );
+    }
+
     function startObserver() {
         if (observer) return;
         themeObserver = new MutationObserver(() => {
@@ -5957,10 +4789,13 @@
             },
             onMutations: () => {
                 if (stopIfContextLost()) return;
-                if (categoryAddView && (!categoryAddView.menu.isConnected || !categorySummaryView?.root.isConnected)) {
+                if (
+                    exclusions.addView &&
+                    (!exclusions.addView.menu.isConnected || !exclusions.summaryView?.root.isConnected)
+                ) {
                     closeCategoryAdd();
-                    categoryAddView.menu.remove();
-                    categoryAddView = null;
+                    exclusions.addView.menu.remove();
+                    exclusions.addView = null;
                 }
                 const route = getRoute();
                 if (location.href !== lastUrl) {
@@ -5974,17 +4809,40 @@
                 // 경로 전환 정리는 위에서 수행한다. 라이브 채팅을 방송 카드로 검사하지 않는다.
                 if (!shouldApplyTools()) return true;
                 const sidebar = document.getElementById("sidebar");
-                let shouldIgnore = true;
+                const changed = new Map();
+                let needsApply = false;
                 for (const mutation of mutations) {
                     if (isOurMutation(mutation) || isUnrelatedSidebarMutation(mutation, sidebar)) continue;
-                    shouldIgnore = false;
-                    if (mutation.type === "attributes") continue;
+                    if (mutation.type === "attributes") {
+                        needsApply = true;
+                        continue;
+                    }
                     const target =
                         mutation.target.nodeType === Node.TEXT_NODE ? mutation.target.parentElement : mutation.target;
                     const card = target?.closest?.(`[${CARD_ATTR}="1"]`);
-                    if (card && !isInjectedCard(card)) invalidateCardText(card);
+                    if (!card || isInjectedCard(card)) {
+                        needsApply = true;
+                        continue;
+                    }
+                    // 같은 배치의 링크·구조 변경이 전체 적용을 예약해도 바뀐 카드의 글자는 모두 비운다.
+                    if (!changed.has(card)) {
+                        changed.set(card, card.__bcgtDomFields);
+                        invalidateCardText(card);
+                    }
+                    if (!cachedGrid?.isConnected || card.parentElement !== cachedGrid || !isCardTextUpdate(mutation))
+                        needsApply = true;
                 }
-                return shouldIgnore;
+                if (needsApply) return false;
+                if (!changed.size) return true;
+                if (hasActiveFilters()) return false;
+                const terms = currentSearchTerms();
+                if (!hasSearchTerms(terms)) return true;
+                // 대량 교체는 기존처럼 화면에 양보하며 나눠 처리한다.
+                if (changed.size > UI_YIELD_EVERY_ITEMS) return false;
+                for (const [card, previous] of changed) {
+                    if (!sameCardSearchHits(card, previous, terms)) return false;
+                }
+                return true;
             },
             shouldSchedule: shouldApplyTools,
             schedule: scheduleApply,
@@ -6007,8 +4865,8 @@
         handleGlobalSortClick(event);
         if (
             event.isTrusted &&
-            !categorySummaryView?.root.contains(event.target) &&
-            !categoryAddView?.menu.contains(event.target)
+            !exclusions.summaryView?.root.contains(event.target) &&
+            !exclusions.addView?.menu.contains(event.target)
         )
             closeCategoryAdd();
         // Automatic sidebar refresh also emits clicks; only user input dismisses the filter menu.
@@ -6055,7 +4913,7 @@
 
     function handlePageShow(event) {
         if (stopIfContextLost()) return;
-        if (!document.hidden && categoryStoreError?.retryOnShow) readCategoryState();
+        if (!document.hidden && exclusions.storeError?.retryOnShow) readCategoryState();
         // 뒤로-앞으로 캐시에서 복귀하면 문서에 남아 있는 검색 조건을 '이어서 적용 중'으로 알린다.
         if (!event?.persisted || !isFeatureEnabled() || !hasAppliedConditions()) return;
         restoredConditionsPending = true;
@@ -6070,8 +4928,8 @@
             return;
         }
         documentEnded = true;
-        categoryStoreGeneration++;
-        categoryPending.clear();
+        exclusions.storeGeneration++;
+        exclusions.pending.clear();
         stopCategoryExclusionRuntime();
         teardownRuntime();
         window.removeEventListener("pagehide", handleDocumentEnd, true);
@@ -6164,6 +5022,106 @@
         featureOptionsReady = true;
         applyOptions(options);
     }
+
+    const {
+        categoryFromMeta,
+        categoryIdentityFromMeta,
+        categoryFromLink,
+        readCardLinks,
+        readCardHrefs,
+        currentRowCategory,
+        tagFromHref,
+        nativeCardTags,
+        currentRowTags,
+    } = CheeseSpanner.createCategoryToolsCardReader({
+        injectedCategoryBindings,
+        hasValidCategoryMetadataBinding,
+        getRoute,
+        isCurrentFollowerRow,
+    });
+
+    const {
+        categoryErrorText,
+        readCategoryState,
+        syncCategoryExclusionRuntime,
+        stopCategoryExclusionRuntime,
+        mutateCategory,
+        commitCategoryOperation,
+        handleCategoryAddKeydown,
+        isCurrentCategoryAdd,
+        cancelCategoryAddSearch,
+        scheduleCategoryAddSearch,
+    } = CheeseSpanner.createCategoryToolsExclusionController({
+        CARD_ATTR,
+        INJECTED_ATTR,
+        exclusions,
+        CATEGORY_ADD_ID,
+        CATEGORY_SUMMARY_ID,
+        TAG_RESULTS_PER_PAGE,
+        get documentEnded() {
+            return documentEnded;
+        },
+        dataRepository,
+        isCategoryExclusionRoute,
+        syncCategoryAdd: () => syncCategoryAdd(),
+        closeCategoryAdd: () => closeCategoryAdd(),
+        nativeCardTags,
+        scheduleMenuPosition,
+        updateUiState,
+        scheduleApply,
+    });
+
+    const { releaseCategorySummaryHost, syncCategorySummary, syncCategoryAdd, closeCategoryAdd } =
+        CheeseSpanner.createCategoryToolsExclusionView({
+            BAR_ID,
+            CATEGORY_SUMMARY_HOST_ATTR,
+            exclusions,
+            CATEGORY_ADD_ID,
+            CATEGORY_SUMMARY_ID,
+            TAG_RESULTS_PER_PAGE,
+            isCategoryExclusionRoute,
+            categoryErrorText,
+            readCategoryState,
+            mutateCategory,
+            commitCategoryOperation,
+            handleCategoryAddKeydown,
+            isCurrentCategoryAdd,
+            cancelCategoryAddSearch,
+            scheduleCategoryAddSearch,
+            findGlobalSortLine,
+            setAttributeIfChanged,
+            setText,
+            closeMenu,
+            scheduleMenuPosition,
+        });
+
+    const { clearFilterInputDrafts, buildMenu, syncMenuState } = CheeseSpanner.createCategoryToolsFilterView({
+        BAR_ID,
+        MENU_ID,
+        get filterStates() {
+            return filterStates;
+        },
+        get durationFilterAvailable() {
+            return durationFilterAvailable;
+        },
+        get streamerGrades() {
+            return streamerGrades;
+        },
+        set streamerGrades(value) {
+            streamerGrades = value;
+        },
+        get featureOptions() {
+            return featureOptions;
+        },
+        setAttributeIfChanged,
+        filterRange,
+        hasMenuFilters,
+        setFilterState,
+        resetFilterState,
+        closeMenu,
+        isLiveListRoute,
+        commitFilterChange,
+    });
 
     bindFeatureOptions((options) => {
         if (featureOptionsReady) applyOptions(options);

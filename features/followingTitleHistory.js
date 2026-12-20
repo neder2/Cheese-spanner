@@ -82,8 +82,9 @@
     let storeEntries = new Map();
     let pendingStore;
     let archives = new Map();
-    let activeFetchCount = 0;
     let activeChannelId = "";
+    let lastCardSyncAt = 0;
+    let nextCardCheckAt = 0;
     let liveTitleEl = null;
     let liveTimer = 0;
     let liveSearchSync = null;
@@ -92,6 +93,8 @@
     const lastFetches = new Map();
     const verifiedLives = new Map();
     const panelRenderKeys = new WeakMap();
+    const followingButtonLinks = new WeakMap();
+    let followingCards = new Map();
 
     const stopIfContextLost = createContextLossGuard(() => {
         teardownRuntime();
@@ -135,6 +138,7 @@
         storeLoaded = false;
         pendingStore = raw;
         storeEntries.clear();
+        followingCards.clear();
         fetchQueue.clear();
     }
 
@@ -187,6 +191,7 @@
 
     function getTitleText(element) {
         if (!(element instanceof HTMLElement)) return "";
+        if (!element.firstElementChild) return normalizeTitle(element.textContent);
         const clone = element.cloneNode(true);
         clone.querySelectorAll(`.blind, [aria-hidden="true"], [${BUTTON_ATTR}]`).forEach((node) => node.remove());
         return normalizeTitle(clone.textContent || "");
@@ -200,24 +205,24 @@
         const matchingLinks = Array.from(card.querySelectorAll("a[href]")).filter(
             (candidate) => candidate.getAttribute("href") === href
         );
-        return matchingLinks.length > 1 && Boolean(getTitleText(link));
+        return matchingLinks.length > 1;
     }
 
     function collectCandidates() {
-        if (!isFollowingRoute()) return [];
-        const root = getMainRoot();
-        if (!(root instanceof HTMLElement)) return [];
-
         const byChannel = new Map();
+        if (!isFollowingRoute() || !storeEntries.size) return byChannel;
+        const root = getMainRoot();
+        if (!(root instanceof HTMLElement)) return byChannel;
         for (const link of root.querySelectorAll("a[href*='/live/']")) {
             const channelId = extractChannelId(link.getAttribute("href") || "");
+            if (!storeEntries.has(channelId)) continue;
             const card = link.closest("li, [role='listitem']");
-            if (!channelId || !(card instanceof HTMLElement) || !isTitleLink(link, card)) continue;
+            if (!(card instanceof HTMLElement) || !isTitleLink(link, card)) continue;
             const title = getTitleText(link);
             if (!title) continue;
             byChannel.set(channelId, { card, channelId, link, title });
         }
-        return Array.from(byChannel.values());
+        return byChannel;
     }
 
     function formatSeenRange(row) {
@@ -387,8 +392,8 @@
 
         const host = candidate.link.parentElement;
         if (!(host instanceof HTMLElement)) return;
-        host.setAttribute(HOST_ATTR, "1");
-        candidate.link.setAttribute(TITLE_ATTR, "1");
+        if (host.getAttribute(HOST_ATTR) !== "1") host.setAttribute(HOST_ATTR, "1");
+        if (candidate.link.getAttribute(TITLE_ATTR) !== "1") candidate.link.setAttribute(TITLE_ATTR, "1");
 
         let button = findCandidateButton(host, candidate.channelId);
         if (!(button instanceof HTMLButtonElement)) {
@@ -398,6 +403,7 @@
                 isCurrent: (toggle) => isCandidateCurrent(candidate, toggle),
                 readTitle: () => getTitleText(candidate.link),
             });
+            followingButtonLinks.set(button, candidate.link);
             candidate.link.insertAdjacentElement("afterend", button);
         }
         syncToggle(button, candidate, entry, rows.length);
@@ -494,7 +500,7 @@
 
     function pumpFetchQueue() {
         if (!storeLoaded || !runtimeInstalled || !isEnabled() || !isSupportedRoute()) return;
-        while (activeFetchCount < MAX_FETCH_CONCURRENCY && fetchQueue.size) {
+        while (fetchControllers.size < MAX_FETCH_CONCURRENCY && fetchQueue.size) {
             const [channelId, candidate] = fetchQueue.entries().next().value;
             fetchQueue.delete(channelId);
             verifyCandidate(candidate);
@@ -505,7 +511,6 @@
         const generation = runtimeGeneration;
         const controller = new AbortController();
         const entryLiveId = storeEntries.get(candidate.channelId)?.liveId || "";
-        activeFetchCount += 1;
         fetchControllers.set(candidate.channelId, controller);
         lastFetches.set(candidate.channelId, { requestedAt: Date.now() });
 
@@ -523,14 +528,13 @@
                     title: candidate.title,
                     verifiedAt: Date.now(),
                 });
-                scheduleSync();
+                syncVerifiedCandidate(candidate);
             })
             .catch(() => {})
             .finally(() => {
-                if (fetchControllers.get(candidate.channelId) === controller) {
-                    fetchControllers.delete(candidate.channelId);
-                }
-                activeFetchCount = Math.max(0, activeFetchCount - 1);
+                // 껐다 다시 켠 뒤의 새 요청은 이전 요청의 종료 처리와 무관하다.
+                if (fetchControllers.get(candidate.channelId) !== controller) return;
+                fetchControllers.delete(candidate.channelId);
                 pumpFetchQueue();
             });
     }
@@ -595,11 +599,8 @@
         liveTimer = 0;
     }
 
-    // 라이브 화면은 카드 목록처럼 화면 변경이 이어지지 않아요. 미리 다시 확인할 때·확인값이 끝날 때·실패 뒤
-    // 다시 시도할 때 중 가장 가까운 시각에 한 번 다시 맞춰요.
-    function scheduleLiveTimer(channelId) {
-        clearLiveTimer();
-        const now = Date.now();
+    // 갱신·만료·실패 후 재시도 중 가장 이른 시각이다. 다음 확인이 없으면 Infinity를 반환한다.
+    function nextVerificationAt(channelId, now) {
         const verifiedAt = verifiedLives.get(channelId)?.verifiedAt || 0;
         const requestedAt = lastFetches.get(channelId)?.requestedAt || 0;
         const deadlines = [
@@ -607,14 +608,19 @@
             verifiedAt && verifiedAt + VERIFY_TTL_MS + 1,
             requestedAt > verifiedAt && requestedAt + RETRY_COOLDOWN_MS + 1,
         ].filter((time) => time && time > now);
-        if (!deadlines.length) return;
-        liveTimer = setTimeout(
-            () => {
-                liveTimer = 0;
-                scheduleSync();
-            },
-            Math.min(...deadlines) - now
-        );
+        return Math.min(...deadlines);
+    }
+
+    // 라이브 화면은 카드 목록처럼 화면 변경이 이어지지 않아 한 번만 예약해요.
+    function scheduleLiveTimer(channelId) {
+        clearLiveTimer();
+        const now = Date.now();
+        const next = nextVerificationAt(channelId, now);
+        if (!Number.isFinite(next) || next <= now) return;
+        liveTimer = setTimeout(() => {
+            liveTimer = 0;
+            scheduleSync();
+        }, next - now);
     }
 
     function syncLiveTitle() {
@@ -686,21 +692,52 @@
         if (activeChannelId && !document.querySelector(`[${BUTTON_ATTR}][aria-expanded="true"]`)) closePanel();
     }
 
+    function syncVerifiedCandidate(candidate) {
+        // 응답마다 다른 카드까지 다시 읽지 않는다. 마지막 응답에서만 목록 전체의 다음 확인 시각을 갱신한다.
+        const { channelId, link } = candidate;
+        if (syncFrame) return;
+        if (!link || document.hidden || activeChannelId || !isFollowingRoute() || !storeLoaded || !isEnabled()) {
+            scheduleSync();
+            return;
+        }
+        const lastResponse = fetchControllers.size === 1 && !fetchQueue.size;
+        if (
+            lastResponse ||
+            followingCards.get(channelId)?.link !== link ||
+            !link.isConnected ||
+            !candidate.card.contains(link) ||
+            extractChannelId(link.getAttribute("href")) !== channelId ||
+            getTitleText(link) !== candidate.title ||
+            shouldVerify(candidate)
+        ) {
+            scheduleSync();
+            return;
+        }
+        const entry = getVerifiedEntry(channelId, candidate.title);
+        if (entry) renderCandidate(candidate, entry);
+        else removeCandidateButton(candidate);
+    }
+
     function syncFollowingCards() {
-        const candidates = collectCandidates();
-        const candidateByLink = new Map(candidates.map((candidate) => [candidate.link, candidate]));
-        // 치지직이 같은 제목 링크를 다른 채널 카드로 재사용하면 이전 채널의 버튼을 남기지 않아요.
+        lastCardSyncAt = Date.now();
+        nextCardCheckAt = Infinity;
+        followingCards = collectCandidates();
+        // 복제된 버튼에는 클릭 처리가 없고, 제목 링크가 교체되면 기존 처리는 이전 링크를 참조한다.
         for (const button of document.querySelectorAll(`[${BUTTON_ATTR}]`)) {
             const host = button.parentElement;
-            const candidate = candidateByLink.get(host?.querySelector(`[${TITLE_ATTR}]`));
-            if (!candidate || candidate.channelId !== button.getAttribute(CHANNEL_ATTR)) {
+            const candidate = followingCards.get(button.getAttribute(CHANNEL_ATTR));
+            if (
+                !candidate ||
+                candidate.link.parentElement !== host ||
+                followingButtonLinks.get(button) !== candidate.link
+            ) {
                 if (button.getAttribute("aria-expanded") === "true") closePanel();
                 button.remove();
                 clearHostIfUnused(host);
             }
         }
 
-        for (const candidate of candidates) {
+        for (const candidate of followingCards.values()) {
             // 저장된 이전 방제가 없으면 버튼을 만들 수 없으니 방송 확인 요청도 보내지 않아요.
             if (!getPreviousRows(storeEntries.get(candidate.channelId), candidate.title).length) {
                 removeCandidateButton(candidate);
@@ -710,6 +747,10 @@
             if (entry) renderCandidate(candidate, entry);
             else removeCandidateButton(candidate);
             queueVerification(candidate);
+            // 대기 중인 요청은 실제로 시작해야 재시도 시각을 알 수 있다.
+            nextCardCheckAt = fetchQueue.has(candidate.channelId)
+                ? 0
+                : Math.min(nextCardCheckAt, nextVerificationAt(candidate.channelId, lastCardSyncAt));
         }
     }
 
@@ -722,6 +763,7 @@
     }
 
     function cleanupUi() {
+        followingCards.clear();
         closePanel();
         liveTitleEl = null;
         clearLiveTimer();
@@ -736,7 +778,6 @@
         fetchQueue.clear();
         for (const controller of fetchControllers.values()) controller.abort();
         fetchControllers.clear();
-        activeFetchCount = 0;
     }
 
     function handlePageChange() {
@@ -802,6 +843,24 @@
         );
     }
 
+    function isOwnToggleInsertion(mutation) {
+        if (mutation.type !== "childList" || mutation.removedNodes.length || mutation.addedNodes.length !== 1)
+            return false;
+        const link = followingButtonLinks.get(mutation.addedNodes[0]);
+        return link?.parentElement === mutation.target;
+    }
+
+    function isTextOutsideLink(mutation) {
+        if (mutation.type === "attributes") return false;
+        if (
+            mutation.type === "childList" &&
+            [...mutation.addedNodes, ...mutation.removedNodes].some((node) => node.nodeType !== Node.TEXT_NODE)
+        )
+            return false;
+        const parent = mutation.type === "characterData" ? mutation.target.parentElement : mutation.target;
+        return parent instanceof Element && !parent.closest("a");
+    }
+
     function installRuntime() {
         if (runtimeInstalled) return;
         runtimeInstalled = true;
@@ -816,6 +875,19 @@
                     if (getLiveRouteChannelId()) handleLiveMutations(mutations);
                     return;
                 }
+                // 새로 만든 버튼과 제목 밖 시청자 수만 바뀌었다면 본문은 그대로다.
+                // 열린 패널의 위치와 갱신·재시도 시각이 된 방송 확인은 유지한다.
+                if (mutations.every(isOwnToggleInsertion)) return;
+                const now = Date.now();
+                const sidebar = document.getElementById("sidebar");
+                if (
+                    storeLoaded &&
+                    !activeChannelId &&
+                    now >= lastCardSyncAt &&
+                    now < nextCardCheckAt &&
+                    mutations.every((mutation) => sidebar?.contains(mutation.target) || isTextOutsideLink(mutation))
+                )
+                    return;
                 // 제목은 그대로 두고 링크 주소만 다른 채널로 바뀌어도 이전 채널의 버튼·패널을 정리해야 해요.
                 if (
                     mutations.some(

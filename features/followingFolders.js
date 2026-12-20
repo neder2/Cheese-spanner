@@ -15,7 +15,7 @@
  *   - 키보드 경로: ⋯ 메뉴(이름 변경·채널 선택·순서·삭제)와 채널 선택 창(체크로 넣기·빼기).
  *   - 되돌리기: 바뀐 직후 잠깐 보이는 안내에서 직전 상태로 되돌린다.
  *   followingListMaxRows가 있으면 목록 안 스크롤로 표시 높이만 제한한다.
- * 저장 경계: chrome.storage.sync `betterchzzk:following-folders:v1`은 직접 읽고 변경을 구독만 한다. 쓰기는
+ * 저장 경계: chrome.storage.sync의 팔로잉 폴더 키는 직접 읽고 변경을 구독만 한다. 쓰기는
  *   신뢰된 사용자 클릭·키·드롭에서 만든 개별 명령을 마지막으로 확인한 원본값에 적용해
  *   CheeseSpanner.utils.settingsStoreSet("sync", …, 기대값)으로만 요청한다. 워커가 conflict로 거절하면 받은 최신
  *   값에 같은 명령을 제한된 횟수만 다시 적용한다(되돌리기는 다시 적용하지 않는다).
@@ -28,6 +28,8 @@
  * DOM 마커: #cheese-spanner-following-folders-*, data-bcff-* 속성.
  */
 (() => {
+    // 활성 탭 복구와 정적 주입이 겹쳐도 기존 설정 구독과 입력 처리를 유지한다.
+    if (CheeseSpanner.followingFoldersRuntime) return;
     const {
         STORAGE_KEY,
         MAX_FOLDERS,
@@ -38,7 +40,6 @@
         cloneState,
         createFolderId,
         fromExpected,
-        isValidChannelId,
         normalizeFolderName,
         parseStoredValue,
         statesEqual,
@@ -86,8 +87,7 @@
     const PIN_SOURCE_ROW_ATTR = "data-bcsf-source-row";
     const SOURCE_HIDDEN_ATTR = "data-bcsf-source-hidden";
     const PIN_MODE_BUTTON_ATTR = "data-bcsf-pin-mode-button";
-    // 폴더 순서 끌기에만 쓰는 확장 전용 형식이에요. 링크가 없어 사이드바 밖 대상은 받지 않아요.
-    const FOLDER_DRAG_TYPE = "application/x-cheese-spanner-following-folder";
+
     // 폴더 구역마다 머리 행 1칸과 고정 순위 4칸을 둔다. 폴더 밖 채널은 항상 마지막 구역이다.
     const SECTION_SLOTS = 5;
     // 종료순을 쓸 때도 최대 505개 채널의 세부 순위가 다음 폴더·고정 그룹을 넘지 않는다.
@@ -101,21 +101,13 @@
         ["offline", 3],
     ]);
     const REST_KEY = "";
-    const REST_DROP = "rest";
-    const NEW_DROP = "new";
+
     const COMPACT_WIDTH = 160;
     // 실제 행 높이를 아직 재지 못했을 때만 쓰는 임시 높이다. 행이 보이면 측정값으로 바꾼다.
     const FALLBACK_ROW_HEIGHT = 48;
     // 이름 한 번 클릭과 더블클릭(이름 변경)을 구분하는 대기 시간이에요. 화살표·키보드는 기다리지 않아요.
     const CLICK_TOGGLE_DELAY_MS = 250;
-    // 끄는 채널을 접힌 폴더 위에 이만큼 들고 있으면 저장하지 않고 잠깐 펼쳐 보여 줘요.
-    const SPRING_OPEN_MS = 500;
-    // 2026-10-11 사용자 보고: 미리보기가 행을 옮기면 가만히 있는 커서 밑 대상이 바뀌어 앞뒤로 흔들렸고, 빠르게
-    // 지나가기만 해도 폴더마다 미리보기가 번쩍였어요. 새 대상 위에 잠깐 머물러야 바꾸고, 바꾼 직후 행이 비켜나는
-    // 동안과 커서가 거의 움직이지 않은 동안에는 다음 대상으로 넘어가지 않아요.
-    const PREVIEW_DWELL_MS = 120;
-    const PREVIEW_SETTLE_MS = 180;
-    const PREVIEW_MOVE_PX = 8;
+
     const LAYOUT_ANIMATION_MS = 160;
     const DELETE_CONFIRM_MS = 5000;
     const TOAST_MS = 5000;
@@ -432,14 +424,19 @@ ${ORDER_RULES}
     let optimistic = [];
     // 확장 연결이 끊긴 뒤의 접힘 선택은 화면에서만 사용해요. 저장 기대값은 마지막 확인값을 사용해요.
     const tabCollapseChoices = new Map();
-    // 끄는 중에만 쓰는 미리보기 명령과 잠깐 펼친 접힌 폴더예요. 저장하지 않아요.
-    let preview = null;
-    let springFolderId = "";
-    let springTimer = 0;
+    // 채널·폴더 끌기는 신뢰된 dragstart에서 시작하며 저장 전 미리보기만 공유한다.
+    const dragState = {
+        preview: null,
+        springFolderId: "",
+        activeDrag: null,
+        folderDrag: null,
+        dropKey: null,
+        dropNodes: [],
+        newZone: null,
+    };
+
     let animateNextSync = false;
-    let dragCard = null;
-    // 끄는 중 대상 전환의 머무름·안정 판단: { candidate, since, switchedAt, switchedY }
-    let dragMotion = null;
+
     let currentList = null;
     let currentSection = null;
     let presentationActive = false;
@@ -453,13 +450,7 @@ ${ORDER_RULES}
     // 바뀌면 붙이기 전 값으로 돌려요.
     let busyList = null;
     let busyOriginal = null;
-    // 채널 끌기: 신뢰된 dragstart가 현재 팔로잉 목록의 채널 링크에서 시작한 경우만 기억한다.
-    let activeDrag = null;
-    // 폴더 순서 끌기: 머리 행 이름에서 시작한 확장 전용 끌기다.
-    let folderDrag = null;
-    let dropKey = null;
-    let dropNodes = [];
-    let newZone = null;
+
     let measuredRowHeight = 0;
     let statusRow = null;
     let statusArmed = false;
@@ -530,7 +521,7 @@ ${ORDER_RULES}
     }
 
     function isExtensionRow(row) {
-        return headerOwners.has(row) || row === newZone || row === statusRow;
+        return headerOwners.has(row) || row === dragState.newZone || row === statusRow;
     }
 
     // 행 정체성은 현재 링크의 href로만 판단한다. 캐시는 같은 링크·같은 href일 때만 재사용한다.
@@ -705,14 +696,14 @@ ${ORDER_RULES}
             for (const channelId of folder.channelIds) folderOfChannel.set(channelId, folder.id);
         });
         let view = folderState;
-        if (ready && preview) view = applyOn(view, preview.command);
+        if (ready && dragState.preview) view = applyOn(view, dragState.preview.command);
         if (
             ready &&
-            springFolderId &&
-            view.folders.some((folder) => folder.id === springFolderId && folder.collapsed)
+            dragState.springFolderId &&
+            view.folders.some((folder) => folder.id === dragState.springFolderId && folder.collapsed)
         ) {
             view = cloneState(view);
-            view.folders.find((folder) => folder.id === springFolderId).collapsed = false;
+            view.folders.find((folder) => folder.id === dragState.springFolderId).collapsed = false;
         }
         viewState = view === folderState ? folderState : cloneState(view);
         viewFolderOf = new Map();
@@ -998,7 +989,7 @@ ${ORDER_RULES}
     }
 
     function removeHeader(header) {
-        dropNodes = dropNodes.filter((node) => node !== header);
+        dragState.dropNodes = dragState.dropNodes.filter((node) => node !== header);
         header.remove();
     }
 
@@ -1009,7 +1000,7 @@ ${ORDER_RULES}
         removeAttr(list, DRAGGING_ATTR);
         for (const child of Array.from(list.children)) {
             if (headerOwners.has(child) || child.hasAttribute(HEADER_ATTR)) removeHeader(child);
-            else if (child !== newZone && !child.hasAttribute(NEW_ZONE_ATTR)) clearRowMarks(child);
+            else if (child !== dragState.newZone && !child.hasAttribute(NEW_ZONE_ATTR)) clearRowMarks(child);
         }
     }
 
@@ -1034,165 +1025,12 @@ ${ORDER_RULES}
         return headerOwners.get(header)?.key;
     }
 
-    function liveCount(folder) {
-        return folder.channelIds.filter((channelId) => liveChannelIds.has(channelId)).length;
-    }
-
-    // 원본 목록이 덜 그려져 방송 상태를 확인하지 못한 폴더 채널 수예요. 끝까지 펼쳐도 없던 채널은 세지 않아요.
-    function uncheckedCount(folder) {
-        if (!partialChannelIds) return 0;
-        return folder.channelIds.filter(
-            (channelId) => !partialChannelIds.has(channelId) && !unreachableChannelIds.has(channelId)
-        ).length;
-    }
-
-    function buildFolderHeader(header, folder) {
-        const toggle = el("button", "bcff-toggle");
-        toggle.type = "button";
-        // 키보드는 이름 버튼(Enter·Space로 바로 접기)을 쓰므로 화살표는 탭 순서에서 뺀다.
-        toggle.tabIndex = -1;
-        toggle.innerHTML = ICONS.chevron;
-        toggle.addEventListener("click", handleToggleClick);
-        const nameArea = renaming?.folderId === folder.id ? buildRenameInput(folder) : buildNameButton();
-        const spacer = el("span", "bcff-spacer");
-        const live = el("span", "bcff-live");
-        live.setAttribute("aria-hidden", "true");
-        const more = el("button", "bcff-more");
-        more.type = "button";
-        more.innerHTML = ICONS.more;
-        more.setAttribute("aria-haspopup", "menu");
-        more.setAttribute("aria-expanded", "false");
-        more.addEventListener("click", handleMoreClick);
-        header.replaceChildren(toggle, ...nameArea, spacer, live, more);
-    }
-
-    function buildNameButton() {
-        const name = el("button", "bcff-name");
-        name.type = "button";
-        name.draggable = true;
-        name.addEventListener("click", handleNameClick);
-        name.addEventListener("dblclick", handleNameDoubleClick);
-        name.addEventListener("keydown", handleNameKeyDown);
-        name.addEventListener("dragstart", handleFolderDragStart);
-        return [name];
-    }
-
-    function markRenameFocusMove(event) {
-        if (!renaming || !event.isTrusted) return;
-        const input = currentRenameInput();
-        if (!input || document.activeElement !== input) return;
-        if (event.type === "keydown" ? event.target !== input || event.key !== "Tab" : event.target === input) return;
-        const edit = renaming;
-        edit.focusMove = event;
-        setTimeout(() => {
-            if (edit.focusMove === event) edit.focusMove = null;
-        }, 0);
-    }
-
-    function buildRenameInput(folder) {
-        const input = el("input", "bcff-rename");
-        input.type = "text";
-        input.autocomplete = "off";
-        input.spellcheck = false;
-        input.maxLength = MAX_NAME_LENGTH * 2;
-        input.value = renaming.draft;
-        input.setAttribute("aria-label", `‘${folder.name}’ 폴더 새 이름`);
-        input.setAttribute(KEY_ATTR, `folder:${folder.id}:rename-input`);
-        const hint = el("span", "bcff-rename-hint");
-        hint.setAttribute("aria-live", "polite");
-        input.addEventListener("input", (event) => {
-            if (!event.isTrusted || !renaming || renaming.folderId !== folder.id) return;
-            renaming.draft = input.value;
-            renaming.error = "";
-            syncRenameHint(input, hint);
-        });
-        input.addEventListener("keydown", (event) => {
-            // 입력 중인 글자가 치지직 페이지 단축키로 전달되지 않게 한다.
-            event.stopPropagation();
-            if (!event.isTrusted) return;
-            if (event.key === "Escape" && !event.isComposing) {
-                event.preventDefault();
-                cancelRename(true);
-                return;
-            }
-            if (!isEnterSubmit(event)) return;
-            event.preventDefault();
-            submitRename();
-        });
-        input.addEventListener("keyup", (event) => event.stopPropagation());
-        input.addEventListener("blur", (event) => {
-            if (!event.isTrusted || !renaming?.focusMove) return;
-            renaming.focusMove = null;
-            // 다시 그리느라 빠진 입력칸이나 저장을 기다리는 동안의 초점 이동은 무시한다.
-            setTimeout(() => {
-                if (!input.isConnected || renaming?.folderId !== folder.id || renaming.pending) return;
-                if (document.activeElement === input) return;
-                submitRename({ fromBlur: true });
-            }, 0);
-        });
-        syncRenameHint(input, hint);
-        return [input, hint];
-    }
-
-    function syncRenameHint(input, hint) {
-        const error = renaming?.error || "";
-        hint.textContent = error || "Enter 저장 · Esc 취소";
-        if (error) {
-            hint.setAttribute("data-error", "");
-            input.setAttribute("aria-invalid", "true");
-        } else {
-            hint.removeAttribute("data-error");
-            input.removeAttribute("aria-invalid");
-        }
-        input.readOnly = Boolean(renaming?.pending);
-    }
-
-    function updateHeader(header, folder, section) {
-        setAttr(header, ORDER_ATTR, String(section * SECTION_SLOTS));
-        if (!folder) return;
-        const isRenaming = renaming?.folderId === folder.id;
-        const name = header.querySelector(":scope > .bcff-name");
-        const input = header.querySelector(":scope > .bcff-rename");
-        if ((isRenaming && !input) || (!isRenaming && !name)) buildFolderHeader(header, folder);
-        setAttr(header, "data-bcff-folder-id", folder.id);
-        const toggle = header.querySelector(":scope > .bcff-toggle");
-        const nameButton = header.querySelector(":scope > .bcff-name");
-        const live = header.querySelector(":scope > .bcff-live");
-        const more = header.querySelector(":scope > .bcff-more");
-        setAttr(toggle, "aria-expanded", String(!folder.collapsed));
-        setAttr(toggle, "aria-label", `${folder.name} 폴더 ${folder.collapsed ? "펼치기" : "접기"}`);
-        setAttr(toggle, KEY_ATTR, `folder:${folder.id}:toggle`);
-        if (nameButton) {
-            if (nameButton.textContent !== folder.name) nameButton.textContent = folder.name;
-            setAttr(nameButton, "data-bcff-count", String(folder.channelIds.length));
-            setAttr(nameButton, "aria-expanded", String(!folder.collapsed));
-            setAttr(
-                nameButton,
-                "aria-label",
-                `${folder.name} 폴더, 채널 ${folder.channelIds.length}개. 두 번 눌러 이름 변경`
-            );
-            setAttr(nameButton, "title", "클릭: 접기·펼치기 · 더블클릭: 이름 변경 · 끌어서 순서 변경");
-            setAttr(nameButton, KEY_ATTR, `folder:${folder.id}:name`);
-        }
-        const lives = folder.collapsed ? liveCount(folder) : 0;
-        // 확인한 방송 중 채널만 세요. 아직 목록에 없는 채널이 남았으면 실제로는 더 많을 수 있다고 표시해요.
-        const unchecked = lives ? uncheckedCount(folder) : 0;
-        live.hidden = lives === 0;
-        setAttr(live, "data-bcff-live", unchecked ? `${lives}+` : String(lives));
-        if (unchecked)
-            setAttr(live, "title", `방송 중 ${lives}개 확인 · 목록 외 채널 ${unchecked}개는 방송 여부 미확인`);
-        else removeAttr(live, "title");
-        setAttr(more, "aria-label", `${folder.name} 폴더 메뉴`);
-        setAttr(more, KEY_ATTR, `folder:${folder.id}:more`);
-        setAttr(more, "aria-expanded", String(layer?.kind === "menu" && layer.folderId === folder.id));
-    }
-
     function syncHeaders() {
         const desired = [...viewState.folders.map((folder) => folder.id), REST_KEY];
         const desiredKeys = new Set(desired);
         const existing = new Map();
         for (const child of Array.from(currentList.children)) {
-            if (child === newZone) continue;
+            if (child === dragState.newZone) continue;
             const owner = headerOwners.get(child);
             if (!owner) {
                 // 재주입 전 문서 등 이 실행이 소유하지 않은 머리 행·새 폴더 자리는 정리한다.
@@ -1264,8 +1102,8 @@ ${ORDER_RULES}
             findNativeListButton()?.getAttribute("aria-expanded") === "false" ? renderedChannelIds : null;
         syncHeaders();
         for (const child of Array.from(currentList.children)) syncChild(child);
-        if (activeDrag || folderDrag) setAttr(currentList, DRAGGING_ATTR, "1");
-        if (dropKey) markDrop(dropKey);
+        if (dragState.activeDrag || dragState.folderDrag) setAttr(currentList, DRAGGING_ATTR, "1");
+        if (dragState.dropKey) markDrop(dragState.dropKey);
     }
 
     function measureRowHeight(list) {
@@ -1434,7 +1272,15 @@ ${ORDER_RULES}
     // 행 변화 알림(마이크로태스크)에서도 이어 눌러, 줄었다 다시 늘어난 목록이 그려지기 전에 끝내요.
     // 레이아웃을 읽지 않아 그사이 스크롤 위치가 줄어든 목록 기준으로 잘리지 않아요. 끄는 중·이름 입력 중에는 두어요.
     function expandNativeListForFolders() {
-        if (!presentationActive || nativeExpandHeld || activeDrag || folderDrag || renaming || !currentList) return;
+        if (
+            !presentationActive ||
+            nativeExpandHeld ||
+            dragState.activeDrag ||
+            dragState.folderDrag ||
+            renaming ||
+            !currentList
+        )
+            return;
         // 연결이 끊긴 탭은 이미 있는 행만 접고 펼친다. 새 목록을 대신 요청하지 않는다.
         if (!hasExtensionContext()) return;
         const button = findNativeListButton();
@@ -1539,13 +1385,13 @@ ${ORDER_RULES}
             }
             if (mutation.target === list) {
                 for (const node of mutation.addedNodes) {
-                    if (node === newZone || node === statusRow || headerOwners.has(node)) continue;
+                    if (node === dragState.newZone || node === statusRow || headerOwners.has(node)) continue;
                     structural = true;
                     const row = directChildOf(list, node);
                     if (row) rows.add(row);
                 }
                 for (const node of mutation.removedNodes) {
-                    if (node === newZone || node === statusRow || headerOwners.has(node)) continue;
+                    if (node === dragState.newZone || node === statusRow || headerOwners.has(node)) continue;
                     structural = true;
                     if (node.parentElement === list) continue;
                     if (node instanceof HTMLElement && !node.hasAttribute(HEADER_ATTR)) clearRowMarks(node);
@@ -1830,7 +1676,7 @@ ${ORDER_RULES}
         if (!currentList || !presentationActive || prefersReducedMotion()) return null;
         const tops = new Map();
         for (const child of currentList.children) {
-            if (child === newZone) continue;
+            if (child === dragState.newZone) continue;
             const rect = child.getBoundingClientRect();
             if (rect.height > 0) tops.set(child, rect.top);
         }
@@ -1842,7 +1688,7 @@ ${ORDER_RULES}
     function playLayout(tops) {
         if (!tops || !currentList) return;
         for (const child of currentList.children) {
-            if (child === newZone || typeof child.animate !== "function") continue;
+            if (child === dragState.newZone || typeof child.animate !== "function") continue;
             const rect = child.getBoundingClientRect();
             if (!(rect.height > 0)) continue;
             const top = tops.get(child);
@@ -1857,482 +1703,6 @@ ${ORDER_RULES}
                 easing: "cubic-bezier(.2,.8,.2,1)",
             });
         }
-    }
-
-    function clearDropMarks() {
-        for (const node of dropNodes) {
-            removeAttr(node, DROP_ATTR);
-            removeAttr(node, HINT_ATTR);
-        }
-        dropNodes = [];
-    }
-
-    function markDrop(key) {
-        clearDropMarks();
-        if (!key || !currentList) return;
-        const marks = [];
-        if (key === NEW_DROP) {
-            if (newZone) marks.push(newZone);
-        } else {
-            const folderId = key === REST_DROP ? REST_KEY : key.slice(2);
-            for (const child of currentList.children) {
-                const owner = headerOwners.get(child);
-                if (owner) {
-                    if (owner.key !== folderId) continue;
-                    const folder = folderId ? getViewFolder(folderId) : null;
-                    setAttr(child, HINT_ATTR, folder ? `${folder.name} 폴더로 이동` : "폴더에서 빼기");
-                    marks.push(child);
-                    continue;
-                }
-                const channelId = child.getAttribute(CHANNEL_ATTR);
-                if (channelId && (viewFolderOf.get(channelId) || REST_KEY) === folderId) marks.push(child);
-            }
-        }
-        for (const node of marks) setAttr(node, DROP_ATTR, "1");
-        dropNodes = marks;
-    }
-
-    function clearSpring() {
-        if (springTimer) clearTimeout(springTimer);
-        springTimer = 0;
-    }
-
-    function channelPreviewCommand(key) {
-        if (!activeDrag || !key) return null;
-        const { channelId } = activeDrag;
-        if (key === NEW_DROP)
-            return {
-                type: "createWith",
-                folderId: activeDrag.newFolder.folderId,
-                name: activeDrag.newFolder.name,
-                channelId,
-            };
-        if (key === REST_DROP) {
-            const folderId = folderOfChannel.get(channelId);
-            return folderId ? { type: "unassign", folderId, channelId } : null;
-        }
-        return { type: "assign", folderId: key.slice(2), channelId };
-    }
-
-    // 놓을 대상이 바뀌면 끄는 채널이 실제로 들어갈 자리를 미리 보여 준다(폴더 안 순서는 자동 정렬 그대로).
-    // 접힌 폴더 위에 잠깐 머물면 저장하지 않고 펼쳐 보여 준다.
-    function setDropKey(key) {
-        if (dropKey === key) return;
-        dropKey = key;
-        clearSpring();
-        const springTarget = key?.startsWith("f:") && getFolder(key.slice(2))?.collapsed ? key.slice(2) : "";
-        if (springFolderId && springFolderId !== springTarget) springFolderId = "";
-        if (springTarget && springFolderId !== springTarget) {
-            springTimer = setTimeout(() => {
-                springTimer = 0;
-                if (dropKey !== key || !activeDrag) return;
-                springFolderId = springTarget;
-                rebuildStates({ animate: true });
-            }, SPRING_OPEN_MS);
-        }
-        const command = channelPreviewCommand(key);
-        preview = command ? { command } : null;
-        rebuildStates({ animate: true });
-        markDrop(key);
-    }
-
-    function setFolderPreview(key) {
-        if (!folderDrag || dropKey === key) return;
-        dropKey = key;
-        let command = null;
-        const folder = getFolder(folderDrag.folderId);
-        if (key && folder) {
-            // 놓은 폴더의 자리를 차지해요. 위로 끌면 그 폴더 앞, 아래로 끌면 그 폴더 뒤라서 바로 아래 폴더에 놓아도
-            // 순서가 바뀌어요. 폴더 밖 채널에 놓으면 맨 끝이에요.
-            const index = key === REST_DROP ? folderState.folders.length - 1 : (folderPosition.get(key.slice(2)) ?? -1);
-            if (index >= 0 && index !== folderPosition.get(folder.id))
-                command = { type: "moveTo", folderId: folder.id, index };
-        }
-        folderDrag.command = command;
-        preview = command ? { command } : null;
-        rebuildStates({ animate: true });
-    }
-
-    function clearDrag({ redraw = true } = {}) {
-        const hadPreview = Boolean(preview || springFolderId);
-        if (activeDrag?.row) removeAttr(activeDrag.row, SOURCE_ATTR);
-        if (activeDrag) unwatchDragSource(activeDrag.source);
-        activeDrag = null;
-        folderDrag = null;
-        dragMotion = null;
-        dropKey = null;
-        preview = null;
-        springFolderId = "";
-        clearSpring();
-        clearDropMarks();
-        removeDragCard();
-        removeNewZone();
-        document.querySelectorAll(`[${DRAGGING_ATTR}]`).forEach((node) => node.removeAttribute(DRAGGING_ATTR));
-        if (redraw && hadPreview) rebuildStates({ animate: true });
-    }
-
-    // 끄는 동안에만 목록 끝에 새 폴더 자리를 둔다. 사이드바 아래에 붙어 보여 긴 목록에서도 스크롤하지 않아도 된다.
-    function syncNewZone() {
-        const wanted =
-            activeDrag &&
-            currentList &&
-            foldersActive &&
-            featureOptions.followingFoldersEnabled &&
-            stateStatus === "ready" &&
-            !isCompact() &&
-            folderState.folders.length < MAX_FOLDERS;
-        if (!wanted) {
-            removeNewZone();
-            return;
-        }
-        if (!newZone) {
-            const tag = currentList.matches("ul, ol") ? "li" : "div";
-            newZone = document.createElement(tag);
-            if (tag === "div" && currentList.getAttribute("role") === "list") newZone.setAttribute("role", "listitem");
-            newZone.setAttribute(NEW_ZONE_ATTR, "1");
-            newZone.setAttribute("aria-hidden", "true");
-            newZone.style.order = String(MAX_ORDER + 2);
-            newZone.append(el("span", "", "+"), el("span", "", "새 폴더로"));
-        }
-        if (newZone.parentElement !== currentList || newZone.nextSibling) currentList.append(newZone);
-    }
-
-    function removeNewZone() {
-        if (!newZone) return;
-        dropNodes = dropNodes.filter((node) => node !== newZone);
-        if (dropKey === NEW_DROP) dropKey = null;
-        newZone.remove();
-        newZone = null;
-    }
-
-    function removeDragCard() {
-        dragCard?.remove();
-        dragCard = null;
-        document.getElementById(DRAG_CARD_ID)?.remove();
-    }
-
-    // 마우스를 따라오는 그림을 행 사진 대신 아바타·이름 카드로 바꾼다. 링크 데이터는 그대로다.
-    function showDragCard(event, { title, detail, image = "", live = false, icon = "" }) {
-        removeDragCard();
-        if (typeof event.dataTransfer?.setDragImage !== "function" || !document.body) return;
-        const card = el("div");
-        card.id = DRAG_CARD_ID;
-        const avatar = el("span", "bcff-drag-avatar");
-        if (icon) avatar.innerHTML = ICONS.newFolder;
-        else if (image) {
-            const img = el("img");
-            img.alt = "";
-            img.decoding = "sync";
-            img.referrerPolicy = "no-referrer";
-            img.src = image;
-            avatar.append(img);
-        } else avatar.textContent = Array.from(title)[0] || "";
-        const text = el("span", "bcff-drag-text");
-        const sub = el("span", "bcff-drag-detail", detail);
-        if (live) sub.dataset.live = "1";
-        text.append(el("span", "bcff-drag-title", title), sub);
-        card.append(avatar, text);
-        document.body.append(card);
-        dragCard = card;
-        event.dataTransfer.setDragImage(card, 24, 24);
-        // 브라우저가 그림을 찍은 뒤에는 필요 없으므로 바로 다음 작업에서 지운다.
-        setTimeout(() => {
-            if (dragCard === card) removeDragCard();
-        }, 0);
-    }
-
-    function handleDragEnd() {
-        clearDrag();
-        // 끄는 동안 멈춘 자동 펼침을 이어 가요. 그사이 새로고침으로 잘린 목록은 행 변화가 없으면 다시 펼쳐지지 않아요.
-        scheduleSync();
-    }
-
-    // 끄는 도중 목록 새로고침으로 원본이 문서에서 빠지면 dragend가 window까지 오지 않아요(Chrome은 아예 보내지
-    // 않기도 해요). 분리된 원본에서도 받도록 원본에 직접 듣고, 오지 않으면 끌기가 끝난 뒤에만 생기는 포인터
-    // 입력(끄는 동안에는 포인터 이벤트가 오지 않아요)과 놓기에서 원본이 빠진 끌기를 정리해요.
-    function watchDragSource(source) {
-        source.addEventListener("dragend", handleSourceDragEnd);
-        window.addEventListener("pointermove", handleDetachedDragPointer, true);
-        window.addEventListener("pointerdown", handleDetachedDragPointer, true);
-    }
-
-    function unwatchDragSource(source) {
-        source?.removeEventListener("dragend", handleSourceDragEnd);
-        window.removeEventListener("pointermove", handleDetachedDragPointer, true);
-        window.removeEventListener("pointerdown", handleDetachedDragPointer, true);
-    }
-
-    function handleSourceDragEnd(event) {
-        if (activeDrag && activeDrag.source === event.currentTarget) handleDragEnd();
-    }
-
-    function dragSourceDetached() {
-        return Boolean(activeDrag && !activeDrag.source.isConnected);
-    }
-
-    function handleDetachedDragPointer() {
-        if (dragSourceDetached()) handleDragEnd();
-    }
-
-    function handleDragStart(event) {
-        clearDrag();
-        if (!event.isTrusted || event.defaultPrevented || !foldersActive || stateStatus !== "ready" || !currentList)
-            return;
-        const link = event.target instanceof Element ? event.target.closest("a[href]") : null;
-        if (!(link instanceof HTMLAnchorElement) || !currentList.contains(link)) return;
-        const href = link.getAttribute("href") || "";
-        const meta = parseChannelHref(href);
-        if (!meta || !isValidChannelId(meta.channelId)) return;
-        const row = directChildOf(currentList, link);
-        const info = row ? getRowInfo(row) : null;
-        const name = row && info ? getRowName(row, info) : meta.channelId.slice(0, 8);
-        // 링크 데이터와 effectAllowed는 바꾸지 않는다. 사이드바 밖에서는 기존 링크 드래그 그대로다.
-        // 맨 아래 행을 끌기 시작하면 새 폴더 자리가 바로 커서 밑에 생겨요. 다른 곳을 지난 뒤에만 받아요.
-        const source = event.target;
-        activeDrag = {
-            source,
-            link,
-            href,
-            row,
-            name,
-            channelId: meta.channelId,
-            zoneReady: false,
-            newFolder: { folderId: createFolderId(), name: uniqueFolderName() },
-        };
-        watchDragSource(source);
-        if (row) setAttr(row, SOURCE_ATTR, "1");
-        setAttr(currentList, DRAGGING_ATTR, "1");
-        const folderId = folderOfChannel.get(meta.channelId);
-        showDragCard(event, {
-            title: name,
-            detail: [meta.isLive ? "방송 중" : "오프라인", folderId ? getFolder(folderId)?.name : ""]
-                .filter(Boolean)
-                .join(" · "),
-            image: row ? getRowImage(row) : "",
-            live: meta.isLive,
-        });
-        syncNewZone();
-    }
-
-    function handleFolderDragStart(event) {
-        const folder = folderOfHeaderControl(event.currentTarget);
-        if (!event.isTrusted || !folder || !presentationActive || isCompact() || renaming || !event.dataTransfer) {
-            event.preventDefault();
-            return;
-        }
-        clearClickTimer();
-        closeLayer(false);
-        event.dataTransfer.setData(FOLDER_DRAG_TYPE, folder.id);
-        event.dataTransfer.effectAllowed = "move";
-        activeDrag = null;
-        folderDrag = { folderId: folder.id, command: null };
-        setAttr(currentList, DRAGGING_ATTR, "1");
-        showDragCard(event, { title: folder.name, detail: `채널 ${folder.channelIds.length}개`, icon: "folder" });
-    }
-
-    // 놓을 대상: 새 폴더 자리, 폴더 머리 행·그 폴더 채널(폴더로), 폴더 밖 머리 행·채널(빼기). 그 밖은 null이다.
-    // 화면에 보이는 자리(미리보기 포함)를 기준으로 판단한다.
-    function dropKeyFor(node) {
-        if (!(node instanceof Node) || !currentList || isCompact()) return null;
-        if (newZone?.contains(node)) return NEW_DROP;
-        if (!currentList.contains(node) || !presentationActive) return null;
-        const row = directChildOf(currentList, node);
-        if (!row) return null;
-        const owner = headerOwners.get(row);
-        if (owner) return owner.key === REST_KEY ? REST_DROP : `f:${owner.key}`;
-        const channelId = row.getAttribute(CHANNEL_ATTR);
-        if (!channelId) return null;
-        const folderId = viewFolderOf.get(channelId);
-        return folderId ? `f:${folderId}` : REST_DROP;
-    }
-
-    function currentDropKeyOf(channelId) {
-        const folderId = folderOfChannel.get(channelId);
-        return folderId ? `f:${folderId}` : REST_DROP;
-    }
-
-    function pointerY(event) {
-        return Number.isFinite(event.clientY) ? event.clientY : null;
-    }
-
-    function movedSinceSwitch(event) {
-        const y = pointerY(event);
-        return !dragMotion || dragMotion.switchedY === null || y === null
-            ? true
-            : Math.abs(y - dragMotion.switchedY) >= PREVIEW_MOVE_PX;
-    }
-
-    // 대상 후보가 충분히 머물렀고, 직전 전환 뒤 행이 자리 잡았으며 커서가 실제로 움직였을 때만 미리보기를 바꾼다.
-    function readyToSwitch(candidate, event) {
-        const now = performance.now();
-        dragMotion ||= { candidate: undefined, since: now, switchedAt: -Infinity, switchedY: null };
-        if (candidate !== dragMotion.candidate) {
-            dragMotion.candidate = candidate;
-            dragMotion.since = now;
-        }
-        if (now - dragMotion.switchedAt < PREVIEW_SETTLE_MS || !movedSinceSwitch(event)) return false;
-        return now - dragMotion.since >= PREVIEW_DWELL_MS;
-    }
-
-    function noteSwitch(event) {
-        dragMotion ||= { candidate: undefined, since: 0, switchedAt: -Infinity, switchedY: null };
-        dragMotion.switchedAt = performance.now();
-        dragMotion.switchedY = pointerY(event);
-    }
-
-    function isInsideList(node) {
-        return node instanceof Node && Boolean(currentList?.contains(node) || newZone?.contains(node));
-    }
-
-    // 2026-10-11 공개 CSS: 치지직 사이드바 행 사이에는 3px 틈(._item + ._item margin-top)이 있어요. 목록 안의 틈이나
-    // 채널이 아닌 행 위는 어느 대상도 아니므로 지금 대상을 그대로 둬요. 같은 폴더 안에서 움직일 때 깜빡이지 않게 해요.
-    function isListGap(node) {
-        if (!currentList?.contains(node) || newZone?.contains(node)) return false;
-        const row = directChildOf(currentList, node);
-        return !row || (!headerOwners.has(row) && !getRowInfo(row));
-    }
-
-    // 끄는 채널의 놓을 대상 후보: 화면에 보이는 자리 기준이며, 미리보기로 옮겨진 자기 행 위에서는 지금 대상을 유지한다.
-    function channelCandidate(event) {
-        if (!activeDrag) return null;
-        // 새 폴더 자리 밖을 한 번이라도 지나야 그 자리가 놓기를 받는다.
-        if (!newZone?.contains(event.target)) activeDrag.zoneReady = true;
-        if (dropKey && activeDrag.row?.contains(event.target)) return dropKey;
-        if (isListGap(event.target)) return dropKey;
-        let key = dropKeyFor(event.target);
-        if (key === NEW_DROP && !activeDrag.zoneReady) key = null;
-        return key === currentDropKeyOf(activeDrag.channelId) ? null : key;
-    }
-
-    function folderCandidate(event) {
-        if (!folderDrag) return null;
-        if (isListGap(event.target)) return dropKey;
-        const key = dropKeyFor(event.target);
-        if (!key || key === NEW_DROP) return null;
-        // 미리보기로 옮겨진 자기 폴더 위에서는 지금 미리보기를 유지한다.
-        if (key === `f:${folderDrag.folderId}`) return folderDrag.command ? dropKey : null;
-        return key;
-    }
-
-    function handleDragOver(event) {
-        if (!folderDrag && !activeDrag) return;
-        if (!event.isTrusted) return;
-        // 사이드바 목록을 벗어나면 바로 원래대로 둔다. 막지 않으므로 다른 대상이 링크를 받을 수 있다.
-        if (!isInsideList(event.target)) {
-            if (dropKey !== null || preview) {
-                if (folderDrag) setFolderPreview(null);
-                else setDropKey(null);
-                noteSwitch(event);
-            }
-            if (dragMotion) dragMotion.candidate = undefined;
-            return;
-        }
-        const candidate = folderDrag ? folderCandidate(event) : channelCandidate(event);
-        // 지금 대상으로 돌아오면 다른 후보의 머문 시간을 버린다. 남겨 두면 다음에 잠깐 스칠 때 오래 머문 것으로 보여요.
-        if (candidate === dropKey && dragMotion) dragMotion.candidate = undefined;
-        if (candidate !== dropKey && readyToSwitch(candidate, event)) {
-            if (folderDrag) setFolderPreview(candidate);
-            else setDropKey(candidate);
-            noteSwitch(event);
-        }
-        // 미리보기가 따라오기 전에 놓아도 커서 밑 대상이 받도록 후보가 있으면 놓기를 허용한다.
-        if (!candidate && !dropKey) return;
-        event.preventDefault();
-        if (event.dataTransfer) event.dataTransfer.dropEffect = folderDrag ? "move" : "link";
-    }
-
-    // 보이는 대상(미리보기)을 우선하고, 커서가 그 뒤 확실히 다른 대상으로 옮겨 갔을 때만 커서 밑 대상으로 놓는다.
-    function resolveDropKey(candidate, event) {
-        if (dropKey && (!candidate || candidate === dropKey || !movedSinceSwitch(event))) return dropKey;
-        return candidate;
-    }
-
-    function handleDrop(event) {
-        if (folderDrag) {
-            handleFolderDrop(event);
-            return;
-        }
-        const drag = activeDrag;
-        if (!drag) return;
-        // 원본이 빠진 끌기는 이 놓기 뒤 dragend가 오지 않을 수 있어 받지 않는 놓기에서도 정리해요.
-        if (!isInsideList(event.target)) {
-            if (dragSourceDetached()) handleDragEnd();
-            return;
-        }
-        const key = resolveDropKey(channelCandidate(event), event);
-        if (!key || (key === NEW_DROP && !drag.zoneReady)) {
-            if (dragSourceDetached()) handleDragEnd();
-            return;
-        }
-        if (!event.isTrusted) return;
-        event.preventDefault();
-        event.stopPropagation();
-        const spring = springFolderId;
-        if (key === currentDropKeyOf(drag.channelId)) {
-            clearDrag();
-            return;
-        }
-        // 끄는 동안 목록 새로고침으로 행이 재사용됐으면 현재 링크가 다른 채널일 수 있다.
-        const current = drag.link.isConnected ? parseChannelHref(drag.link.getAttribute("href") || "") : null;
-        if (!current || current.channelId !== drag.channelId || !currentList?.contains(drag.link)) {
-            clearDrag();
-            notify("끄는 동안 팔로잉 목록이 바뀌어 폴더 지정 취소.", "error");
-            return;
-        }
-        // 미리보기를 그대로 확정하므로 놓는 순간 화면이 튀지 않는다. 저장은 뒤에서 이어진다.
-        clearDrag({ redraw: false });
-        const channelName = drag.name;
-        if (key === NEW_DROP) {
-            createFolder({ channelId: drag.channelId, name: channelName }, drag.newFolder);
-            return;
-        }
-        if (key === REST_DROP) {
-            const folderId = folderOfChannel.get(drag.channelId);
-            const folder = folderId ? getFolder(folderId) : null;
-            if (folder)
-                sendCommand(
-                    { type: "unassign", folderId: folder.id, channelId: drag.channelId },
-                    { success: `${channelName} 채널을 ‘${folder.name}’ 폴더에서 제외`, undoable: true }
-                );
-            else rebuildStates({ animate: true });
-            return;
-        }
-        const folder = getFolder(key.slice(2));
-        if (!folder || folder.channelIds.includes(drag.channelId)) {
-            rebuildStates({ animate: true });
-            return;
-        }
-        // 잠깐 펼쳐 보여 준 접힌 폴더에 놓았으면 펼친 상태로 남긴다.
-        if (spring === folder.id && folder.collapsed) {
-            releaseNativeExpandHold(true);
-            sendCommand({ type: "setCollapsed", folderId: folder.id, collapsed: false });
-        }
-        sendCommand(
-            { type: "assign", folderId: folder.id, channelId: drag.channelId },
-            { success: `${channelName} 채널을 ‘${folder.name}’ 폴더에 추가`, undoable: true }
-        );
-    }
-
-    function handleFolderDrop(event) {
-        const drag = folderDrag;
-        if (!isInsideList(event.target)) return;
-        const key = resolveDropKey(folderCandidate(event), event);
-        if (!key) return;
-        event.preventDefault();
-        event.stopPropagation();
-        if (!event.isTrusted) {
-            clearDrag();
-            return;
-        }
-        if (key !== dropKey) setFolderPreview(key);
-        const folder = getFolder(drag.folderId);
-        const command = drag.command;
-        clearDrag({ redraw: false });
-        if (!folder || !command) {
-            rebuildStates({ animate: true });
-            return;
-        }
-        sendCommand(command, { success: `‘${folder.name}’ 폴더 순서 변경`, undoable: true });
     }
 
     // ── 떠 있는 메뉴·채널 선택·상태 안내 ───────────────────────────────────────────────
@@ -2588,117 +1958,6 @@ ${ORDER_RULES}
         layer.node.querySelector("button:not(:disabled)")?.focus({ preventScroll: true });
     }
 
-    function renderMenu() {
-        const folder = getFolder(layer.folderId);
-        if (!folder) {
-            closeLayer(false);
-            return;
-        }
-        const focused = document.activeElement;
-        const focusKey = layer.node.contains(focused) ? focused.getAttribute(KEY_ATTR) : "";
-        const index = folderPosition.get(folder.id);
-        const armed = layer.armedDelete;
-        const separator = () => {
-            const line = el("div", "bcff-separator");
-            line.setAttribute("role", "separator");
-            return line;
-        };
-        const rename = layerButton(
-            "bcff-item",
-            "pen",
-            "이름 변경",
-            `‘${folder.name}’ 폴더 이름 변경`,
-            `folder:${folder.id}:rename`,
-            () => startRename(folder.id),
-            { role: "menuitem" }
-        );
-        rename.append(el("kbd", "", "F2"));
-        const remove = layerButton(
-            "bcff-item bcff-danger",
-            "trash",
-            armed ? "한 번 더 눌러 삭제" : "폴더 삭제",
-            armed
-                ? `‘${folder.name}’ 폴더 삭제 확인(한 번 더 누르면 지정만 삭제, 팔로우 유지)`
-                : `‘${folder.name}’ 폴더 삭제`,
-            `folder:${folder.id}:delete`,
-            () => {
-                if (!layer.armedDelete) {
-                    layer.armedDelete = true;
-                    layer.armTimer = setTimeout(() => {
-                        if (!layer) return;
-                        layer.armTimer = 0;
-                        layer.armedDelete = false;
-                        renderMenu();
-                    }, DELETE_CONFIRM_MS);
-                    renderMenu();
-                    focusLayerKey(`folder:${folder.id}:delete`);
-                    return;
-                }
-                closeLayer(false);
-                const at = folderPosition.get(folder.id);
-                const neighbor = folderState.folders[at + 1] || folderState.folders[at - 1] || null;
-                sendCommand(
-                    { type: "delete", folderId: folder.id },
-                    { success: `‘${folder.name}’ 폴더 삭제(팔로우 유지)`, undoable: true }
-                );
-                // 지운 폴더의 머리 행은 사라지므로 초점은 옆 폴더 이름으로, 마지막 폴더였으면 팔로잉 새로고침으로 옮긴다.
-                const next = neighbor
-                    ? currentList?.querySelector(`[${HEADER_ATTR}][data-bcff-folder-id="${neighbor.id}"] > .bcff-name`)
-                    : findRefreshButton(currentSection);
-                next?.focus({ preventScroll: true });
-            },
-            { role: "menuitem" }
-        );
-        if (armed) remove.setAttribute("data-armed", "");
-        layer.node.replaceChildren(
-            rename,
-            layerButton(
-                "bcff-item",
-                "list",
-                "채널 선택…",
-                `‘${folder.name}’ 폴더 채널 선택`,
-                `folder:${folder.id}:picker`,
-                () => openPicker(folder.id),
-                { role: "menuitem" }
-            ),
-            separator(),
-            layerButton(
-                "bcff-item",
-                "up",
-                "위로 이동",
-                `‘${folder.name}’ 폴더를 위로 이동`,
-                `folder:${folder.id}:up`,
-                () => moveFolder(folder.id, -1),
-                { disabled: index === 0, role: "menuitem" }
-            ),
-            layerButton(
-                "bcff-item",
-                "down",
-                "아래로 이동",
-                `‘${folder.name}’ 폴더를 아래로 이동`,
-                `folder:${folder.id}:down`,
-                () => moveFolder(folder.id, 1),
-                { disabled: index === folderState.folders.length - 1, role: "menuitem" }
-            ),
-            separator(),
-            layerButton(
-                "bcff-item",
-                "newFolder",
-                "새 폴더 만들기",
-                "새 폴더 만들기",
-                `folder:${folder.id}:new`,
-                () => {
-                    closeLayer(false);
-                    createFolder();
-                },
-                { disabled: folderState.folders.length >= MAX_FOLDERS, role: "menuitem" }
-            ),
-            remove
-        );
-        if (focusKey && !focusLayerKey(focusKey)) layer.node.focus({ preventScroll: true });
-        return layer;
-    }
-
     function focusLayerKey(key) {
         const target = Array.from(layer?.node.querySelectorAll(`[${KEY_ATTR}]`) || []).find(
             (node) => node.getAttribute(KEY_ATTR) === key && !node.disabled
@@ -2770,114 +2029,6 @@ ${ORDER_RULES}
         renderPicker();
         positionLayer();
         input.focus({ preventScroll: true });
-    }
-
-    function collectChannels() {
-        const channels = [];
-        const seen = new Set();
-        for (const child of currentList ? Array.from(currentList.children) : []) {
-            const info = getRowInfo(child);
-            if (!info || !isValidChannelId(info.channelId) || seen.has(info.channelId)) continue;
-            seen.add(info.channelId);
-            const name = getRowName(child, info);
-            rememberChannel(info.channelId, name);
-            channels.push({ channelId: info.channelId, name, isLive: info.isLive, image: getRowImage(child) });
-        }
-        return channels;
-    }
-
-    function renderPicker() {
-        if (layer?.kind !== "picker") return;
-        const folder = getFolder(layer.folderId);
-        if (!folder) {
-            closeLayer(false);
-            return;
-        }
-        const focused = document.activeElement;
-        const focusKey = layer.node.contains(focused) ? focused.getAttribute(KEY_ATTR) : "";
-        layer.title.textContent = `‘${folder.name}’ 폴더 채널`;
-        const term = normSpace(layer.filter || "").toLowerCase();
-        const channels = collectChannels();
-        const visible = new Set(channels.map((channel) => channel.channelId));
-        // 이 폴더에 있지만 지금 목록에 없는 채널도 뺄 수 있게 이름만 보여 준다.
-        for (const channelId of folder.channelIds) {
-            if (visible.has(channelId)) continue;
-            const known = knownChannels.get(channelId);
-            channels.push({
-                channelId,
-                name: known?.name || `현재 목록에 없는 채널 (${channelId.slice(0, 8)})`,
-                // 지금 목록에 없으면 방송 여부를 모르므로 오프라인으로 단정하지 않아요.
-                isLive: null,
-                image: "",
-            });
-        }
-        channels.sort(
-            (left, right) =>
-                Number(right.isLive === true) - Number(left.isLive === true) ||
-                left.name.localeCompare(right.name, "ko")
-        );
-        const items = channels
-            .filter((channel) => !term || channel.name.toLowerCase().includes(term))
-            .map((channel) => buildPick(folder, channel));
-        if (!items.length)
-            items.push(el("li", "bcff-picker-empty", term ? "일치하는 채널 없음." : "목록에 채널 없음."));
-        layer.list.replaceChildren(...items);
-        if (focusKey && focusKey !== "picker-filter") focusLayerKey(focusKey);
-    }
-
-    function buildPick(folder, channel) {
-        const item = el("li");
-        const inFolder = folder.channelIds.includes(channel.channelId);
-        const otherId = folderOfChannel.get(channel.channelId);
-        const other = otherId && otherId !== folder.id ? getFolder(otherId) : null;
-        const label = inFolder
-            ? `${channel.name} 채널을 ‘${folder.name}’ 폴더에서 빼기`
-            : `${channel.name} 채널을 ‘${folder.name}’ 폴더에 넣기`;
-        const button = layerButton("bcff-pick", "", "", label, `pick:${folder.id}:${channel.channelId}`, () => {
-            const latest = getFolder(folder.id);
-            if (!latest) return;
-            if (latest.channelIds.includes(channel.channelId))
-                sendCommand(
-                    { type: "unassign", folderId: latest.id, channelId: channel.channelId },
-                    { success: `${channel.name} 채널을 ‘${latest.name}’ 폴더에서 제외`, undoable: true }
-                );
-            else
-                sendCommand(
-                    { type: "assign", folderId: latest.id, channelId: channel.channelId },
-                    { success: `${channel.name} 채널을 ‘${latest.name}’ 폴더에 추가`, undoable: true }
-                );
-        });
-        button.setAttribute("aria-pressed", String(inFolder));
-        const liveState = channel.isLive === true ? "1" : channel.isLive === false ? "0" : "unknown";
-        button.dataset.live = liveState;
-        const avatar = el("span", "bcff-avatar");
-        avatar.setAttribute("aria-hidden", "true");
-        if (channel.image) {
-            const image = el("img");
-            image.alt = "";
-            image.loading = "lazy";
-            image.decoding = "async";
-            image.referrerPolicy = "no-referrer";
-            image.addEventListener("error", () => image.replaceWith(Array.from(channel.name)[0] || ""), {
-                once: true,
-            });
-            image.src = channel.image;
-            avatar.append(image);
-        } else avatar.textContent = Array.from(channel.name)[0] || "";
-        const info = el("span", "bcff-pick-info");
-        const detail = el(
-            "span",
-            "bcff-pick-detail",
-            liveState === "1" ? "방송 중" : liveState === "0" ? "오프라인" : "방송 여부 미확인"
-        );
-        detail.dataset.live = liveState;
-        if (other) detail.textContent += ` · ‘${other.name}’에 있음`;
-        info.append(el("span", "bcff-pick-name", channel.name), detail);
-        const check = el("span", "bcff-check");
-        check.innerHTML = ICONS.check;
-        button.append(avatar, info, check);
-        item.append(button);
-        return item;
     }
 
     function renderLayer() {
@@ -3111,7 +2262,12 @@ ${ORDER_RULES}
 
     function retireDisconnectedRuntime() {
         // 페이지도 이 이벤트를 만들 수 있으므로 연결된 실행에는 영향을 주지 않아요.
-        if (hasExtensionContext()) return;
+        if (!hasExtensionContext()) disposeRuntime();
+    }
+
+    function disposeRuntime() {
+        if (CheeseSpanner.followingFoldersRuntime !== registration) return;
+        delete CheeseSpanner.followingFoldersRuntime;
         document.removeEventListener(RETIRE_EVENT, retireDisconnectedRuntime);
         window.removeEventListener("pagehide", handlePageHide);
         window.removeEventListener("pageshow", handlePageShow);
@@ -3120,8 +2276,202 @@ ${ORDER_RULES}
         uninstallRuntime();
     }
 
-    window.addEventListener("pagehide", handlePageHide);
-    window.addEventListener("pageshow", handlePageShow);
-    const removeOptionsListener = bindFeatureOptions(applyOptions);
-    document.addEventListener(RETIRE_EVENT, retireDisconnectedRuntime);
+    // 저장 응답이나 목록 교체 후에도 이벤트가 최신 상태를 읽도록 화면 모듈에 getter를 공유한다.
+    const runtime = Object.freeze({
+        get featureOptions() {
+            return featureOptions;
+        },
+        get foldersActive() {
+            return foldersActive;
+        },
+        get stateStatus() {
+            return stateStatus;
+        },
+        get folderState() {
+            return folderState;
+        },
+        get folderOfChannel() {
+            return folderOfChannel;
+        },
+        get folderPosition() {
+            return folderPosition;
+        },
+        get viewFolderOf() {
+            return viewFolderOf;
+        },
+        get currentList() {
+            return currentList;
+        },
+        get presentationActive() {
+            return presentationActive;
+        },
+        get renaming() {
+            return renaming;
+        },
+        get layer() {
+            return layer;
+        },
+        get liveChannelIds() {
+            return liveChannelIds;
+        },
+        get partialChannelIds() {
+            return partialChannelIds;
+        },
+        get unreachableChannelIds() {
+            return unreachableChannelIds;
+        },
+        get currentSection() {
+            return currentSection;
+        },
+    });
+    const {
+        markDrop,
+        clearDrag,
+        syncNewZone,
+        removeNewZone,
+        handleDragEnd,
+        handleDragStart,
+        handleFolderDragStart,
+        handleDragOver,
+        handleDrop,
+    } = CheeseSpanner.createFollowingFoldersDragController({
+        runtime,
+        DRAG_CARD_ID,
+        CHANNEL_ATTR,
+        DRAGGING_ATTR,
+        DROP_ATTR,
+        HINT_ATTR,
+        SOURCE_ATTR,
+        NEW_ZONE_ATTR,
+        MAX_ORDER,
+        REST_KEY,
+        ICONS,
+        dragState,
+        headerOwners,
+        setAttr,
+        removeAttr,
+        el,
+        parseChannelHref,
+        getRowInfo,
+        getRowName,
+        getRowImage,
+        getFolder,
+        getViewFolder,
+        rebuildStates,
+        sendCommand,
+        isCompact,
+        releaseNativeExpandHold,
+        scheduleSync,
+        directChildOf,
+        folderOfHeaderControl,
+        clearClickTimer,
+        uniqueFolderName,
+        createFolder,
+        closeLayer,
+        notify,
+    });
+
+    const { markRenameFocusMove, syncRenameHint, updateHeader } = CheeseSpanner.createFollowingFoldersHeaderView({
+        runtime,
+        ORDER_ATTR,
+        KEY_ATTR,
+        SECTION_SLOTS,
+        ICONS,
+        setAttr,
+        removeAttr,
+        el,
+        handleToggleClick,
+        handleNameClick,
+        handleNameDoubleClick,
+        handleNameKeyDown,
+        cancelRename,
+        currentRenameInput,
+        submitRename,
+        handleFolderDragStart,
+        handleMoreClick,
+        isEnterSubmit,
+    });
+
+    const { renderMenu } = CheeseSpanner.createFollowingFoldersMenuView({
+        runtime,
+        HEADER_ATTR,
+        KEY_ATTR,
+        DELETE_CONFIRM_MS,
+        el,
+        findRefreshButton,
+        getFolder,
+        sendCommand,
+        startRename,
+        createFolder,
+        closeLayer,
+        layerButton,
+        focusLayerKey,
+        moveFolder,
+        openPicker,
+    });
+
+    const { renderPicker } = CheeseSpanner.createFollowingFoldersPickerView({
+        runtime,
+        KEY_ATTR,
+        ICONS,
+        knownChannels,
+        el,
+        getRowInfo,
+        getRowName,
+        getRowImage,
+        rememberChannel,
+        getFolder,
+        sendCommand,
+        closeLayer,
+        layerButton,
+        focusLayerKey,
+    });
+
+    // 구독 대기와 초기화 완료를 구분한다. 늦게 도착한 첫 읽기는 이미 정리한 화면을 되살릴 수 없다.
+    let removeOptionsListener;
+    let optionsApplied = false;
+    const registration = Object.freeze({
+        get ready() {
+            return (
+                optionsApplied &&
+                (!featureOptions.followingFoldersEnabled ||
+                    (foldersActive && (stateStatus === "ready" || stateStatus === "corrupt")))
+            );
+        },
+        resume() {
+            if (CheeseSpanner.followingFoldersRuntime !== registration || !hasExtensionContext()) return;
+            if (!optionsApplied) {
+                const current = CheeseSpannerSettings.retryPendingOptions();
+                if (current) applyRegisteredOptions(current);
+                return;
+            }
+            if (foldersActive && stateStatus === "read-error") loadFolderState();
+            // 이전 소유자가 뒤늦게 떠난 경우에만 인계를 마친다. 기존 화면에 정리 이벤트를 반복하지 않는다.
+            else if (featureOptions.followingFoldersEnabled && !runtimeInstalled && !document.getElementById(STYLE_ID))
+                applyRegisteredOptions(featureOptions);
+        },
+    });
+    function applyRegisteredOptions(options) {
+        if (CheeseSpanner.followingFoldersRuntime !== registration) return;
+        try {
+            applyOptions(options);
+            optionsApplied = true;
+        } catch {
+            disposeRuntime();
+            console.warn("[Cheese Spanner] 팔로잉 폴더 초기화 실패");
+        }
+    }
+
+    CheeseSpanner.followingFoldersRuntime = registration;
+    try {
+        window.addEventListener("pagehide", handlePageHide);
+        window.addEventListener("pageshow", handlePageShow);
+        document.addEventListener(RETIRE_EVENT, retireDisconnectedRuntime);
+        removeOptionsListener = bindFeatureOptions(applyRegisteredOptions);
+        // 캐시된 설정은 구독 해제 함수가 반환되기 전에 동기로 전달될 수 있다.
+        if (CheeseSpanner.followingFoldersRuntime !== registration) removeOptionsListener?.();
+    } catch (error) {
+        disposeRuntime();
+        throw error;
+    }
 })();

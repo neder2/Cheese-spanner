@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
@@ -62,7 +63,7 @@ function fixture(
     const errors = [];
     (dom || outer).virtualConsole.on("jsdomError", (error) => errors.push(error));
     w.chrome = chrome;
-    for (const file of ["shared/settings.js", "shared/data.js", "content.js", "shared/uiTheme.js"]) {
+    for (const file of ["shared/settings.js", ...dataScripts, "content.js", "shared/uiTheme.js"]) {
         w.eval(readRepoFile(file));
     }
     w.eval(readRepoFile("features/chatInputAutoHide.js"));

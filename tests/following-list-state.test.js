@@ -1,3 +1,5 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
+require("../shared/legacyIdentifiers.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -184,7 +186,7 @@ function createPage(
     });
     if (!delayed) mount();
     if (locks) Object.defineProperty(dom.window.navigator, "locks", { value: locks, configurable: true });
-    for (const file of ["shared/settings.js", "shared/data.js", "content.js", "features/followingListState.js"]) {
+    for (const file of ["shared/settings.js", ...dataScripts, "content.js", "features/followingListState.js"]) {
         dom.window.eval(fs.readFileSync(path.join(repo, file), "utf8"));
     }
     document.dispatchEvent(new dom.window.Event("DOMContentLoaded"));
@@ -598,7 +600,7 @@ function createSteppedPage(t, chrome, { total = 11, step = 2, collapsed = 5, end
     });
     page.refresh = () => render(firstLength ?? collapsed);
     render(collapsed);
-    for (const file of ["shared/settings.js", "shared/data.js", "content.js", "features/followingListState.js"]) {
+    for (const file of ["shared/settings.js", ...dataScripts, "content.js", "features/followingListState.js"]) {
         dom.window.eval(fs.readFileSync(path.join(repo, file), "utf8"));
     }
     document.dispatchEvent(new dom.window.Event("DOMContentLoaded"));

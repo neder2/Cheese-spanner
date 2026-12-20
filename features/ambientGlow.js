@@ -44,7 +44,7 @@
     const READY = "data-bcam-ready";
     // Same native home menu that stream info extends (docs/measurements/stream-info-settings-2026-09-15.md).
     const SETTINGS_MENU = ':scope > .pzp-pc__settings[role="menu"]';
-    const STATE_KEY = "betterChzzkAmbientPlayerOff";
+    const STATE_KEY = globalThis.CheeseSpannerLegacyIdentifiers.local.ambientPlayerOff;
     const PERSIST_DELAY_MS = 250;
     const CANVAS_WIDTH = 48;
     const CANVAS_HEIGHT = 27;

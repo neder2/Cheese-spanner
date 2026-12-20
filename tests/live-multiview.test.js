@@ -171,9 +171,9 @@ function setup(
     };
     w.HTMLMediaElement.prototype.load = function () {};
     const evalFile = (file) => w.eval(fs.readFileSync(path.join(repo, file), "utf8"));
-    evalFile("shared/chatMultiview.js");
     evalFile("shared/settings.js");
-    evalFile("shared/data.js");
+    for (const file of require("./helpers/data-scripts.js").dataScripts) evalFile(file);
+    evalFile("shared/chatMultiview.js");
     evalFile("content.js");
     // The manifest loads the shared in-page theme right after content.js; most tests leave it out on purpose,
     // so the feature must also work when the optional ensureUiTheme request is missing.

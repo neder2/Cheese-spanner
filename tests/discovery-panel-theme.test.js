@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
@@ -64,7 +65,7 @@ async function loadPage(t, { html, url, sync, folder, feature, extraShared = [],
     });
     prepare?.(dom.window.document, dom.window);
     // Same order as the manifest's isolated content script: content.js, then the shared theme, then features.
-    for (const file of ["shared/settings.js", "shared/data.js", "content.js", "shared/uiTheme.js", ...extraShared])
+    for (const file of ["shared/settings.js", ...dataScripts, "content.js", "shared/uiTheme.js", ...extraShared])
         evalRepoScript(dom, ...file.split("/"));
     evalFeatureModules(dom, folder);
     evalRepoScript(dom, "features", feature);
@@ -485,6 +486,11 @@ test("discovery panels omit formal sentence endings", () => {
         "features/categoryTools/filterModel.js",
         "features/categoryTools/repository.js",
         "features/categoryTools/searchController.js",
+        "features/categoryTools/filterSession.js",
+        "features/categoryTools/cardReader.js",
+        "features/categoryTools/exclusionController.js",
+        "features/categoryTools/exclusionView.js",
+        "features/categoryTools/filterView.js",
         "features/videoSearch.js",
         "features/videoSearch/model.js",
         "features/videoSearch/repository.js",

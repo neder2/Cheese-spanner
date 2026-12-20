@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -425,7 +426,7 @@ test("in manifest order a new stamped row needs just one chat read before paint"
         if (
             [
                 "shared/settings.js",
-                "shared/data.js",
+                ...dataScripts,
                 "content.js",
                 "features/chatTimestamp.js",
                 "features/chatTools.js",
@@ -928,7 +929,7 @@ test("moderator collection backfills server timestamps and follows timestamp opt
 
     evalRepoScript(dom, "features", "chatTimestampPage.js");
     evalRepoScript(dom, "shared", "settings.js");
-    evalRepoScript(dom, "shared", "data.js");
+    for (const file of dataScripts) evalRepoScript(dom, ...file.split("/"));
     evalRepoScript(dom, "content.js");
     evalRepoScript(dom, "features", "chatTools", "parser.js");
     evalRepoScript(dom, "features", "chatTools", "messageStore.js");
@@ -1000,7 +1001,7 @@ test("virtual moderator row reuse keeps each collected message server timestamp"
 
     evalRepoScript(dom, "features", "chatTimestampPage.js");
     evalRepoScript(dom, "shared", "settings.js");
-    evalRepoScript(dom, "shared", "data.js");
+    for (const file of dataScripts) evalRepoScript(dom, ...file.split("/"));
     evalRepoScript(dom, "content.js");
     evalRepoScript(dom, "features", "chatTools", "parser.js");
     evalRepoScript(dom, "features", "chatTools", "messageStore.js");

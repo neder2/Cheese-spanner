@@ -1,3 +1,4 @@
+const { dataScripts } = require("./data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -146,7 +147,7 @@ function createFixture(
 
     const load = (file) => window.eval(fs.readFileSync(path.join(__dirname, "..", "..", file), "utf8"));
     load("shared/settings.js");
-    load("shared/data.js");
+    for (const file of dataScripts) load(file);
     load("content.js");
     load("shared/categoryExclusions.js");
     let observerConfig;
@@ -196,7 +197,16 @@ function createFixture(
             apply();
         },
     });
-    for (const module of ["filterModel", "repository", "searchController"]) {
+    for (const module of [
+        "filterModel",
+        "repository",
+        "searchController",
+        "filterSession",
+        "cardReader",
+        "exclusionController",
+        "exclusionView",
+        "filterView",
+    ]) {
         load(`features/categoryTools/${module}.js`);
     }
     const source = fs.readFileSync(path.join(__dirname, "../../features/categoryTools.js"), "utf8");
@@ -207,9 +217,9 @@ function createFixture(
             ready: (options) => applyInitialOptions(CheeseSpannerSettings.normalizeOptions(options)),
             apply: applyTools,
             exclude: (keys) => {
-                categoryState = { categories: [] };
-                categoryKeys = new Set(keys);
-                categoryStateEpoch++;
+                exclusions.state = { categories: [] };
+                exclusions.keys = new Set(keys);
+                exclusions.stateEpoch++;
             },
             tick: () => updateLiveElapsedBadgesNow(),
             followerCount: (id) => dataRepository.getFollowerCount(id),

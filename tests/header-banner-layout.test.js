@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
@@ -45,7 +46,7 @@ async function fixture(t, markup = layout) {
     bindRect();
     for (const file of [
         "shared/settings.js",
-        "shared/data.js",
+        ...dataScripts,
         "features/routeBridgePage.js",
         "content.js",
         "features/headerBannerLayout.js",

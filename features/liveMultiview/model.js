@@ -3,8 +3,8 @@
     const root = (globalThis.CheeseSpanner = globalThis.CheeseSpanner || {});
     const CHANNEL = /^[a-f0-9]{32}$/;
     const MAX_VIEWS = 6;
-    const DELAY_PREFIX = "betterChzzkMultiviewDelay:";
-    const SESSION_KEY = "betterChzzkMultiviewSession";
+    const DELAY_PREFIX = globalThis.CheeseSpannerLegacyIdentifiers.local.multiviewDelayPrefix;
+    const SESSION_KEY = globalThis.CheeseSpannerLegacyIdentifiers.siteSession.multiview;
     const DEFAULT_SPLITS = [1 / 3, 2 / 3];
     function channelFromUrl(value) {
         try {

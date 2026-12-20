@@ -11,7 +11,7 @@
 (() => {
     "use strict";
 
-    const STORAGE_KEY = "betterchzzkFollowingLiveTitleHistory";
+    const STORAGE_KEY = globalThis.CheeseSpannerLegacyIdentifiers.local.followingTitles;
     const VERSION = 1;
     const MAX_ENTRIES = 100;
     const MAX_TITLES_PER_LIVE = 50;

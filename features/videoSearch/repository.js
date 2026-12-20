@@ -3,6 +3,7 @@
     const root = (globalThis.CheeseSpanner = globalThis.CheeseSpanner || {});
     function createRepository({
         fetchJson,
+        channelPages,
         fetchChzzkCommentPage,
         onLoading: setLoading,
         onIndexStart,
@@ -23,8 +24,7 @@
         let currentChannelId = null;
         let currentQuery = "";
         let currentList = { sortType: "LATEST", videoType: "" };
-        const API_BASE = "https://api.chzzk.naver.com/service/v1/channels";
-        const PAGE_SIZE = 30;
+        const { fetchChannelVideoPage, CHANNEL_VIDEO_PAGE_SIZE: PAGE_SIZE } = root.utils;
         const COMMENT_PAGE_SIZE = 30;
         const COMMENT_FETCH_CONCURRENCY = 6;
         const INDEX_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -98,28 +98,12 @@
             }
         }
 
-        async function fetchPage(channelId, list, page, signal) {
-            const filter = list.videoType ? `&videoType=${list.videoType}` : "";
-            const url = `${API_BASE}/${encodeURIComponent(channelId)}/videos?sortType=${list.sortType}&pagingType=PAGE&page=${page}&size=${PAGE_SIZE}${filter}`;
-            const json = await fetchJson(url, {
-                headers: { Accept: "application/json" },
-                signal,
-            });
+        async function fetchPage(channelId, list, page, signal, shared) {
+            const json = await fetchChannelVideoPage(channelId, page, { request: fetchJson, ...list, signal, shared });
             const content = json?.content ?? json;
             const rows = pickArray(content);
-            if (
-                !rows ||
-                (json?.code != null && json.code !== 200) ||
-                (Number.isInteger(content.page) && content.page !== page)
-            ) {
-                throw new Error("영상 목록 응답 형식 확인 불가");
-            }
-            // A short page can still have a successor. Without metadata, count rows before filtering unusable titles.
-            const lastPage =
-                Number.isInteger(content.page) && Number.isInteger(content.totalPages) && content.totalPages >= 0
-                    ? page + 1 >= content.totalPages
-                    : isLastPage(json, rows, PAGE_SIZE);
-            return { rows, lastPage };
+            // Without metadata, count rows before filtering unusable titles.
+            return { rows, lastPage: isLastPage(json, rows, PAGE_SIZE) };
         }
 
         async function fetchCommentPage(videoNo, offset, signal = undefined) {
@@ -220,6 +204,8 @@
             activeIndexAbortController = new AbortController();
             const signal = activeIndexAbortController.signal;
             const token = ++activeFetchToken;
+            const shared =
+                list.sortType === "LATEST" && !list.videoType ? channelPages?.open(channelId, "search") : null;
             const previousLists = [...channelIndex.values()].filter((entry) => entry.channelId === channelId);
             // Each build restarts at page zero, including retries after a partial fetch.
             const entry = {
@@ -245,7 +231,7 @@
                     if (token !== activeFetchToken) return entry;
                     let videoPage;
                     try {
-                        videoPage = await fetchPage(channelId, list, page, signal);
+                        videoPage = await fetchPage(channelId, list, page, signal, shared);
                     } catch (e) {
                         if (signal.aborted || token !== activeFetchToken) return entry;
                         entry.error = e?.name === "AbortError" ? REQUEST_TIMEOUT_MESSAGE : e?.message || String(e);
@@ -465,8 +451,8 @@
             featureOptions = { ...options };
         }
         function clearIndex() {
+            stopActiveFetch();
             channelIndex.clear();
-            activeFetchToken++;
         }
         function resetComments() {
             // An index rebuild may still hold references to videos from before this reset.

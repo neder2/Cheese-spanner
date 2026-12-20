@@ -717,6 +717,8 @@
                 if (target !== alias.sourceRecordId && target !== id) reason = "identity-conflict";
             }
             for (const key of localIds.get(id) || []) related.add(key);
+            // 파일의 별칭은 다른 탭의 미확정 세션을 대신 확인할 수 없다.
+            if ([...related].some((key) => history.pendingEntries?.[key])) reason = "ambiguous-history";
             const currentIds = [...related].filter((key) => Object.hasOwn(history.entries, key));
             if (
                 currentIds.some(

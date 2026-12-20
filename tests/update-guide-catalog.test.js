@@ -5,6 +5,7 @@ const vm = require("node:vm");
 const { test } = require("node:test");
 const root = path.join(__dirname, "..");
 const context = vm.createContext({});
+vm.runInContext(fs.readFileSync(path.join(root, "shared/legacyIdentifiers.js"), "utf8"), context);
 vm.runInContext(fs.readFileSync(path.join(root, "shared/updateGuide.js"), "utf8"), context);
 const catalog = context.CheeseSpannerUpdateGuide;
 
@@ -121,6 +122,22 @@ test("1.5.1 briefly announces following sort, video brightness, chat input auto-
     assert.equal(guide.cards.length, 0);
     assert.ok(Object.isFrozen(guide.cards));
     assert.doesNotMatch(guide.summary, /\./, "the summary separates items with commas only");
+});
+
+test("1.5.5 summarizes the volume limit, history and monthly broadcast time in the release style", () => {
+    const guide = catalog.getGuide("1.5.5");
+    assert.equal(guide.title, "업데이트 안내");
+    assert.equal(
+        guide.summary,
+        "볼륨 최대치 조절(기본 꺼짐 · 설정 → 소리 → 볼륨), 시청 기록 삭제 오류 수정, 월간 방송 시간 집계 개선"
+    );
+    assert.doesNotMatch(guide.summary, /\./, "the summary separates items with commas only");
+    assert.equal(guide.cards.length, 0);
+    assert.ok(Object.isFrozen(guide.cards));
+    const history = fs.readFileSync(path.join(root, "docs/update-history.md"), "utf8");
+    const notes = history.split(/^## .*1\.5\.5$/m)[1].split(/^## /m)[0];
+    assert.match(notes, /소리 → 볼륨 → 휠로 볼륨 200%까지 증폭.*기본 꺼짐.*켜고 저장/);
+    assert.match(notes, /컴프레서를 끈 상태.*스피커나 볼륨바.*휠/);
 });
 
 test("1.5.4 shows a single short UI update", () => {

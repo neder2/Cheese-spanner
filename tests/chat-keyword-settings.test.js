@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -71,7 +72,7 @@ function fixture(t, { raw = {}, url = "/live/test-channel", deferWrites = false,
             },
         },
     };
-    for (const name of ["shared/settings.js", "shared/data.js", "content.js", "shared/uiTheme.js"])
+    for (const name of ["shared/settings.js", ...dataScripts, "content.js", "shared/uiTheme.js"])
         dom.window.eval(read(name));
     dom.window.CheeseSpanner.utils.settingsStoreSet = (area, values, expected) => {
         writes.push(plain({ area, values, expected }));

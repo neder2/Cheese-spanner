@@ -1,3 +1,4 @@
+require("../shared/legacyIdentifiers.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const { tmpdir } = require("node:os");
@@ -16,8 +17,9 @@ const runtimeFiles = [
     "optionsRecordingDirectory.js",
     "optionsLiveStart.js",
     "optionsSettingsBackup.js",
+    "optionsUpdateGuide.js",
 ];
-const runtimeDirs = ["shared", "features", "vendor"];
+const runtimeDirs = ["shared", "features", "history", "vendor"];
 const followingPreviewFiles = ["features/followingPreviewTooltip.js"];
 const forbiddenPatterns = [
     {
@@ -172,6 +174,60 @@ test("release packaging excludes local diagnostic logs at every depth", async ()
     assert.deepEqual(included, ["manifest.json", "THIRD_PARTY_NOTICES.md"]);
 });
 
+test("the actual web-ext ZIP matches the working tree, including dynamic entry points and notices", async (t) => {
+    const { verifyArchive } = require("./helpers/package-archive.js");
+    const { default: config } = await import("../web-ext-config.mjs");
+    const { cmd } = await import("web-ext");
+    const artifactsDir = fs.mkdtempSync(path.join(tmpdir(), "cheese-spanner-package-"));
+    const filename = "verify.zip";
+    const artifact = path.join(artifactsDir, filename);
+    t.after(() => {
+        fs.rmSync(artifact, { force: true });
+        fs.rmdirSync(artifactsDir);
+    });
+    const { extensionPath } = await cmd.build(
+        { ...config, sourceDir: repoRoot, artifactsDir, filename },
+        { showReadyMessage: false }
+    );
+    assert.equal(extensionPath, artifact);
+    const bytes = fs.readFileSync(artifact);
+    await verifyArchive(bytes);
+
+    // Simulate packaging regressions in memory without changing the working tree or release file.
+    const JSZip = require("node:module").createRequire(require.resolve("web-ext"))("jszip");
+    // The first entry is stale, the second matches the tree. A name-indexed reader sees only the second.
+    const duplicate = new JSZip();
+    duplicate.file("old-copy.js", "stale");
+    await duplicate.loadAsync(bytes);
+    const repeated = await duplicate.generateAsync({
+        type: "nodebuffer",
+        encodeFileName: (name) => Buffer.from(name === "old-copy.js" ? "history/listView.js" : name),
+    });
+    const collapsed = await JSZip.loadAsync(repeated);
+    assert.equal(await collapsed.file("history/listView.js").async("string"), readRepoFile("history", "listView.js"));
+    await assert.rejects(verifyArchive(repeated), /duplicate history\/listView\.js/);
+
+    const zip = await JSZip.loadAsync(bytes);
+    zip.remove("features/followingFolders/pickerView.js");
+    zip.remove("shared/data/watchHistoryReader.js");
+    zip.remove("history/listView.js");
+    zip.remove("shared/legacyIdentifiers.js");
+    zip.file("features/categoryTools/filterSession.js", "stale");
+    zip.file("output/private.log", "fixture");
+    await assert.rejects(verifyArchive(await zip.generateAsync({ type: "nodebuffer" })), (error) => {
+        for (const message of [
+            "missing features/followingFolders/pickerView.js",
+            "missing shared/data/watchHistoryReader.js",
+            "missing history/listView.js",
+            "missing shared/legacyIdentifiers.js",
+            "changed features/categoryTools/filterSession.js",
+            "unexpected output/private.log",
+        ])
+            assert.ok(error.message.includes(message), error.message);
+        return true;
+    });
+});
+
 test("runtime files must not contain remote-hosted executable code patterns", () => {
     const files = [...runtimeFiles, ...runtimeDirs.flatMap(collectJsFiles)];
     const violations = [];
@@ -291,7 +347,7 @@ test("following preview must not fall back to popup, window, iframe, or remote J
 
 test("watch history writes stay behind the background single-writer boundary", () => {
     const backgroundSource = readRepoFile("background.js");
-    const historySource = readRepoFile("history.js");
+    const historySource = require("./helpers/history-scripts.js").historyPageSource();
     const liveWatchHistorySource = readRepoFile("features", "liveWatchHistory.js");
 
     assert.doesNotMatch(historySource, /\bstorage(?:Set|Remove)\b|chrome\.storage\.local\.(?:set|remove)\s*\(/);
@@ -307,7 +363,7 @@ test("watch history writes stay behind the background single-writer boundary", (
     assert.match(backgroundSource, /shared\/watchHistoryStore\.js/);
     assert.match(backgroundSource, /shared\/watchHistoryDatabase\.js/);
     const pages = fs.readdirSync(repoRoot).filter((name) => name.endsWith(".html"));
-    for (const file of [...runtimeFiles, ...pages, ...collectJsFiles("features"), ...collectJsFiles("shared")]) {
+    for (const file of [...runtimeFiles, ...pages, ...["features", "shared", "history"].flatMap(collectJsFiles)]) {
         if (file === "background.js" || file === path.join("shared", "watchHistoryDatabase.js")) continue;
         assert.doesNotMatch(readRepoFile(file), /watchHistoryDatabase\.js|CheeseSpannerWatchHistoryDatabase/, file);
     }

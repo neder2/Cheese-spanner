@@ -2,7 +2,7 @@
 
 ## 책임
 
-`filterModel.js`는 단위·프리셋·포함 범위, 전체·이상·이하·범위 모드와 실제 조건, 조건 칩 문구, 검색 단어 해석·칸 단위 일치, 탭 기록 검증과 정확한 카테고리 제외 판정을 소유해요. UI 상태·설정을 자체로 저장하지 않고 sessionStorage에도 접근하지 않아요. `repository.js`는 목록 커서·메타데이터·팔로워·카테고리 이름 요청과 bounded 캐시를 소유해요. `searchController.js`는 추가 탐색의 실행·대기·취소를 조정해요. DOM 카드와 toolbar·필터 메뉴·적용 조건 줄·제외 선택 UI, 탭 sessionStorage 읽기·쓰기는 상위 `categoryTools.js`가 소유해요. 지속 선택의 검증·실제 저장은 공용 categoryExclusions와 서비스 워커의 전용 큐가 맡아요.
+`filterModel.js`는 단위·프리셋·포함 범위, 전체·이상·이하·범위 모드와 실제 조건, 조건 칩 문구, 검색 단어 해석·칸 단위 일치, 탭 기록 검증과 정확한 카테고리 제외 판정을 소유해요. UI 상태·설정을 자체로 저장하지 않고 sessionStorage에도 접근하지 않아요. `repository.js`는 목록 커서·메타데이터·팔로워·카테고리 이름 요청과 bounded 캐시를 소유해요. `searchController.js`는 추가 탐색의 실행·대기·취소를 조정해요. `cardReader.js`는 카드 링크와 태그 판독, `filterSession.js`는 탭 sessionStorage 읽기·쓰기, `filterView.js`는 메뉴 입력과 표시를 담당해요. `exclusionController.js`는 제외 요청과 취소를, `exclusionView.js`는 요약과 추가 화면을 담당해요. 상위 `categoryTools.js`가 수명주기·툴바·적용 조건 줄과 목록 적용을 조정해요. 지속 선택의 검증·실제 저장은 공용 categoryExclusions와 서비스 워커의 전용 큐가 맡아요.
 
 여기에 DOM 조작·네이티브 카드 복제·옵션 폼을 넣지 않아요. 상위 화면에서도 별도 페이지 조회·캐시·반복 타이머를 만들어 같은 일을 중복 소유하지 않아요.
 

@@ -15,10 +15,10 @@
     const { storageGet, storageSet, fetchJson, startStorageChangeListener } = CheeseSpanner.utils;
     const { normalizeOptions, withOptionsStorageLock } = CheeseSpannerSettings;
     const OPTION_KEYS = ["liveStartNotificationsEnabled", "liveStartAutoOpenEnabled"];
-    const ALARM = "betterchzzk:live-start";
-    const NOTIFICATION_PREFIX = "betterchzzk:live-start:";
+    const ALARM = globalThis.CheeseSpannerLegacyIdentifiers.alarm.liveStart;
+    const NOTIFICATION_PREFIX = globalThis.CheeseSpannerLegacyIdentifiers.notification.liveStartPrefix;
     const PERIOD_MINUTES = 1;
-    const FAST_ALARM = "betterchzzk:live-start-fast";
+    const FAST_ALARM = globalThis.CheeseSpannerLegacyIdentifiers.alarm.fastLiveStart;
     const FAST_PERIOD = 5 / 60;
     const FAST_MAX_MS = 60 * 60 * 1000;
     const FAST_UNSUPPORTED =

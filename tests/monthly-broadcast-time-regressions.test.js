@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -44,7 +45,7 @@ function fixture({
             },
         };
     }
-    for (const file of ["shared/settings.js", "shared/data.js", "shared/vodTimeline.js"]) {
+    for (const file of ["shared/settings.js", ...dataScripts, "shared/vodTimeline.js"]) {
         window.eval(fs.readFileSync(path.join(repoRoot, file), "utf8"));
     }
     const calls = [];

@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -43,6 +44,7 @@ async function flush() {
 
 function loadModel() {
     const context = vm.createContext({});
+    vm.runInContext(readRepoFile("shared", "legacyIdentifiers.js"), context);
     vm.runInContext(readRepoFile("shared", "followingTitleHistory.js"), context);
     return context.CheeseSpannerFollowingTitleHistory;
 }
@@ -298,7 +300,7 @@ function createCollector({ sync = {}, local = {}, tabs = [] } = {}) {
     });
     for (const file of [
         "shared/settings.js",
-        "shared/data.js",
+        ...dataScripts,
         "shared/followingTitleHistory.js",
         "shared/followingTitleCollector.js",
     ]) {
@@ -1061,7 +1063,7 @@ function createFollowingDom({
 function evalFeatureScripts(dom) {
     for (const file of [
         "shared/settings.js",
-        "shared/data.js",
+        ...dataScripts,
         "shared/followingTitleHistory.js",
         "content.js",
         "shared/uiTheme.js",
@@ -1100,6 +1102,210 @@ test("manifest loads the shared model before the following page feature and the 
     assert.match(
         readRepoFile("background.js"),
         /importScripts\("shared\/followingTitleHistory\.js", "shared\/followingTitleCollector\.js"\)/
+    );
+});
+
+test("title history ignores unstored channels before cloning titles and still removes a stale button", async () => {
+    const { document, dom, chrome } = createFollowingDom();
+    const link = document.getElementById("liveTitle");
+    const clone = link.cloneNode.bind(link);
+    let clones = 0;
+    link.cloneNode = (...args) => {
+        clones++;
+        return clone(...args);
+    };
+    evalFeatureScripts(dom);
+    await waitFor(() => document.getElementById("cheese-spanner-following-title-history-style"), "not installed");
+    const frame = () => new Promise((resolve) => dom.window.requestAnimationFrame(resolve));
+    await frame();
+    document.querySelector("aside a").textContent = "변경";
+    await frame();
+    await frame();
+    assert.equal(clones, 0);
+    emitLocalChange(chrome, [storedEntry(["이전 방제", "첫 번째 제목"])]);
+    await waitFor(() => document.querySelector("button[data-bcfth-toggle]"), "late history not applied");
+    assert.ok(clones > 0);
+    await frame();
+    await frame();
+    const sidebar = document.querySelector("aside");
+    sidebar.id = "sidebar";
+    const before = clones;
+    sidebar.querySelector("a").textContent = "사이드바만 변경";
+    await frame();
+    await frame();
+    assert.equal(clones, before);
+    link.href = "/live/" + "e".repeat(32);
+    await waitFor(() => !document.querySelector("button[data-bcfth-toggle]"), "reused link retained a button");
+});
+
+test("sidebar updates still retry a failed first check when the cooldown ends", async () => {
+    const chrome = createFakeChrome({
+        local: { [STORAGE_KEY]: { version: 1, entries: [storedEntry(["이전 제목", "첫 번째 제목"])] } },
+    });
+    const { document, dom, state } = createFollowingDom({ chrome, liveIds: {} });
+    const sidebar = document.querySelector("aside");
+    sidebar.id = "sidebar";
+    let now = 100_000;
+    dom.window.Date.now = () => now;
+    evalFeatureScripts(dom);
+    await waitFor(() => state.requests.length === 1, "the first check was not attempted");
+    state.liveIds[CHANNEL] = "live-1";
+    now += 16_000;
+    sidebar.querySelector("a").textContent = "팔로잉 시청자 수 변경";
+    await waitFor(() => document.querySelector("button[data-bcfth-toggle]"), "the retry was skipped");
+    assert.equal(state.requests.length, 2);
+});
+
+test("a copied title link or following card regains a working toggle without a second verification", async () => {
+    const chrome = createFakeChrome({
+        local: { [STORAGE_KEY]: { version: 1, entries: [storedEntry(["이전 제목", "첫 번째 제목"])] } },
+    });
+    const { document, dom, state } = createFollowingDom({ chrome });
+    evalFeatureScripts(dom);
+    const button = () => document.querySelector("button[data-bcfth-toggle]");
+    await waitFor(button, "missing original toggle");
+    for (const selector of ["#liveTitle", "#liveCard"]) {
+        const node = document.querySelector(selector);
+        node.replaceWith(node.cloneNode(true));
+        // Let the observer and its scheduled render finish before exercising the actual click handler.
+        for (let i = 0; i < 3; i++) await new Promise((resolve) => dom.window.requestAnimationFrame(resolve));
+        assert.equal(document.querySelectorAll("button[data-bcfth-toggle]").length, 1);
+        button().click();
+        const panel = document.getElementById("cheese-spanner-following-title-history-panel");
+        assert.equal(panel?.hidden, false, selector);
+        assert.equal(panel.querySelector(".bcfth-title").textContent, "이전 제목");
+        button().click();
+        assert.equal(panel.hidden, true);
+    }
+    assert.deepEqual(state.requests, [CHANNEL]);
+});
+
+function followingCardChecks() {
+    const ids = Array.from({ length: 8 }, (_, i) => String(i + 1).padStart(32, "0"));
+    const chrome = createFakeChrome({
+        local: {
+            [STORAGE_KEY]: {
+                version: 1,
+                entries: ids.map((channelId) => storedEntry(["이전 제목", "첫 번째 제목"], { channelId })),
+            },
+        },
+    });
+    const { document, dom, state } = createFollowingDom({
+        chrome,
+        liveIds: Object.fromEntries(ids.map((id) => [id, "live-1"])),
+    });
+    const template = document.querySelector("#liveCard");
+    let clones = 0;
+    for (const id of ids) {
+        const card = template.cloneNode(true);
+        card.id = "channel-" + id;
+        for (const a of card.querySelectorAll('a[href^="/live/"]')) a.href = "/live/" + id;
+        const title = card.querySelector("#liveTitle");
+        title.removeAttribute("id");
+        const clone = title.cloneNode.bind(title);
+        title.cloneNode = (...args) => {
+            clones++;
+            return clone(...args);
+        };
+        template.before(card);
+    }
+    template.remove();
+    const release = [];
+    const fetch = dom.window.fetch;
+    dom.window.fetch = async (...args) => {
+        const response = await fetch(...args);
+        await new Promise((resolve) => release.push({ finish: resolve, signal: args[1].signal }));
+        return response;
+    };
+    return {
+        chrome,
+        dom,
+        document,
+        state,
+        ids,
+        release,
+        get clones() {
+            return clones;
+        },
+    };
+}
+
+test("verified cards update individually and non-title text leaves the other title links alone", async () => {
+    const f = followingCardChecks();
+    const { document, dom, state, ids, release } = f;
+    evalFeatureScripts(dom);
+    const count = () => document.querySelectorAll("button[data-bcfth-toggle]").length;
+    for (let i = 0; i < ids.length; i++) {
+        await waitFor(() => release.length, "requests did not progress");
+        release.shift().finish();
+        await waitFor(() => count() === i + 1, "a completed card waited for another request");
+    }
+    const frames = async () => {
+        for (let i = 0; i < 3; i++) await new Promise((resolve) => dom.window.requestAnimationFrame(resolve));
+    };
+    await frames();
+    assert.ok(f.clones <= 3 * ids.length, "each response scanned every title " + f.clones);
+    const before = f.clones;
+    document.querySelector("._information_card").textContent = "1,234명";
+    await frames();
+    assert.equal(f.clones, before);
+    document.querySelector("._title_card").setAttribute("href", "/live/" + OTHER_CHANNEL);
+    await waitFor(() => count() === ids.length - 1, "reused title should lose its button");
+    assert.equal(state.requests.length, ids.length);
+});
+
+test("a hidden following tab waits for its next frame before applying completed verifications", async () => {
+    const { dom, document, release, ids } = followingCardChecks();
+    evalFeatureScripts(dom);
+    await waitFor(() => release.length === 3, "no live detail checks");
+    const frames = [];
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    const requestFrame = dom.window.requestAnimationFrame;
+    dom.window.requestAnimationFrame = (next) => frames.push(next);
+    for (let i = 0; i < ids.length; i++) {
+        await waitFor(() => release.length, "live check queue paused");
+        release.shift().finish();
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(document.querySelectorAll("[data-bcfth-toggle]").length, 0);
+    assert.equal(frames.length, 1);
+    Object.defineProperty(document, "hidden", { configurable: true, value: false });
+    dom.window.requestAnimationFrame = requestFrame;
+    frames[0]();
+    await waitFor(
+        () => document.querySelectorAll("button[data-bcfth-toggle]").length === ids.length,
+        "missing toggles on return"
+    );
+});
+
+test("late checks from a disabled following list cannot release slots in the new verification queue", async () => {
+    const { chrome, dom, document, ids, release } = followingCardChecks();
+    const enabled = (value) => {
+        chrome.testState.sync.followingTitleHistoryEnabled = value;
+        for (const listener of [...chrome.testState.storageChangeListeners]) {
+            listener({ followingTitleHistoryEnabled: { oldValue: !value, newValue: value } }, "sync");
+        }
+    };
+    evalFeatureScripts(dom);
+    await waitFor(() => release.length === 3, "initial live checks not started");
+    const stale = release.splice(0);
+    enabled(false);
+    assert.ok(stale.every((item) => item.signal.aborted));
+    enabled(true);
+    await waitFor(() => release.length === 3, "new live checks not started");
+    for (const request of stale) request.finish();
+    // Complete all promise callbacks, including the old request queue's finally handlers.
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(release.length, 3, "old responses must not allow more than three concurrent requests");
+    assert.equal(document.querySelectorAll("[data-bcfth-toggle]").length, 0);
+    for (let i = 0; i < ids.length; i++) {
+        await waitFor(() => release.length, "fresh check was lost");
+        assert.ok(release.length <= 3);
+        release.shift().finish();
+    }
+    await waitFor(
+        () => document.querySelectorAll("button[data-bcfth-toggle]").length === ids.length,
+        "current checks did not finish"
     );
 });
 

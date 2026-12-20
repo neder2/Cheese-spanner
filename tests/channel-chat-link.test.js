@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -44,7 +45,7 @@ function createPage(t, { enabled = true, markup = channelMarkup(CHANNEL_A), rout
     };
     for (const file of [
         "shared/settings.js",
-        "shared/data.js",
+        ...dataScripts,
         "content.js",
         "features/routeBridgePage.js",
         "features/channelChatLink.js",

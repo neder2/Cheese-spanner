@@ -23,17 +23,19 @@ MAIN world와 isolated world는 JavaScript 전역을 공유하지 않아요. 공
 
 현재 정적 MAIN 파일에는 `routeBridgePage`, `livePreviewFastHoverPage`, `chatTimestampPage`, `watchActivityPage`, `autoQualityPage`, `volumeControlsPage`, `livePlaybackRatePage`, `volumeWheelPage`, `adblockPopupPage`가 있어요. `adblockPopupPage`는 isolated `adblockPopup`의 동기 요청을 받았을 때만 확인형 안내의 확인 동작을 확인·실행하고 옵션·관찰은 소유하지 않아요. `adVideoPage.js`는 여기에 포함되지 않고 저장된 광고 옵션에 맞춰 별도로 동적 등록돼요. 실제 파일 목록과 순서는 manifest·등록 코드를 다시 확인해요.
 
+기록 페이지의 `history/` 스크립트는 표시 형식과 달력·목록·시청 패턴·순위·활동 화면 함수를 선언해요. `history.js`가 같은 페이지에서 상태·이벤트·워커 요청과 활성 탭 갱신을 조정해요.
+
 ## 의존 방향
 
 VOD의 영구 이어보기는 네이티브 상세·시청 이벤트의 소유예요. 채팅 복구용 자동 새로고침과 sessionStorage 위치 전달 경로는 제거됐어요. MAIN 자동 화질은 명시적 URL 시간의 초기 안정화 보정만 수행하며 완료·사용자 취소 뒤 같은 시간을 재적용하지 않아요. 이 경로에 background 기록 writer나 새 네트워크 요청을 연결하지 않아요.
 
-isolated 영역은 `shared/settings.js` → `shared/data.js` → `shared/categoryExclusions.js` → `shared/selectors.js` → `content.js` → `shared/uiTheme.js` 순서로 공용 기반을 준비해요. `content.js`는 이미 등록된 `CheeseSpanner.utils`를 보존하며 DOM·라우트 기능을 추가해요. `shared/uiTheme.js`는 기능이 요청할 때만 치지직 토큰을 따르는 공통 테마 변수와 확장 글꼴 선언을 문서에 한 번 넣어요. MAIN world와 확장 페이지는 이 파일을 읽지 않아요. 기능의 model·repository·view는 해당 기능의 조립 파일보다 먼저 로드돼요.
+isolated 영역은 `shared/settings.js` → `shared/legacyIdentifiers.js` → `shared/data/`의 전용 모듈 → `shared/data.js` → `shared/categoryExclusions.js` → `shared/selectors.js` → `content.js` → `shared/uiTheme.js` 순서로 공용 기반을 준비해요. `content.js`는 이미 등록된 `CheeseSpanner.utils`를 보존하며 DOM·라우트 기능을 추가해요. `shared/uiTheme.js`는 기능이 요청할 때만 치지직 토큰을 따르는 공통 테마 변수와 확장 글꼴 선언을 문서에 한 번 넣어요. MAIN world와 확장 페이지는 이 파일을 읽지 않아요. 기능의 model·repository·view는 해당 기능의 조립 파일보다 먼저 로드돼요.
 
 서비스 워커의 의존 파일과 순서는 `background.js`의 `importScripts()`에서 지정해요. 채널별 기록을 조회할 때 페이지와 같은 `features/monthlyBroadcastTime/model.js`와 `shared/vodLiveResumeModel.js`의 순수 계산을 사용해요. 워커에서 selectors·vodTimeline처럼 페이지 컨텍스트에 의존하는 파일을 디렉터리 단위로 일괄 로드하지 않아요.
 
 백업에서는 `shared/watchHistoryBackup.js`가 파일 변환·검증을, `shared/watchHistoryBackupMerge.js`가 병합 결과와 제한된 삭제 복원 계산을, `shared/watchHistoryBackupController.js`가 신뢰 문서·확인 토큰·요청 조정을 담당해요. 서비스 워커는 기록 store 뒤에 이 세 파일을 순서대로 로드하고, 기존 기록 큐에 읽기·미리보기·저장을 직렬로 연결해요. store의 늦은 ID 연결도 같은 복원 범위 계산을 사용해요.
 
-기록 페이지의 `historyBackup.js`는 파일 선택·다운로드·미리보기만 소유해요. HTML은 data·donationHistory·watchHistoryBackup·historyBackup·history 순서로 로드하고 history가 기존 조회 함수를 연결해요. 백업 UI와 기록 UI 모두 실제 저장은 background에 요청해요. 옵션 페이지에는 안내와 진입 링크만 있어요.
+기록 페이지의 `historyBackup.js`는 파일 선택·다운로드·미리보기와 구버전 전환 준비·취소 UI를 소유해요. HTML은 data·donationHistory·watchHistoryBackup·historyBackup·history 순서로 로드하고 history가 기존 조회 함수를 연결해요. 백업 UI와 기록 UI 모두 실제 저장은 background에 요청해요. 워커 전용 `shared/watchHistoryRollback.js`는 1.5.2 전환 사본의 구성과 복귀 시 두 저장본의 대조를 맡고, `shared/watchHistoryDatabase.js`가 같은 기록 큐에서 읽기·저장을 수행해요. 옵션 페이지에는 안내와 진입 링크만 있어요.
 
 | 기능 경계      | 내부 역할 분리                                                                                                              | 바깥과의 연결                                                                                                                 |
 | -------------- | --------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
@@ -41,7 +43,7 @@ isolated 영역은 `shared/settings.js` → `shared/data.js` → `shared/categor
 | 채팅 모아보기  | parser는 현재 행을 읽고, messageStore는 정체성·원문·수집 상태를 관리하며, panel은 표시·선택·읽음을 관리해요                 | `chatTools.js`가 옵션과 루트 교체를 조립해요                                                                                  |
 | 패널 너비      | `panelResizeModel.js`는 선택값 검증·가용 폭 계산, `panelResize.js`는 양쪽 경계·DOM 적용·local 너비 보관을 소유해요          | isolated에서 공용 설정·라우트 감지를 사용하며 채팅·팔로잉 기능과 독립적으로 연결해요                                          |
 | VOD 댓글       | model은 정규화, repository는 VOD·정렬별 요청, nativeAdapter는 원본 댓글 조작 위임, view는 확장 DOM을 소유해요               | `vodCommentTabs.js`가 라우트·mount를 조정해요                                                                                 |
-| 방송 목록      | filterModel은 범위·제외 판정, repository는 목록·팔로워·이름 조회, searchController는 탐색 예약을 소유해요                   | `categoryTools.js`가 네이티브 카드와 결과 UI를 연결해요                                                                       |
+| 방송 목록      | filterModel은 범위·제외 판정, repository는 목록·팔로워·이름 조회, searchController는 탐색 예약을 소유해요                   | `categoryTools.js`가 카드 판독·필터 세션·메뉴·제외 요청 및 화면 모듈을 연결해요                                               |
 | 다시보기 검색  | model은 검색·진행률 계산, repository는 채널 인덱스·댓글 조회를 소유해요                                                     | `videoSearch.js`가 원본 카드와 결과 표시를 관리해요                                                                           |
 | 방송 시간 통계 | model은 KST 달력·방송 계산, repository는 페이지·상세 조회를 소유해요                                                        | `monthlyBroadcastTime.js`가 채널 위젯을 관리해요                                                                              |
 | 멀티뷰         | model은 구성·딜레이 계산, playback은 미디어, layoutControls는 배치, settingsPanel은 설정 UI, view는 DOM 생성기를 소유해요   | runtime이 네이티브 메인과 확장 보조 영상을 조립해요                                                                           |
@@ -73,7 +75,7 @@ isolated 영역은 `shared/settings.js` → `shared/data.js` → `shared/categor
 - 플레이어 조작과 정보 갱신을 멈추고 진행 중인 패널 드래그·방송 목록 조회·미리보기를 취소해요. 컴프레서가 이미 오디오 출력을 넘겨받은 영상은 우회 출력을 유지해요.
 - 폴더는 연결이 끊겨도 이미 있는 행을 사용자가 직접 접고 펼칠 수 있고, 원본 목록의 더보기 자동 클릭은 멈춰요.
 
-팔로잉 폴더가 켜진 치지직 탭으로 돌아오면 워커가 활성 탭의 최상위 문서에서 확장 연결을 확인해요. 연결을 잃은 문서에는 Chrome이 확인한 문서 ID를 대상으로 폴더 코드와 패키지에 포함된 의존 파일을 isolated world에 다시 로드해요. 이전 연결은 폴더 화면과 이벤트를 정리하고 새 연결은 저장된 상태를 읽어요. 다시 연결된 폴더의 신뢰된 사용자 조작이 기존 설정 저장 큐를 통해 저장돼요.
+`features/followingFolders/`는 헤더·메뉴·채널 선택과 드래그 동작을 담당해요. `features/followingFolders.js`는 명령을 순서대로 보내며 사이드바의 상태와 이벤트 수명을 관리해요. 팔로잉 폴더가 켜진 치지직 탭으로 돌아오면 워커가 활성 탭의 최상위 문서에서 확장 연결을 확인해요. 공용 함수가 있어도 폴더 초기화가 끝났다고 판단하지 않아요. 폴더 구독이 없으면 Chrome이 확인한 문서 ID를 대상으로 누락된 공용 모듈과 폴더 코드를 isolated world에 로드해요. 구독이 있으면 중복 주입하지 않아요. 다음 활성화 때 최초 설정 전달만 놓쳤으면 현재 캐시를 해당 폴더에 적용하고, 최초 설정·폴더 읽기가 실패했으면 해당 읽기만 다시 시도해요. 손상된 저장값은 자동으로 초기화하지 않아요. 이전 연결은 폴더 화면과 이벤트를 정리하고 새 연결은 저장된 상태를 읽어요. 다시 연결된 폴더의 신뢰된 사용자 조작이 기존 설정 저장 큐를 통해 저장돼요.
 
 설정 저장은 백업 대상 키를 쓰는 모든 writer가 같은 설정 저장 잠금을 공유하는 흐름이에요. 옵션 페이지·워커는 Web Lock을 직접 잡고, 치지직 콘텐츠는 `settingsStoreSet` → 워커 발신자·키·값·기대값 검증 → 도착 순서 큐 → 잠금 안의 최신 읽기·쓰기 → 결과 응답 순서로 진행해요. 설정 파일 적용은 옵션 페이지의 미리보기·확인·권한 요청 → 워커가 잠금을 한 번 잡고 최신 값·지문 비교 → 효과 끄기·sync·local·방송 대상·효과 켜기 순서의 쓰기 → 실패 시 되돌리기로 이어져요.
 

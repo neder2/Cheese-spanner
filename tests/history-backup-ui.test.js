@@ -8,7 +8,6 @@ const {
     createDom,
     createFakeChrome,
     readRepoFile,
-    evalRepoScript,
     dispatch,
     waitForCondition,
 } = require("./helpers/extension-page-fixture.js");
@@ -52,6 +51,13 @@ async function openBackup(t, initialHistory = {}) {
             return result;
         },
         readHistory: async () => plain(chrome.testState.local[KEY]),
+        prepareRollback: async () => {
+            if (state.failWrite) throw new Error("Write failed");
+            state.prepared = true;
+        },
+        cancelRollback: async () => {
+            state.prepared = false;
+        },
         writeHistory: async (history) => {
             if (state.failWrite) throw new Error("Write failed");
             state.writes++;
@@ -94,7 +100,9 @@ async function openBackup(t, initialHistory = {}) {
         downloads.at(-1).name = this.download;
     };
     for (const script of window.document.querySelectorAll("script[src]"))
-        evalRepoScript(dom, script.getAttribute("src"));
+        vm.runInContext(readRepoFile(script.getAttribute("src")), dom.getInternalVMContext(), {
+            filename: script.getAttribute("src"),
+        });
     await waitForCondition(() => window.document.getElementById("notice").textContent !== "불러오는 중");
     t.after(async () => {
         window.dispatchEvent(new window.Event("pagehide"));
@@ -519,6 +527,63 @@ test("export failure and page exit before export completion cannot start a downl
     h.state.heldResponses.shift()();
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(h.downloads.length, 0);
+});
+
+test("the user can clear withheld viewing even when no broadcast can be displayed or exported", async (t) => {
+    const { store } = load();
+    const saved = store.applyMutation({}, snapshot(), NOW).history;
+    const removed = store.applyMutation(
+        saved,
+        { kind: "deleteEntries", entryIds: ["live:100"], cutoffAt: NOW },
+        NOW
+    ).history;
+    const late = snapshot({ id: "channel:channel-a:provisional:late", sessionId: "late" });
+    const pending = store.applyMutation(removed, late, NOW).history;
+    const h = await openBackup(t, plain(pending));
+    assert.equal(h.element("historyPendingWatches").hidden, false);
+    assert.equal(h.element("clearHistory").disabled, false);
+    assert.equal(h.window.document.querySelectorAll(".history-item").length, 0);
+    h.window.confirm = () => true;
+    h.element("clearHistory").click();
+    await waitForCondition(() => h.element("clearHistory").disabled);
+    assert.equal(h.element("historyPendingWatches").hidden, true);
+    assert.equal(h.chrome.testState.local[KEY].pendingEntries, undefined);
+});
+
+test("preparing for 1.5.2 is explicit, cancellable, reports failures and never downloads private history", async (t) => {
+    const h = await openBackup(t);
+    const prepare = h.element("historyRollbackPrepare");
+    const cancel = h.element("historyRollbackCancel");
+    const status = h.element("historyRollbackStatus");
+    assert.equal(h.element("historyRollback").open, false);
+    assert.equal(status.getAttribute("role"), "status");
+    assert.deepEqual(h.state.requests, []);
+    prepare.click();
+    prepare.click();
+    assert.equal(h.element("historyBackupExport").disabled, true);
+    await h.idle();
+    assert.equal(h.state.prepared, true);
+    assert.match(status.textContent, /준비 완료/);
+    cancel.click();
+    await h.idle();
+    assert.equal(h.state.prepared, false);
+    assert.match(status.textContent, /취소/);
+    h.state.failWrite = true;
+    prepare.click();
+    await h.idle();
+    assert.equal(status.dataset.error, "true");
+    assert.match(status.textContent, /실패/);
+    assert.equal(h.state.prepared, false);
+    assert.deepEqual(
+        h.state.requests,
+        ["prepareRollback", "cancelRollback", "prepareRollback"].map((action) => ({
+            type: TYPE,
+            version: 1,
+            action,
+        }))
+    );
+    assert.equal(h.downloads.length, 0);
+    assert.equal(h.state.writes, 0);
 });
 
 test("backup controls keep keyboard/status semantics, local script order and responsive theme tokens", async (t) => {

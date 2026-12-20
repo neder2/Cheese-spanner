@@ -20,8 +20,16 @@
  */
 importScripts(
     "shared/settings.js",
+    "shared/legacyIdentifiers.js",
     "shared/updateGuide.js",
     "shared/updateGuideController.js",
+    "shared/data/dateTime.js",
+    "shared/data/titleHistory.js",
+    "shared/data/request.js",
+    "shared/data/requestCache.js",
+    "shared/data/comments.js",
+    "shared/data/watchHistoryReader.js",
+    "shared/data/watchRanges.js",
     "shared/data.js",
     "shared/categoryExclusions.js",
     "shared/donationHistory.js",
@@ -31,6 +39,7 @@ importScripts(
     "shared/watchHistoryBackupController.js",
     "shared/vodLiveResumeModel.js",
     "features/monthlyBroadcastTime/model.js",
+    "shared/watchHistoryRollback.js",
     "shared/watchHistoryDatabase.js",
     "shared/adVideoRegistration.js"
 );
@@ -74,9 +83,9 @@ const watchHistoryDatabase = globalThis.indexedDB
 let watchHistoryBase = null;
 let watchHistoryMutationQueue = Promise.resolve();
 const COMPRESSOR_STATE_MESSAGE = "cheese-spanner:audio-compressor-state";
-const COMPRESSOR_TABS_KEY = "betterchzzk:audio-compressor-tabs";
-const COMPRESSOR_PREFERENCE_KEY = "betterchzzk:audio-compressor-preference";
-const COMPRESSOR_CLEANUP_KEY = "betterchzzk:audio-compressor-cleanup-pending";
+const COMPRESSOR_TABS_KEY = globalThis.CheeseSpannerLegacyIdentifiers.local.compressorTabs;
+const COMPRESSOR_PREFERENCE_KEY = globalThis.CheeseSpannerLegacyIdentifiers.local.compressorPreference;
+const COMPRESSOR_CLEANUP_KEY = globalThis.CheeseSpannerLegacyIdentifiers.compressor.cleanup;
 const MAX_COMPRESSOR_TABS = 128;
 const MAX_COMPRESSOR_VOLUME = (CheeseSpannerSettings.AUDIO_COMPRESSOR_MAX_VOLUME_MAX || 300) / 100;
 let compressorStateQueue = Promise.resolve();
@@ -85,7 +94,7 @@ let compressorSessionGeneration = 0;
 let compressorSessionLoaded = false;
 let compressorSessionCleanupStored = false;
 let compressorStartupGuardPending = false;
-const RETIRED_QUALITY_NOTICE_KEY = "betterchzzk:quality-update-notice";
+const RETIRED_QUALITY_NOTICE_KEY = globalThis.CheeseSpannerLegacyIdentifiers.retired.qualityNotice;
 const updateGuide = globalThis.CheeseSpannerUpdateGuideController.createController({
     chrome,
     catalog: globalThis.CheeseSpannerUpdateGuide,
@@ -122,9 +131,9 @@ function clearLegacyUpdateNotice() {
         [
             chrome.storage.local,
             [
-                "betterchzzkUpdateNotice",
-                "betterchzzkUpdateReadVersion",
-                "betterChzzkOptionsGroupOpen:popup-updates",
+                globalThis.CheeseSpannerLegacyIdentifiers.retired.updateNotice,
+                globalThis.CheeseSpannerLegacyIdentifiers.retired.updateReadVersion,
+                globalThis.CheeseSpannerLegacyIdentifiers.retired.popupGroup,
                 RETIRED_QUALITY_NOTICE_KEY,
             ],
         ],
@@ -460,6 +469,8 @@ const watchHistoryBackup = globalThis.CheeseSpannerWatchHistoryBackupController.
     readHistory: readWatchHistory,
     writeHistory: writeWatchHistory,
     prepareHistory: watchHistoryDatabase?.prepareSnapshot,
+    prepareRollback: watchHistoryDatabase?.prepareRollback,
+    cancelRollback: watchHistoryDatabase?.cancelRollback,
     maxStorageBytes: watchHistoryDatabase ? undefined : chrome.storage.local.QUOTA_BYTES,
     extendedRangeBudget: watchHistoryDatabase ? watchHistoryStorage.extendedRangeBudget : 0,
     // The quota is shared with every other local value; the controller only measures it.
@@ -481,6 +492,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const content = CheeseSpannerSettings.isChzzkTopFrameSender(sender, chrome.runtime.id, {
             allowIncognito: true,
         });
+        const pageRanges = page && message.view === "page";
+        const capabilities = page && message.view === "capabilities" && message.since === 0;
         const ranking = content && message.view === "ranking";
         const channel = content && typeof message.channelId === "string" && /^[0-9a-f]{32}$/i.test(message.channelId);
         const vod = channel && message.view === "vod";
@@ -490,17 +503,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             message.version !== 1 ||
             !Number.isSafeInteger(message.since) ||
             message.since < 0 ||
-            (Object.hasOwn(message, "view") && !ranking && !vod) ||
+            (Object.hasOwn(message, "view") && !ranking && !vod && !pageRanges && !capabilities) ||
             (Object.hasOwn(message, "channelId") && (!channel || ranking)) ||
             Object.keys(message).some((key) => !["type", "version", "since", "view", "channelId"].includes(key))
         ) {
             sendResponse({ ok: false });
             return false;
         }
+        if (capabilities) {
+            sendResponse({ ok: true, pageRanges: true });
+            return false;
+        }
         const scope = page ? "page" : ranking ? "ranking" : vod ? "vod" : channel ? "calendar" : "content";
-        enqueueWatchHistoryTask(() =>
-            watchHistoryDatabase.read({ since: message.since, scope, channelId: message.channelId })
-        ).then(
+        enqueueWatchHistoryTask(async () => {
+            const history = await watchHistoryDatabase.read({
+                since: message.since,
+                scope,
+                channelId: message.channelId,
+            });
+            return pageRanges ? watchHistoryStorage.packPage(history) : history;
+        }).then(
             (history) => sendResponse({ ok: true, history }),
             (error) =>
                 sendResponse(

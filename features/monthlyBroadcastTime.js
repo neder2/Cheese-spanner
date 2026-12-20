@@ -155,7 +155,10 @@
     function getChannelWatchSeconds(channelId) {
         return CheeseSpanner.monthlyBroadcastModel.getChannelWatchSeconds(watchHistoryEntries, channelId);
     }
-    const repository = CheeseSpanner.monthlyBroadcastRepository.createRepository({ fetchJson });
+    const repository = CheeseSpanner.monthlyBroadcastRepository.createRepository({
+        fetchJson,
+        channelPages: CheeseSpanner.utils.channelVideoPages,
+    });
     const scheduleThrottledMount = createThrottledDomSync(runScheduledMount, 160);
 
     function isFeatureEnabled() {

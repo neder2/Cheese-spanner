@@ -7,7 +7,7 @@
  * 하는 일: OPTION_SCHEMA(키별 kind/default/min/max/feature 플래그)에서 DEFAULT_OPTIONS, OPTION_KEYS,
  *   FEATURE_KEYS를 파생하고, chrome.storage.sync 기반 옵션 로드·정규화·변경 구독을 제공한다.
  *   새 옵션은 OPTION_SCHEMA에 항목 하나를 추가하면 기본값·정규화·변경 알림이 함께 따라온다.
- * 공개 API: normalizeOptions, getOptions(callback), addOptionsChangeListener(callback),
+ * 공개 API: normalizeOptions, getOptions(callback), retryPendingOptions(), addOptionsChangeListener(callback),
  *   getStorageLastError, normalizeSkipSeconds, 배속 단축키 검증·표시 도우미, 각종 min/max 상수.
  *   background.js, options.js, 모든 feature가 의존하므로 키 이름과 시그니처를 바꾸지 말 것.
  * 통신: chrome.storage.sync(옵션 저장소), sync 변경 구독.
@@ -80,6 +80,7 @@
         skipWheelAltStep: { kind: "int", default: 10, min: 1, max: 600 },
         volumeWheelEnabled: { kind: "bool", default: true, feature: true },
         volumeWheelStep: { kind: "int", default: 5, min: 1, max: 50 },
+        volumeWheelBoostEnabled: { kind: "bool", default: false },
         volumeTooltipEnabled: { kind: "bool", default: true, feature: true },
         playerZoomEnabled: { kind: "bool", default: false, feature: true },
         playerZoomMode: { kind: "zoomMode", default: "manual" },
@@ -338,7 +339,7 @@
     let optionsLoadingChanges = null;
     let optionsCallbacks = [];
     let optionsChangeListenerInstalled = false;
-    const optionListeners = new Set();
+    const optionListeners = new Map();
 
     function normalizeInteger(value, fallback, min, max = Infinity) {
         const parsed = Number(value);
@@ -562,10 +563,25 @@
         ).catch(() => {});
     }
 
+    // 한 기능의 실패가 이후 기능의 OFF 적용을 막지 않도록 전달 단위로 격리한다.
+    function reportOptionFailure() {
+        // 오류 객체와 설정 원문에는 사용자 입력이 포함될 수 있다.
+        console.warn("[Cheese Spanner] 기능 설정 적용 실패");
+    }
+
+    function deliverOptions(callback, options) {
+        try {
+            const result = callback(options);
+            if (typeof result?.then === "function") Promise.resolve(result).catch(reportOptionFailure);
+        } catch {
+            reportOptionFailure();
+        }
+    }
+
     function flushOptionCallbacks(options) {
         const callbacks = optionsCallbacks;
         optionsCallbacks = [];
-        for (const queued of callbacks) queued(options);
+        for (const queued of callbacks) deliverOptions(queued, options);
     }
 
     function getStorageLastError() {
@@ -616,24 +632,45 @@
         for (const key of changedKeys) nextRaw[key] = changes[key]?.newValue;
         cachedOptions = normalizeOptions(nextRaw);
 
-        for (const listener of Array.from(optionListeners)) listener(cachedOptions);
+        notifyOptionListeners(Array.from(optionListeners));
+    }
+
+    function notifyOptionListeners(snapshot, delivered) {
+        for (const [listener, unsubscribe] of snapshot) {
+            if (delivered?.has(listener) || optionListeners.get(listener) !== unsubscribe) continue;
+            deliverOptions(listener, cachedOptions);
+        }
     }
 
     function getOptions(callback) {
         if (!globalThis.chrome?.storage?.sync) {
-            callback(cachedOptions);
+            deliverOptions(callback, cachedOptions);
             return;
         }
 
         installOptionsChangeListener();
 
         if (optionsLoaded) {
-            callback(cachedOptions);
+            deliverOptions(callback, cachedOptions);
             return;
         }
 
-        optionsCallbacks.push(callback);
-        readOptions();
+        const queue = optionsCallbacks;
+        const index = queue.push(callback) - 1;
+        try {
+            readOptions();
+        } catch (error) {
+            // 호출 자체가 거절되면 등록에 실패한 콜백만 버리고 앞서 대기하던 구독은 유지한다.
+            if (queue === optionsCallbacks) queue.splice(index, 1);
+            throw error;
+        }
+    }
+
+    // 최초 읽기가 끝났다면 누락된 수신자만 현재 값으로 복구한다. 읽는 중에는 구독을 추가하지 않는다.
+    function retryPendingOptions() {
+        if (optionsLoaded) return cachedOptions;
+        if (!optionsLoading && optionsCallbacks.length) readOptions();
+        return null;
     }
 
     function readOptions() {
@@ -641,7 +678,15 @@
         optionsLoading = true;
         optionsLoadingChanges = {};
 
-        chrome.storage.sync.get(STORAGE_OPTION_KEYS, (data) => {
+        try {
+            chrome.storage.sync.get(STORAGE_OPTION_KEYS, finishRead);
+        } catch (error) {
+            optionsLoading = false;
+            optionsLoadingChanges = null;
+            throw error;
+        }
+
+        function finishRead(data) {
             optionsLoading = false;
             const pendingChanges = optionsLoadingChanges;
             optionsLoadingChanges = null;
@@ -655,18 +700,21 @@
             const changedListeners = Object.keys(pendingChanges).length ? Array.from(optionListeners) : [];
             const delivered = new Set(optionsCallbacks);
             flushOptionCallbacks(cachedOptions);
-            for (const listener of changedListeners) {
-                if (!delivered.has(listener) && optionListeners.has(listener)) listener(cachedOptions);
-            }
+            notifyOptionListeners(changedListeners, delivered);
             migrateLegacyChatToolsOption(data);
-        });
+        }
     }
 
     function addOptionsChangeListener(callback) {
         installOptionsChangeListener();
         if (!optionsChangeListenerInstalled) return () => {};
-        optionListeners.add(callback);
-        return () => optionListeners.delete(callback);
+        // 같은 함수를 다시 등록해도 이전 해제 함수와 진행 중인 통지는 새 구독에 영향을 주지 않는다.
+        if (optionListeners.has(callback)) return optionListeners.get(callback);
+        const unsubscribe = () => {
+            if (optionListeners.get(callback) === unsubscribe) optionListeners.delete(callback);
+        };
+        optionListeners.set(callback, unsubscribe);
+        return unsubscribe;
     }
 
     function isChzzkTopFrameSender(sender, runtimeId, { allowIncognito = false } = {}) {
@@ -765,6 +813,7 @@
         getStorageLastError,
         withOptionsStorageLock,
         getOptions,
+        retryPendingOptions,
         addOptionsChangeListener,
         isOptionsPageSender,
         isChzzkTopFrameSender,

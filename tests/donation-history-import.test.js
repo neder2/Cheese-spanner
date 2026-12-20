@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const {
@@ -197,7 +198,7 @@ test("one donation view uses refreshed coverage and later live rows without dupl
     const dom = createDom("history.html", "history.html", chrome);
     t.after(() => dom.window.close());
     dom.window.Date.now = () => NOW + 2000;
-    for (const file of ["shared/data.js", "shared/donationHistory.js", "history.js"]) evalRepoScript(dom, file);
+    for (const file of [...dataScripts, "shared/donationHistory.js", "history.js"]) evalRepoScript(dom, file);
     const document = dom.window.document;
     await waitForCondition(() => document.getElementById("notice").dataset.state === "saved");
     document.getElementById("activityViewTab").click();
@@ -269,7 +270,7 @@ test("refreshed donations preserve pruned daily totals without double-counting p
             const dom = createDom("history.html", "history.html", chrome);
             t.after(() => dom.window.close());
             dom.window.Date.now = () => NOW;
-            for (const file of ["shared/data.js", "shared/donationHistory.js", "history.js"]) evalRepoScript(dom, file);
+            for (const file of [...dataScripts, "shared/donationHistory.js", "history.js"]) evalRepoScript(dom, file);
             const doc = dom.window.document;
             await waitForCondition(() => doc.getElementById("notice").dataset.state === "saved");
             doc.getElementById("activityViewTab").click();
@@ -587,7 +588,7 @@ test("history refresh starts with one click, ignores display filters, shows one 
         dom.window.close();
     });
     dom.window.Date.now = () => NOW;
-    for (const file of ["shared/data.js", "shared/donationHistory.js", "history.js"]) evalRepoScript(dom, file);
+    for (const file of [...dataScripts, "shared/donationHistory.js", "history.js"]) evalRepoScript(dom, file);
     const document = dom.window.document;
     await waitForCondition(() => document.getElementById("notice").dataset.state === "saved");
     document.getElementById("activityViewTab").click();
@@ -653,7 +654,7 @@ async function startRefreshThenShowChats(t) {
         dom.window.close();
     });
     dom.window.Date.now = () => NOW;
-    for (const file of ["shared/data.js", "shared/donationHistory.js", "history.js"]) evalRepoScript(dom, file);
+    for (const file of [...dataScripts, "shared/donationHistory.js", "history.js"]) evalRepoScript(dom, file);
     const document = dom.window.document;
     await waitForCondition(() => document.getElementById("notice").dataset.state === "saved");
     document.getElementById("activityViewTab").click();

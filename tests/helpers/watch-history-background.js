@@ -4,7 +4,15 @@ const vm = require("node:vm");
 const { webcrypto } = require("node:crypto");
 const { root, NOW, plain } = require("./watch-history-backup-fixture.js");
 
-function harness({ quota, bytesInUse = false, local = {}, indexedDB } = {}) {
+function harness({
+    workerFile = "background.js",
+    readScript = (file) => fs.readFileSync(path.join(root, file), "utf8"),
+    manifest = { version: "1.4.0" },
+    quota,
+    bytesInUse = false,
+    local = {},
+    indexedDB,
+} = {}) {
     // Chrome counts each item as its key plus the JSON value.
     const itemBytes = (name) => Buffer.byteLength(name) + Buffer.byteLength(JSON.stringify(local[name]));
     const listeners = [];
@@ -23,7 +31,7 @@ function harness({ quota, bytesInUse = false, local = {}, indexedDB } = {}) {
         id: "extension-id",
         lastError: null,
         getURL: (file) => `chrome-extension://extension-id/${file}`,
-        getManifest: () => ({ version: "1.4.0" }),
+        getManifest: () => plain(manifest),
         onInstalled: { addListener() {} },
         onStartup: {
             addListener(fn) {
@@ -108,11 +116,9 @@ function harness({ quota, bytesInUse = false, local = {}, indexedDB } = {}) {
         indexedDB,
         Date: ClockDate,
     });
-    context.importScripts = (...files) =>
-        files.forEach((file) =>
-            vm.runInContext(fs.readFileSync(path.join(root, file), "utf8"), context, { filename: file })
-        );
-    vm.runInContext(fs.readFileSync(path.join(root, "background.js"), "utf8"), context, { filename: "background.js" });
+    const run = (file) => vm.runInContext(readScript(file), context, { filename: file });
+    context.importScripts = (...files) => files.forEach(run);
+    run(workerFile);
     const sender = {
         id: runtime.id,
         url: runtime.getURL("history.html"),

@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -21,7 +22,7 @@ function fixture(t, { route = "/live/channel", aside = "aside-chatting", rows = 
     });
     t.after(() => dom.window.close());
     const w = dom.window;
-    for (const file of ["shared/settings.js", "shared/data.js", "content.js", "features/chatTools/parser.js"])
+    for (const file of ["shared/settings.js", ...dataScripts, "content.js", "features/chatTools/parser.js"])
         w.eval(fs.readFileSync(path.join(root, file), "utf8"));
     let apply;
     w.CheeseSpanner.utils.bindFeatureOptions = (callback) => {

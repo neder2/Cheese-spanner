@@ -15,7 +15,7 @@
     const { cleanEntryTitle, storageGet, storageSet, fetchJson, startStorageChangeListener } = CheeseSpanner.utils;
     const { normalizeOptions } = CheeseSpannerSettings;
     const OPTION_KEY = "followingTitleHistoryEnabled";
-    const ALARM = "betterchzzk:following-title-history";
+    const ALARM = globalThis.CheeseSpannerLegacyIdentifiers.alarm.followingTitles;
     const PERIOD_MINUTES = 1;
     const MIN_POLL_GAP_MS = 45 * 1000;
     const AUTH_RETRY_MS = 10 * 60 * 1000;

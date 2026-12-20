@@ -1,3 +1,4 @@
+const { dataSource } = require("./helpers/data-scripts.js");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -12,7 +13,7 @@ function createModelFixture() {
         runScripts: "outside-only",
         url: "https://chzzk.naver.com/video/123",
     });
-    dom.window.eval(fs.readFileSync(path.join(ROOT, "shared/data.js"), "utf8"));
+    dom.window.eval(dataSource());
     dom.window.eval(MODEL_SOURCE);
     return {
         dom,

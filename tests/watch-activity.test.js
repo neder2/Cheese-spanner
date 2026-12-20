@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
@@ -235,7 +236,7 @@ async function collectorFixture(t, { deferred = false, identity = null, lateBrid
     // A late bridge models the MAIN-world reader starting after the collector; loadBridge() starts it.
     for (const file of [
         "shared/settings.js",
-        "shared/data.js",
+        ...dataScripts,
         "content.js",
         ...(lateBridge ? [] : ["features/watchActivityPage.js"]),
         "features/watchActivity.js",
@@ -1006,7 +1007,7 @@ test("live history immediately persists activity before minimum watch time, incl
     });
     for (const file of [
         "shared/settings.js",
-        "shared/data.js",
+        ...dataScripts,
         "content.js",
         "features/watchActivityPage.js",
         "features/watchActivity.js",
@@ -1169,7 +1170,7 @@ async function liveHistoryFixture(t, { detail, pausedVideo = false, failDetail =
     });
     for (const file of [
         "shared/settings.js",
-        "shared/data.js",
+        ...dataScripts,
         "content.js",
         "features/watchActivityPage.js",
         "features/watchActivity.js",

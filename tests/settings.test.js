@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -25,6 +26,7 @@ const expectedDefaults = {
     skipWheelAltStep: 10,
     volumeWheelEnabled: true,
     volumeWheelStep: 5,
+    volumeWheelBoostEnabled: false,
     volumeTooltipEnabled: true,
     playerZoomEnabled: false,
     playerZoomMode: "manual",
@@ -550,7 +552,7 @@ test("worker update keeps the chat tool choices of the removed master toggle", a
 });
 
 // A content-script document with one sync area whose reads finish only when the test says so.
-function createOptionsReader(stored) {
+function createOptionsReader(stored, logger = console) {
     const reads = [];
     const listeners = [];
     let lastError;
@@ -578,7 +580,7 @@ function createOptionsReader(stored) {
             },
         },
     };
-    const context = vm.createContext({ chrome, console });
+    const context = vm.createContext({ chrome, console: logger });
     vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "shared", "settings.js"), "utf8"), context);
     return {
         settings: context.CheeseSpannerSettings,
@@ -603,6 +605,49 @@ function storageEvent() {
         emit: (...args) => listeners.forEach((fn) => fn(...args)),
     };
 }
+
+test("option recovery keeps earlier readers, rejects only the failed registration and uses the latest OFF", () => {
+    const runtime = {},
+        onChanged = storageEvent(),
+        reads = [],
+        delivered = [];
+    let reject = false;
+    const sync = {
+        onChanged,
+        get(_keys, cb) {
+            if (reject) throw new Error("sync failure");
+            reads.push(cb);
+        },
+    };
+    const context = vm.createContext({ chrome: { runtime, storage: { sync } } });
+    vm.runInContext(fs.readFileSync(path.join(__dirname, "../shared/settings.js"), "utf8"), context);
+    const { getOptions, retryPendingOptions } = context.CheeseSpannerSettings;
+    const receive = (name) => (options) =>
+        delivered.push([name, options.followingFoldersEnabled, options.volumeTooltipEnabled]);
+    retryPendingOptions();
+    assert.equal(reads.length, 0);
+    getOptions(receive("folders"));
+    getOptions(receive("tooltip"));
+    runtime.lastError = { message: "unavailable" };
+    reads[0]({});
+    delete runtime.lastError;
+    assert.deepEqual(delivered, []);
+    reject = true;
+    assert.throws(() => getOptions(receive("rejected")), /sync failure/);
+    reject = false;
+    retryPendingOptions();
+    retryPendingOptions();
+    assert.equal(reads.length, 2);
+    onChanged.emit({ followingFoldersEnabled: { newValue: false } });
+    reads[1]({ followingFoldersEnabled: true, volumeTooltipEnabled: false });
+    assert.deepEqual(delivered, [
+        ["folders", false, false],
+        ["tooltip", false, false],
+    ]);
+    retryPendingOptions();
+    assert.equal(reads.length, 2);
+    assert.equal(onChanged.listeners.size, 1);
+});
 
 test("the worker registers only area events at startup and keeps local history invalidation separate from options", async () => {
     const events = { global: storageEvent(), local: storageEvent(), sync: storageEvent() };
@@ -637,7 +682,7 @@ for (const mode of ["both", "scoped", "global"]) {
             local: { onChanged: mode === "global" ? undefined : local },
         };
         const context = vm.createContext({ chrome: { storage }, console });
-        for (const file of ["settings.js", "data.js"])
+        for (const file of ["settings.js", ...dataScripts.map((file) => file.slice("shared/".length))])
             vm.runInContext(fs.readFileSync(path.join(__dirname, "..", "shared", file), "utf8"), context);
         const { getOptions, addOptionsChangeListener } = context.CheeseSpannerSettings;
         const { startStorageChangeListener } = context.CheeseSpanner.utils;
@@ -888,4 +933,77 @@ test("video brightness, compressor max volume and chat input auto-hide normalize
 
     assert.equal(settings.normalizeOptions().chatInputAutoHideEnabled, false);
     assert.equal(settings.normalizeOptions({ chatInputAutoHideEnabled: true }).chatInputAutoHideEnabled, true);
+});
+
+test("a throwing feature cannot block first delivery, pending changes or later OFF choices", async () => {
+    const warnings = [],
+        calls = [];
+    const reader = createOptionsReader({ followingFoldersEnabled: true }, { warn: (...args) => warnings.push(args) });
+    const settings = reader.settings;
+    function fail() {
+        throw new Error("sensitive fixture data");
+    }
+    settings.getOptions(fail);
+    settings.addOptionsChangeListener(fail);
+    const handle = (options) => calls.push(["feature", options.followingFoldersEnabled]);
+    settings.getOptions(handle);
+    settings.addOptionsChangeListener(handle);
+    settings.addOptionsChangeListener(async () => {
+        throw new Error("sensitive fixture data");
+    });
+    settings.addOptionsChangeListener((options) => calls.push(["later", options.followingFoldersEnabled]));
+    reader.change({ skipSeconds: 15 });
+    reader.reads[0]();
+    settings.getOptions(fail);
+    reader.change({ followingFoldersEnabled: false });
+    await new Promise(setImmediate);
+    assert.deepEqual(calls, [
+        ["feature", true],
+        ["later", true],
+        ["feature", false],
+        ["later", false],
+    ]);
+    assert.equal(reader.reads.length, 1);
+    assert.equal(warnings.length, 5);
+    for (const args of warnings) assert.deepEqual(args, ["[Cheese Spanner] 기능 설정 적용 실패"]);
+});
+
+test("a listener retired during notification is skipped without replaying a newly added listener", () => {
+    const reader = createOptionsReader({ skipSeconds: 15 });
+    const settings = reader.settings;
+    settings.getOptions(() => {});
+    reader.reads[0]();
+    const calls = [];
+    const late = () => calls.push("late");
+    settings.addOptionsChangeListener(() => {
+        remove();
+        settings.addOptionsChangeListener(late);
+    });
+    const remove = settings.addOptionsChangeListener(() => calls.push("retired"));
+    reader.change({ skipSeconds: 20 });
+    assert.deepEqual(calls, []);
+    reader.change({ skipSeconds: 25 });
+    assert.deepEqual(calls, ["late"]);
+});
+
+test("a retired registration cannot deliver to or remove a replacement using the same handler", () => {
+    const reader = createOptionsReader({ skipSeconds: 15 });
+    const { getOptions, addOptionsChangeListener } = reader.settings;
+    const values = [];
+    const record = (options) => values.push(options.skipSeconds);
+    let replaced = false;
+    addOptionsChangeListener(() => {
+        if (replaced) return;
+        replaced = true;
+        stop();
+        addOptionsChangeListener(record);
+    });
+    const stop = addOptionsChangeListener(record);
+    getOptions(() => {});
+    reader.change({ skipSeconds: 20 });
+    reader.reads[0]();
+    assert.deepEqual(values, []);
+    stop();
+    reader.change({ skipSeconds: 25 });
+    assert.deepEqual(values, [25]);
 });

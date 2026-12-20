@@ -1,3 +1,4 @@
+const { dataSource } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -27,7 +28,7 @@ function createContext(extra = {}) {
 
 function loadStore(extra = {}) {
     const context = createContext(extra);
-    vm.runInContext(sources.data, context, { filename: "shared/data.js" });
+    vm.runInContext(dataSource(), context);
     vm.runInContext(sources.store, context, { filename: "shared/watchHistoryStore.js" });
     return { context, store: context.CheeseSpannerWatchHistoryStore };
 }
@@ -340,6 +341,43 @@ test("daily aggregation shares KST splits across overlapping sessions without me
     assert.deepEqual(structuredClone(breakdown.rangesByDate), structuredClone(expected));
     assert.deepEqual(structuredClone(breakdown.dailySeconds), { "2026-06-29": 60, "2026-06-30": 80, "2026-07-01": 30 });
     assert.equal(breakdown.watchedSeconds, 170);
+});
+
+test("optional per-session totals preserve distinct source objects, residual time and KST day boundaries", () => {
+    const { context } = loadStore();
+    const { getWatchTimeBreakdown, getUniqueWatchTotals } = context.CheeseSpanner.utils;
+    const midnight = Date.parse("2026-07-01T00:00:00+09:00");
+    const first = {
+        id: "shared",
+        enteredAt: midnight - 120000,
+        leftAt: midnight + 65000,
+        watchedSeconds: 170,
+        watchedRanges: [
+            { startAt: midnight - 70000, endAt: midnight + 3000 },
+            { startAt: midnight - 2000, endAt: midnight + 61000 },
+        ],
+        dailySeconds: { "2026-06-30": 90, "2026-07-01": 50 },
+    };
+    const second = { ...first, watchedSeconds: 80, dailySeconds: {} };
+    const missing = { ...first, leftAt: 0 };
+    const fractional = { ...first, enteredAt: first.enteredAt + 0.25 };
+    const long = { ...first, enteredAt: midnight - 367 * 86400000 };
+    const sessions = [first, second, missing, fractional, long];
+    const input = structuredClone(sessions);
+    const totals = new Map();
+    const before = getWatchTimeBreakdown({}, sessions);
+    const after = getWatchTimeBreakdown({}, sessions, totals);
+    assert.deepEqual(structuredClone(after), structuredClone(before));
+    assert.deepEqual(sessions, input);
+    assert.equal(totals.size, 2, "open, fractional or potentially split sessions need the full calculation");
+    for (const source of [first, second]) {
+        assert.deepEqual(structuredClone(totals.get(source)), structuredClone(getUniqueWatchTotals(source, [source])));
+    }
+    assert.deepEqual(structuredClone(totals.get(first)), {
+        watchedSeconds: 170,
+        dailySeconds: { "2026-06-30": 90, "2026-07-01": 61 },
+    });
+    assert.equal(totals.get(second).watchedSeconds, 131);
 });
 
 test("range normalization sorts aliases, clips independently and keeps even a one millisecond gap", () => {
@@ -1658,8 +1696,8 @@ function createHistoryResolver(fetchImpl) {
     };
     dom.window.confirm = () => true;
     dom.window.fetch = fetchImpl;
-    dom.window.eval(sources.data);
-    const historySource = fs.readFileSync(path.join(repoRoot, "history.js"), "utf8");
+    dom.window.eval(dataSource());
+    const historySource = require("./helpers/history-scripts.js").historyPageSource();
     dom.window.eval(`${historySource}\n;globalThis.__historyResolver = { resolveReplayVideoNo };`);
     return { dom, resolveReplayVideoNo: dom.window.__historyResolver.resolveReplayVideoNo };
 }

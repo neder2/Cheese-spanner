@@ -1,3 +1,4 @@
+const { dataScripts } = require("./data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -169,7 +170,7 @@ async function createCategoryUI(
     const load = (file) => window.eval(fs.readFileSync(path.join(ROOT, file), "utf8"));
     load("shared/settings.js");
     if (!bootstrapOptions) window.CheeseSpannerSettings.getOptions = () => {};
-    load("shared/data.js");
+    for (const file of dataScripts) load(file);
     load("shared/categoryExclusions.js");
     load("content.js");
     const defaultMetadata = ["a", "b", "c"].map((id, i) => ({
@@ -231,7 +232,17 @@ async function createCategoryUI(
             return Promise.resolve({ content: { data: currentMetadata || defaultMetadata, page: { next: null } } });
         },
     });
-    for (const module of ["filterModel", "repository", "searchController"]) load(`features/categoryTools/${module}.js`);
+    for (const module of [
+        "filterModel",
+        "repository",
+        "searchController",
+        "filterSession",
+        "cardReader",
+        "exclusionController",
+        "exclusionView",
+        "filterView",
+    ])
+        load(`features/categoryTools/${module}.js`);
     const source = fs.readFileSync(path.join(ROOT, "features/categoryTools.js"), "utf8");
     const end = source.lastIndexOf("})();");
     window.eval(`${source.slice(0, end)}

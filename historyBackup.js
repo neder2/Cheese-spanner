@@ -19,6 +19,9 @@
         const applyButton = element("Apply");
         const cancelButton = element("Cancel");
         const status = element("Status");
+        const prepareRollback = document.getElementById("historyRollbackPrepare");
+        const cancelRollback = document.getElementById("historyRollbackCancel");
+        const rollbackStatus = document.getElementById("historyRollbackStatus");
         let generation = 0;
         let active = true;
         let phase = "idle";
@@ -50,6 +53,7 @@
                 phase !== "preview" || !result || result.summary.added + result.summary.updated === 0;
             cancelButton.hidden = !["reading", "checking", "preview"].includes(phase);
             cancelButton.disabled = cancelButton.hidden;
+            prepareRollback.disabled = cancelRollback.disabled = phase !== "idle";
         }
 
         function clearPreview() {
@@ -100,6 +104,41 @@
                 }
             });
         }
+
+        async function switchRollback(enable) {
+            if (!active || phase !== "idle") return;
+            const id = ++generation;
+            setPhase("rollback");
+            rollbackStatus.dataset.error = "false";
+            rollbackStatus.textContent = enable ? "전환 사본 만드는 중" : "전환 준비 취소 중";
+            try {
+                const result = await request(enable ? "prepareRollback" : "cancelRollback");
+                if (!current(id)) return;
+                if (result.status !== (enable ? "prepared" : "cancelled")) throw new Error();
+                rollbackStatus.dataset.prepared = String(enable);
+                rollbackStatus.textContent = enable
+                    ? "전환 준비 완료. 지금 1.5.2 불러오기 가능. 현재 버전에서 기록 변경 또는 재시작 시 준비 취소."
+                    : "전환 준비 취소 완료. 현재 버전의 기록 유지.";
+            } catch (error) {
+                if (!current(id)) return;
+                rollbackStatus.dataset.error = "true";
+                rollbackStatus.textContent = error.confirmedFailure
+                    ? error.message
+                    : "전환 상태 확인 실패. 다시 시도 필요.";
+            } finally {
+                if (current(id)) setPhase("idle");
+            }
+        }
+
+        prepareRollback.addEventListener("click", () => switchRollback(true));
+        cancelRollback.addEventListener("click", () => switchRollback(false));
+        const { watchHistoryStorage, startStorageChangeListener } = globalThis.CheeseSpanner.utils;
+        startStorageChangeListener((changes) => {
+            if (rollbackStatus.dataset.prepared !== "true" || !watchHistoryStorage.changed(changes)) return;
+            if (watchHistoryStorage.signal(changes)?.rollbackBase) return;
+            rollbackStatus.dataset.prepared = "false";
+            rollbackStatus.textContent = "전환 준비 해제됨. 1.5.2로 되돌리기 전 다시 준비 필요.";
+        }, "local");
 
         function readFile(file) {
             if (typeof file.text === "function")

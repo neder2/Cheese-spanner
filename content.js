@@ -21,6 +21,7 @@
 (() => {
     const root = (window.CheeseSpanner = window.CheeseSpanner || {});
     const existingUtils = root.utils || {};
+    const channelVideoPages = existingUtils.createChannelVideoPages?.();
     const PAGE_ROUTE_CHANGE_EVENT = "cheese-spanner:routechange";
     const FEATURE_ROUTE_CHANGE_EVENT = "cheese-spanner:routechange:detected";
     const EXTENSION_PREVIEW_VIDEO_SELECTOR =
@@ -413,6 +414,7 @@
         const href = location.href;
         if (href === routeDetectionLastHref) return false;
         routeDetectionLastHref = href;
+        channelVideoPages?.clear();
         window.dispatchEvent(
             new CustomEvent(FEATURE_ROUTE_CHANGE_EVENT, {
                 detail: { href, source },
@@ -446,6 +448,7 @@
         window.addEventListener(PAGE_ROUTE_CHANGE_EVENT, onPageRouteChange, true);
         window.addEventListener("popstate", onPageRouteChange, true);
         window.addEventListener("hashchange", onPageRouteChange, true);
+        if (channelVideoPages) window.addEventListener("pagehide", channelVideoPages.clear, true);
         window.addEventListener("pageshow", onRoutePageshow, true);
         document.addEventListener("click", onRouteClick, true);
     }
@@ -456,6 +459,10 @@
         window.removeEventListener(PAGE_ROUTE_CHANGE_EVENT, onPageRouteChange, true);
         window.removeEventListener("popstate", onPageRouteChange, true);
         window.removeEventListener("hashchange", onPageRouteChange, true);
+        if (channelVideoPages) {
+            window.removeEventListener("pagehide", channelVideoPages.clear, true);
+            channelVideoPages.clear();
+        }
         window.removeEventListener("pageshow", onRoutePageshow, true);
         document.removeEventListener("click", onRouteClick, true);
     }
@@ -728,12 +735,21 @@
     }
 
     function bindFeatureOptions(applyOptions) {
-        CheeseSpannerSettings.getOptions(applyOptions);
-        return CheeseSpannerSettings.addOptionsChangeListener(applyOptions);
+        // 최초 읽기 대기열에 남은 콜백도 구독 해제 뒤에는 실행하지 않는다.
+        let active = true;
+        const deliver = (options) => (active ? applyOptions(options) : undefined);
+        CheeseSpannerSettings.getOptions(deliver);
+        const unsubscribe = CheeseSpannerSettings.addOptionsChangeListener(deliver);
+        return () => {
+            if (!active) return;
+            active = false;
+            unsubscribe?.();
+        };
     }
 
     root.utils = {
         ...(root.utils || {}),
+        channelVideoPages,
         onReady,
         hasNativeHideMutation,
         loadPackagedHls,

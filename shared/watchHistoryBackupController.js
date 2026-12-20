@@ -16,6 +16,7 @@
             "기존 기록 이전 중단으로 백업 불가. 기존 원본 보존 중. 확장 프로그램 삭제·데이터 초기화 주의.",
         STORAGE_READ_FAILED: "기존 시청 기록 읽기 실패. 잠시 후 다시 시도 필요.",
         STORAGE_WRITE_FAILED: "시청 기록 저장 실패. 기존 기록 유지. 저장 공간 확인.",
+        ROLLBACK_FAILED: "1.5.2 전환 처리 실패. 현재 기록 유지. 저장 공간과 세션당 시청 구간 한도(200개) 확인 필요.",
     };
 
     function fail(code) {
@@ -58,14 +59,14 @@
             typeof value !== "object" ||
             Array.isArray(value) ||
             value.version !== 1 ||
-            !["export", "preview", "import"].includes(value.action)
+            !["export", "preview", "import", "prepareRollback", "cancelRollback"].includes(value.action)
         )
             fail("INVALID_REQUEST");
         const allowed = [
             "type",
             "version",
             "action",
-            ...(value.action === "export" ? [] : ["backup"]),
+            ...(["preview", "import"].includes(value.action) ? ["backup"] : []),
             ...(value.action === "import" ? ["confirmationToken"] : []),
         ];
         if (Object.keys(value).some((key) => !allowed.includes(key))) fail("INVALID_REQUEST");
@@ -88,6 +89,8 @@
         readHistory,
         writeHistory,
         prepareHistory,
+        prepareRollback,
+        cancelRollback,
         now = Date.now,
         maxStorageBytes,
         extendedRangeBudget,
@@ -149,6 +152,15 @@
             return { status, confirmationToken, summary: outcome.summary, items: outcome.items };
         }
         async function execute(message, page) {
+            if (message.action === "prepareRollback" || message.action === "cancelRollback") {
+                const prepare = message.action === "prepareRollback";
+                try {
+                    await (prepare ? prepareRollback : cancelRollback)();
+                    return { status: prepare ? "prepared" : "cancelled" };
+                } catch (error) {
+                    fail(error?.code === "MIGRATION_BLOCKED" ? error.code : "ROLLBACK_FAILED");
+                }
+            }
             let history;
             try {
                 history = await readHistory();

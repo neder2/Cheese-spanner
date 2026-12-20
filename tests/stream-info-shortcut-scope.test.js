@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
@@ -104,7 +105,7 @@ async function openVodPage(t, sync) {
 
     for (const file of [
         ["shared", "settings.js"],
-        ["shared", "data.js"],
+        ...dataScripts.map((file) => file.split("/")),
         ["content.js"],
         ["shared", "uiTheme.js"],
         ["shared", "vodTimeline.js"],

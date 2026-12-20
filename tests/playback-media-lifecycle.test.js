@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -118,7 +119,7 @@ function evalRepoScript(dom, ...parts) {
 }
 
 function evalContentScripts(dom) {
-    evalRepoScript(dom, "shared", "data.js");
+    for (const file of dataScripts) evalRepoScript(dom, ...file.split("/"));
     evalRepoScript(dom, "content.js");
     evalRepoScript(dom, "shared", "vodTimeline.js");
 }
@@ -249,8 +250,9 @@ async function createCompressorPage(
             this.value = value;
         }
     }
-    dom.window.AudioContext = class {
+    dom.window.AudioContext = class extends dom.window.EventTarget {
         constructor() {
+            super();
             this.currentTime = 0;
             this.state = "running";
             this.destination = new AudioNode("destination");
@@ -263,6 +265,9 @@ async function createCompressorPage(
             const node = new AudioNode("compressor");
             for (const name of ["attack", "knee", "ratio", "release", "threshold"]) node[name] = new AudioParam();
             return (this.compressor = node);
+        }
+        createWaveShaper() {
+            return (this.guard = new AudioNode("guard"));
         }
         createGain() {
             const node = new AudioNode("gain");
@@ -1548,6 +1553,250 @@ test("compressor volume dimensions follow native fullscreen sizing and remounts"
     await waitForCondition(() => control.style.getPropertyValue("--bcac-thumb-size") === "12px");
     replacement.remove();
     await waitForCondition(() => control.style.getPropertyValue("--bcac-thumb-size") === "");
+});
+
+function wheelOverVolume(page, deltaY = -100, options = {}) {
+    const event = new page.dom.window.WheelEvent("wheel", { bubbles: true, cancelable: true, deltaY, ...options });
+    return dispatchTrusted(page.document.getElementById("mute"), event);
+}
+
+test("native wheel crosses 100% only by opt-in, limits peaks and returns to the native range in the same steps", async (t) => {
+    const chrome = createFakeChrome({ sync: { volumeWheelStep: 25 } });
+    const page = await createCompressorPage(t, chrome, { waitForControl: false, nativeVolume: 0.75 });
+    await waitForAsyncCallbacks();
+    const { video, contexts, document, dom } = page;
+    wheelOverVolume(page);
+    wheelOverVolume(page);
+    assert.equal(video.volume, 1);
+    assert.equal(contexts.length, 0);
+    dispatchStorageChange(chrome, { volumeWheelBoostEnabled: { newValue: true } }, "sync");
+    video.volume = 0.7;
+    wheelOverVolume(page);
+    assert.equal(video.volume, 0.95);
+    assert.equal(contexts.length, 0);
+    assert.equal(wheelOverVolume(page, -100, { ctrlKey: true }).defaultPrevented, false);
+    document.querySelector(".pzp-pc").classList.add("pzp-pc--adbreak");
+    assert.equal(wheelOverVolume(page).defaultPrevented, false);
+    document.querySelector(".pzp-pc").classList.remove("pzp-pc--adbreak");
+    document.getElementById("mute").dispatchEvent(new dom.window.WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
+    assert.equal(contexts.length, 0, "synthetic wheel events cannot start amplification");
+    video.volume = 0.95;
+    assert.equal(wheelOverVolume(page).defaultPrevented, true);
+    assert.equal(video.volume, 1);
+    const level = () => dom.window.CheeseSpanner.mainAudioOutput.wheelVolume(video);
+    assert.equal(level(), 1.2);
+    const ctx = contexts[0];
+    const source = ctx.source;
+    assert.equal(ctx.compressor.ratio.value, 20);
+    assert.equal(ctx.compressor.attack.value, 0);
+    const inputScale = 10 ** ((-2 * (1 - 1 / 20) * 0.6) / 20);
+    assert.equal(ctx.gain.gain.value, 1.2 * inputScale);
+    assert.deepEqual([...ctx.compressor.outputs], ["guard"]);
+    assert.ok(Math.max(...ctx.guard.curve.map(Math.abs)) < 1);
+    assert.equal(ctx.guard.curve[(ctx.guard.curve.length - 1) * 0.75], 0.5);
+    assert.equal(page.button(), null);
+    assert.equal(chrome.testState.compressorWorker, undefined);
+    wheelOverVolume(page, 100);
+    assert.equal(video.volume, 0.95);
+    assert.equal(level(), 0.95);
+    for (let i = 0; i < 8; ++i) wheelOverVolume(page);
+    await waitForAsyncCallbacks();
+    assert.equal(level(), 2);
+    assert.equal(ctx.gain.gain.value, 2 * inputScale);
+    assert.equal(video.volume, 1);
+    for (let i = 0; i < 4; ++i) wheelOverVolume(page, 100);
+    assert.equal(level(), 1);
+    assert.equal(ctx.source, source);
+    assert.deepEqual([...source.outputs], ["gain"]);
+    assert.equal(ctx.gain.gain.value, 1);
+    assert.deepEqual([...ctx.gain.outputs], ["destination"]);
+    assert.equal(ctx.guard.outputs.size, 0);
+    assert.equal(contexts.length, 1);
+    wheelOverVolume(page, 100);
+    assert.equal(video.volume, 0.75);
+});
+
+test("wheel boost clears on native edits, option changes, live source replacement and playback navigation", async (t) => {
+    const chrome = createFakeChrome({ sync: { volumeWheelBoostEnabled: true } });
+    const page = await createCompressorPage(t, chrome, { waitForControl: false, initialPath: "/live/channel" });
+    await waitForAsyncCallbacks();
+    const { dom, video, contexts } = page;
+    const level = () => dom.window.CheeseSpanner.mainAudioOutput.wheelVolume(video);
+    for (const key of ["volumeWheelEnabled", "volumeWheelBoostEnabled"]) {
+        wheelOverVolume(page);
+        assert.equal(level(), 1.05);
+        dispatchStorageChange(chrome, { [key]: { newValue: false } }, "sync");
+        assert.equal(level(), 1);
+        assert.equal(contexts[0].gain.gain.value, 1);
+        dispatchStorageChange(chrome, { [key]: { newValue: true } }, "sync");
+        assert.equal(level(), 1);
+    }
+    wheelOverVolume(page);
+    video.volume = 0.4;
+    video.dispatchEvent(new dom.window.Event("volumechange"));
+    await waitForAsyncCallbacks();
+    assert.equal(level(), 0.4);
+    assert.equal(video.volume, 0.4);
+    video.volume = 1;
+    wheelOverVolume(page);
+    video.dispatchEvent(new dom.window.Event("emptied"));
+    assert.equal(level(), 1);
+    wheelOverVolume(page);
+    dom.window.history.pushState({}, "", "/video/2");
+    dom.window.dispatchEvent(new dom.window.Event("cheese-spanner:routechange"));
+    assert.equal(level(), 1);
+    assert.equal(contexts[0].gain.gain.value, 1);
+    assert.equal(chrome.testState.compressorWorker, undefined);
+});
+
+test("an entry source reload on the same VOD preserves wheel steps, but a different VOD or ad clears them", async (t) => {
+    const chrome = createFakeChrome({ sync: { volumeWheelBoostEnabled: true, volumeWheelStep: 25 } });
+    const page = await createCompressorPage(t, chrome, {
+        waitForControl: false,
+        initialPath: "/video/1",
+        nativeVolume: 0.3,
+    });
+    await waitForAsyncCallbacks();
+    const { dom, video, contexts } = page;
+    const level = () => dom.window.CheeseSpanner.mainAudioOutput.wheelVolume(video);
+    for (let i = 0; i < 4; i++) wheelOverVolume(page);
+    assert.equal(level(), 1.3);
+    const source = contexts[0].source;
+    for (const name of ["emptied", "loadstart", "waiting", "playing"]) video.dispatchEvent(new dom.window.Event(name));
+    assert.equal(level(), 1.3);
+    for (let i = 0; i < 3; i++) wheelOverVolume(page);
+    assert.equal(level(), 2);
+    assert.equal(contexts[0].source, source);
+    dom.window.history.pushState({}, "", "/video/2");
+    video.dispatchEvent(new dom.window.Event("emptied"));
+    assert.equal(level(), 1);
+    dom.window.dispatchEvent(new dom.window.Event("cheese-spanner:routechange"));
+    wheelOverVolume(page);
+    assert.equal(level(), 1.25);
+    video.closest(".pzp-pc").classList.add("pzp-pc--adbreak");
+    video.dispatchEvent(new dom.window.Event("loadstart"));
+    assert.equal(level(), 1);
+});
+
+test("the native tooltip follows boost without a volumechange and resets when the player is replaced", async (t) => {
+    const chrome = createFakeChrome({ sync: { volumeWheelBoostEnabled: true, volumeWheelStep: 50 } });
+    const page = await createCompressorPage(t, chrome, { waitForControl: false });
+    await waitForAsyncCallbacks();
+    const { dom, document, contexts, video } = page;
+    const slider = document.createElement("div");
+    slider.className = "pzp-pc__volume-slider";
+    slider.getBoundingClientRect = document.getElementById("volume").getBoundingClientRect;
+    document.getElementById("volume").append(slider);
+    slider.dispatchEvent(new dom.window.MouseEvent("mouseover", { bubbles: true, clientY: 340 }));
+    const text = () => document.getElementById("cheese-spanner-volume-tooltip")?.textContent;
+    assert.equal(text(), "100%");
+    wheelOverVolume(page);
+    assert.equal(text(), "150%");
+    wheelOverVolume(page);
+    assert.equal(text(), "200%");
+    const originalSource = contexts[0].source;
+    const originalGain = contexts[0].gain;
+    video.muted = true;
+    wheelOverVolume(page);
+    assert.equal(video.muted, false);
+    assert.equal(video.volume, 0.5);
+    assert.equal(originalGain.gain.value, 1);
+    wheelOverVolume(page);
+    wheelOverVolume(page);
+    assert.equal(text(), "150%");
+    const replacement = document.createElement("video");
+    makeVisibleVideo(replacement);
+    video.replaceWith(replacement);
+    await waitForCondition(() => originalGain.gain.value === 1 && !text());
+    assert.equal(dom.window.CheeseSpanner.mainAudioOutput.wheelVolume(replacement), 1);
+    wheelOverVolume(page);
+    assert.notEqual(contexts[0].source, originalSource);
+    assert.equal(dom.window.CheeseSpanner.mainAudioOutput.wheelVolume(replacement), 1.5);
+    assert.equal(originalGain.gain.value, 1);
+});
+
+test("wheel boost leaves native playback alone when blocked, suspended or superseded by an ad", async (t) => {
+    const chrome = createFakeChrome({ sync: { volumeWheelBoostEnabled: true } });
+    const page = await createCompressorPage(t, chrome, { waitForControl: false });
+    await waitForAsyncCallbacks();
+    const { dom, document, video, contexts } = page;
+    const level = () => dom.window.CheeseSpanner.mainAudioOutput.wheelVolume(video);
+    const external = document.createElement("div");
+    external.className = "knife-comp";
+    document.body.append(external);
+    wheelOverVolume(page);
+    external.remove();
+    Object.defineProperty(video, "currentSrc", { configurable: true, value: "https://example.org/movie.mp4" });
+    wheelOverVolume(page);
+    delete video.currentSrc;
+    assert.equal(contexts.length, 0);
+    dom.window.AudioContext = class extends dom.window.AudioContext {
+        state = "suspended";
+        resume() {}
+    };
+    wheelOverVolume(page);
+    const ctx = contexts[0];
+    assert.equal(ctx.source, undefined);
+    assert.equal(level(), 1);
+    dispatchStorageChange(chrome, { volumeWheelBoostEnabled: { newValue: false } }, "sync");
+    ctx.state = "running";
+    ctx.dispatchEvent(new dom.window.Event("statechange"));
+    assert.equal(ctx.source, undefined, "late audio readiness cannot revive the disabled setting");
+    dispatchStorageChange(chrome, { volumeWheelBoostEnabled: { newValue: true } }, "sync");
+    const original = ctx.createWaveShaper;
+    ctx.createWaveShaper = () => {
+        throw new Error("unavailable");
+    };
+    wheelOverVolume(page);
+    assert.equal(ctx.source, undefined);
+    assert.equal(level(), 1);
+    ctx.createWaveShaper = original;
+    ctx.state = "suspended";
+    wheelOverVolume(page);
+    wheelOverVolume(page);
+    assert.equal(level(), 1);
+    ctx.state = "running";
+    ctx.dispatchEvent(new dom.window.Event("statechange"));
+    assert.equal(level(), 1.05);
+    const previous = ctx.gain.gain.value;
+    ctx.state = "suspended";
+    wheelOverVolume(page);
+    ctx.state = "running";
+    ctx.dispatchEvent(new dom.window.Event("statechange"));
+    assert.ok(ctx.gain.gain.value > previous);
+    assert.equal(level(), 1.1);
+    document.querySelector(".pzp-pc").classList.add("pzp-pc--adbreak");
+    await waitForCondition(() => level() === 1);
+    assert.equal(wheelOverVolume(page).defaultPrevented, false);
+    assert.equal(ctx.gain.gain.value, 1);
+});
+
+test("the compressor and wheel boost share one source without stacking gains or changing compressor preference", async (t) => {
+    const chrome = createFakeChrome({ sync: { volumeWheelBoostEnabled: true, audioCompressorEnabled: true } });
+    const page = await createCompressorPage(t, chrome, { responseState: { active: false, volume: 0.6 } });
+    const { dom, video, contexts } = page;
+    const level = () => dom.window.CheeseSpanner.mainAudioOutput.wheelVolume(video);
+    dispatchStorageChange(chrome, { audioCompressorEnabled: { newValue: false } }, "sync");
+    assert.equal(page.button(), null, "hiding the unused compressor must work while wheel boost stays enabled");
+    assert.equal(contexts.length, 0);
+    wheelOverVolume(page);
+    assert.equal(level(), 1.05);
+    const source = contexts[0].source;
+    dispatchStorageChange(chrome, { audioCompressorEnabled: { newValue: true } }, "sync");
+    assert.equal(level(), 1.05);
+    clickCompressor(page.button());
+    assert.equal(level(), 1);
+    assert.equal(contexts[0].gain.gain.value, 0.6);
+    wheelOverVolume(page);
+    assert.equal(level(), 1);
+    assert.equal(contexts[0].gain.gain.value, 0.6);
+    clickCompressor(page.button());
+    assert.equal(level(), 1);
+    wheelOverVolume(page);
+    assert.equal(level(), 1.05);
+    assert.equal(contexts[0].source, source);
+    assert.equal(contexts.length, 1);
+    assert.equal(page.document.getElementById("cheese-spanner-audio-compressor-volume").value, "60");
 });
 
 test("audio compressor has a separate output slider and wheel without changing playback volume", async (t) => {

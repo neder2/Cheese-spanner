@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -25,7 +26,7 @@ function createParser(t, { badge = "", mark = "", body = "안내", extra = "" } 
         }
     );
     t.after(() => dom.window.close());
-    for (const filename of ["shared/settings.js", "shared/data.js", "content.js", "features/chatTools/parser.js"])
+    for (const filename of ["shared/settings.js", ...dataScripts, "content.js", "features/chatTools/parser.js"])
         dom.window.eval(fs.readFileSync(path.join(repoRoot, filename), "utf8"));
     const row = dom.window.document.querySelector("._item_future_7");
     return {

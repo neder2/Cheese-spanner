@@ -629,7 +629,10 @@
             })
             .filter(hasContent);
         const targets = new Set(records.map((row) => row.id));
-        const recordAliases = aliases.filter((row) => targets.has(row.targetRecordId));
+        // 삭제와 동시에 연결이 완료된 실제 별칭도 있다. 시각만으로 삭제 방지용 주소를 추정하지 않는다.
+        const recordAliases = aliases.filter(
+            (row) => targets.has(row.targetRecordId) && rawAliases[row.sourceRecordId]?.deletionOnly !== true
+        );
         return validateBackup(
             {
                 kind: KIND,

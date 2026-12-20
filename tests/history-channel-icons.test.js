@@ -5,7 +5,6 @@ const {
     createFakeChrome,
     evalRepoScript,
     dispatch,
-    readRepoFile,
     waitForCondition,
 } = require("./helpers/extension-page-fixture.js");
 
@@ -182,7 +181,10 @@ test("a verified channel profile becomes a round decorative icon wherever its ch
     assert.deepEqual(h.writes, [], "profile results are never written to extension storage");
     assert.deepEqual(h.chrome.testState.local, h.initialLocal);
     assert.equal(h.chrome.testState.runtimeMessages.length, 0);
-    assert.doesNotMatch(readRepoFile("history.js"), /\b(?:localStorage|sessionStorage|indexedDB|caches)\b/);
+    assert.doesNotMatch(
+        require("./helpers/history-scripts.js").historyPageSource(),
+        /\b(?:localStorage|sessionStorage|indexedDB|caches)\b/
+    );
 });
 
 test("failed, invalid, mismatched, missing and broken profiles leave no icon, slot or error and are not retried", async (t) => {

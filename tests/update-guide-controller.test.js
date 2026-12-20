@@ -80,7 +80,12 @@ function harness(initial = {}, initialVersion = "1.4.1", additionalGuideVersions
         },
     };
     const context = vm.createContext({ chrome, URL, Date: ClockDate, crypto: webcrypto });
-    for (const file of ["shared/settings.js", "shared/updateGuide.js", "shared/updateGuideController.js"])
+    for (const file of [
+        "shared/settings.js",
+        "shared/legacyIdentifiers.js",
+        "shared/updateGuide.js",
+        "shared/updateGuideController.js",
+    ])
         vm.runInContext(fs.readFileSync(path.join(ROOT, file), "utf8"), context, { filename: file });
     const catalog = {
         ...context.CheeseSpannerUpdateGuide,

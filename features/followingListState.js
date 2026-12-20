@@ -4,7 +4,7 @@
  * 마지막 사용자 선택은 chrome.storage.local에 저장하며 열린 다른 탭에는 즉시 전파하지 않는다.
  */
 (() => {
-    const STORAGE_KEY = "betterchzzk:following-list-state";
+    const STORAGE_KEY = globalThis.CheeseSpannerLegacyIdentifiers.local.followingList;
     const SECTION_SELECTOR = '#sidebar nav[aria-label="팔로우"]';
     const CONTROL_LABELS = {
         section: new Set(["펼쳐짐, 접기", "접힘, 펼치기"]),

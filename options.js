@@ -16,7 +16,7 @@
  * 켜고 끔). followingPreviewTooltipEnabled를 켤 때만 optional_host_permissions로 선언된
  * PREVIEW_HOST_PERMISSION(https://*.pstatic.net/*)을 chrome.permissions.request로 요청한다.
  * 녹화 저장 폴더(videoRecorderFolder)를 새로 정해 저장할 때와 녹화 묶음의 권한 버튼에서만 선택 권한 downloads를 요청한다.
- * 마지막으로 본 탭 인덱스는 window.localStorage 키 "betterChzzkOptionsLastTab"에 저장한다.
+ * 마지막 탭은 window.localStorage에 ID로 저장하고, 이전 버전의 탭 순번은 복원할 때만 읽는다.
  * 옵션 묶음의 펼침/접힘 선택은 chrome.storage.local에 묶음 ID별로 자동 저장한다.
  */
 if (globalThis.chrome?.extension?.getViews?.({ type: "popup" }).includes(window)) {
@@ -1156,11 +1156,30 @@ const tabBar = document.querySelector(".tab-bar");
 const categoryPicker = document.getElementById("categoryPicker");
 const pickerWrap = categoryPicker.parentElement;
 const filterTools = form.querySelector(".filter-tools");
-const LAST_TAB_STORAGE_KEY = "betterChzzkOptionsLastTabId";
-const LEGACY_LAST_TAB_STORAGE_KEY = "betterChzzkOptionsLastTab";
+const LAST_TAB_STORAGE_KEY = globalThis.CheeseSpannerLegacyIdentifiers.options.lastTabId;
+const LEGACY_LAST_TAB_STORAGE_KEY = globalThis.CheeseSpannerLegacyIdentifiers.options.lastTabIndex;
 const LEGACY_TAB_IDS = ["player", "history", "chat", "appearance", "broadcast-time", "vod", "explore", "live-start"];
 const reducedTabMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)");
 let tabScrollTarget = null;
+
+// 브라우저의 Tab 자동 스크롤이 끝난 뒤에도 고정 막대 밑에 남은 초점만 보정한다.
+// 검색 바로가기와 포인터 조작은 각자의 이동 방식을 유지한다.
+document.addEventListener("keydown", (event) => {
+    if (event.key !== "Tab" || event.altKey || event.ctrlKey || event.metaKey) return;
+    requestAnimationFrame(() => {
+        const field = document.activeElement;
+        if (event.defaultPrevented || !field?.closest(".settings-card")) return;
+        const rect = field.getBoundingClientRect();
+        if (!rect.height) return;
+        const top = form.querySelector(".settings-toolbar").getBoundingClientRect().bottom + 8;
+        const bottom = saveButton.closest(".save-row").getBoundingClientRect().top - 8;
+        if (bottom <= top) return;
+        let delta = 0;
+        if (rect.top < top) delta = rect.top - top;
+        else if (rect.bottom > bottom) delta = Math.min(rect.bottom - bottom, rect.top - top);
+        if (delta) window.scrollBy({ top: delta, behavior: "instant" });
+    });
+});
 
 function tabScrollBehavior(animate = true) {
     return animate && !reducedTabMotion?.matches ? "smooth" : "instant";
@@ -1352,7 +1371,7 @@ const searchStatusEl = document.getElementById("searchStatus");
 const optionGroups = Array.from(form.querySelectorAll(".option-group"));
 let searchOpenSnapshot = null;
 const groupStateStorage = globalThis.chrome?.storage?.local;
-const groupStorageKey = (id) => `betterChzzkOptionsGroupOpen:${id}`;
+const groupStorageKey = (id) => `${globalThis.CheeseSpannerLegacyIdentifiers.local.groupOpenPrefix}${id}`;
 const legacyGroupSources = {
     "player-view": ["player-live-display", "player-multiview", "player-zoom"],
     "appearance-page": ["header-buttons", "explore-sidebar"],

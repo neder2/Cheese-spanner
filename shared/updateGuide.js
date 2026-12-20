@@ -127,10 +127,17 @@
             summary: "간단한 UI 수정",
             cards: Object.freeze([]),
         }),
+        "1.5.5": Object.freeze({
+            version: "1.5.5",
+            title: "업데이트 안내",
+            summary:
+                "볼륨 최대치 조절(기본 꺼짐 · 설정 → 소리 → 볼륨), 시청 기록 삭제 오류 수정, 월간 방송 시간 집계 개선",
+            cards: Object.freeze([]),
+        }),
     });
     globalThis.CheeseSpannerUpdateGuide = Object.freeze({
         MESSAGE_TYPE: "cheese-spanner:update-guide",
-        STORAGE_KEY: "betterchzzk:update-guide-state",
+        STORAGE_KEY: globalThis.CheeseSpannerLegacyIdentifiers.local.updateGuide,
         OPTION_KEY: "updateGuideEnabled",
         FIRST_VERSION: "1.4.1",
         PROTOCOL: 1,

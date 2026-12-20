@@ -62,7 +62,7 @@
     const PAGE_READY_EVENT = "cheese-spanner:chat-timestamp-page-ready";
     const LIST_LAYOUT_READY_EVENT = "cheese-spanner:chat-list-layout-page-ready";
 
-    const MODERATOR_CACHE_STORAGE_KEY = "betterChzzkChatToolsModeratorCache";
+    const MODERATOR_CACHE_STORAGE_KEY = globalThis.CheeseSpannerLegacyIdentifiers.retired.moderatorCache;
 
     const CHAT_SYNC_THROTTLE_MS = 120;
     const BLIND_SOURCE_RECHECK_MS = 300;
@@ -334,22 +334,24 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     function recheckRoles() {
         roleRecheckTimer = 0;
         if (stopIfContextLost()) return;
-        const candidates = [...pendingRoleRows];
+        const candidates = new Map(pendingRoleRows);
         pendingRoleRows.clear();
         if (pageHidden || !needsImmediateChatRead() || !chatRoot?.isConnected) return;
         if (isLiveRoute() && getLiveChannelIdFromPath() !== routeChannelId) return;
-        for (const [row, check] of candidates) {
-            if (!chatRoot.contains(row) || row.querySelector(OPEN_PROFILE_SELECTOR)) continue;
+        const rootEl = chatRoot;
+        syncRowFilters(rootEl, [...candidates.keys()], (row) => {
+            if (!rootEl.contains(row) || row.querySelector(OPEN_PROFILE_SELECTOR)) return false;
+            const check = candidates.get(row);
             check.attempts += 1;
             const parsed = parseChatMessage(row, isLiveRoute() && isBlindRevealEnabled());
-            if (parsed.nativeIdentity !== check.id || parsed.nativeCoherent !== true) continue;
+            if (parsed.nativeIdentity !== check.id || parsed.nativeCoherent !== true) return false;
             readChatRow(row, parsed);
             queueRoleRecheck(row, parsed);
             pendingChatParses.set(row, parsed);
-            rememberPendingModeratorRow(row, parsed, chatRoot);
+            rememberPendingModeratorRow(row, parsed, rootEl);
             dirtyChatRows.add(row);
-            syncKeywordFilter(row, parsed);
-        }
+            return true;
+        });
         if (dirtyChatRows.size) scheduleSync();
     }
 
@@ -376,6 +378,37 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
             pendingModeratorRows.delete(pendingModeratorRows.keys().next().value);
     }
 
+    // 가상 목록이 여러 숨김 행을 재사용하면 한 행씩 표시를 풀고 복원할 때마다
+    // 다음 가시성 읽기가 레이아웃을 다시 계산한다. 같은 동기 처리 안에서만 묶어 판독한다.
+    function syncRowFilters(rootEl, rows, readRow) {
+        const pending = new Set();
+        if (isKeywordFilterEnabled()) {
+            for (const row of rows) {
+                if (!row.hasAttribute(KEYWORD_FILTERED_ATTR) || !rootEl.contains(row)) continue;
+                pending.add(row);
+                row.removeAttribute(KEYWORD_FILTERED_ATTR);
+            }
+        }
+        const current = () =>
+            !pageHidden && rootEl === chatRoot && rootEl.isConnected && routePath === location.pathname;
+        try {
+            const checked = rows.filter(readRow);
+            if (!current()) return;
+            for (const row of checked) {
+                if (!rootEl.contains(row)) continue;
+                const parsed = pendingChatParses.get(row);
+                if (parsed) syncKeywordFilter(row, parsed);
+                else row.removeAttribute(KEYWORD_FILTERED_ATTR);
+                pending.delete(row);
+            }
+        } finally {
+            // 역할 재확인 중 정체성이 달라져 보류한 행과 판독 오류가 난 행은 기존 표시를 지킨다.
+            if (pending.size && current() && isKeywordFilterEnabled()) {
+                for (const row of pending) if (rootEl.contains(row)) row.setAttribute(KEYWORD_FILTERED_ATTR, "1");
+            }
+        }
+    }
+
     function syncImmediateChatRows(rootEl = chatRoot, discovered = null) {
         if (!needsImmediateChatRead() || pageHidden || !isCurrentChatRoot(rootEl) || routePath !== location.pathname)
             return;
@@ -386,19 +419,18 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
             : expandDirtyChatRows(dirtyImmediateChatRows, rootEl, discovered) || findChatRows(rootEl);
         dirtyImmediateChatRows.clear();
         forceFullImmediateScan = false;
-        for (const row of rows) {
+        syncRowFilters(rootEl, rows, (row) => {
             if (row.querySelector(OPEN_PROFILE_SELECTOR)) {
                 pendingChatParses.delete(row);
                 pendingModeratorRows.delete(row);
-                row.removeAttribute(KEYWORD_FILTERED_ATTR);
-                continue;
+                return true;
             }
             const parsed = readChatRow(row);
             pendingChatParses.set(row, parsed);
             queueRoleRecheck(row, parsed);
             rememberPendingModeratorRow(row, parsed, rootEl);
-            syncKeywordFilter(row, parsed);
-        }
+            return true;
+        });
     }
 
     function collectDetachedModeratorCandidates(removedRoots) {

@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -248,7 +249,7 @@ function createFixture({
     window.CheeseSpannerSettings = {
         normalizeOptions: () => ({ ...options }),
     };
-    evalRepoScript(dom, "shared", "data.js");
+    for (const file of dataScripts) evalRepoScript(dom, ...file.split("/"));
     evalRepoScript(dom, "content.js");
     const fetchPage = window.CheeseSpanner.utils.fetchChzzkCommentPage;
     window.CheeseSpanner = {
@@ -2086,7 +2087,7 @@ test("VOD comment notices and replacement text use short phrases without polite 
         ["features", "vodComments", "nativeAdapter.js"],
         ["features", "vodComments", "model.js"],
         ["features", "vodCommentTabs.js"],
-        ["shared", "data.js"],
+        ...dataScripts.map((file) => file.split("/")),
     ]) {
         const source = fs.readFileSync(path.join(ROOT, ...parts), "utf8");
         for (const literal of politeCopyLiterals(source)) found.push(`${parts.join("/")}: ${literal}`);

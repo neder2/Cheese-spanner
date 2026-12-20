@@ -3,7 +3,7 @@
  *
  * 실행 컨텍스트: DOM·chrome 비의존. isolated 콘텐츠(features/chatMultiview.js 앞), 옵션 페이지의 설정 파일
  *   검증, 워커 importScripts의 설정 저장 검증에서 함께 로드한다.
- * 저장 형식(local `betterchzzk:chat-multiview:v1`, 키 이름은 호환 식별자): 정확히
+ * 저장 형식(local 호환 키): 정확히
  *   {version:2, channels:[{channelId, channelName}], chatWidth, chatHeight, corner, x, y, input, scale}.
  *   channels는 최대 4개·중복 없음, channelId는 소문자 32자리 16진수, channelName은 앞뒤 공백이 없는
  *   0~100 code point 문자열이다. chatWidth 240~1600·chatHeight 180~2160은 채팅 한 칸의 CSS px 정수이고
@@ -19,7 +19,7 @@
  * 프레임 주소는 frameUrl만 만들며 검증한 채널 ID의 치지직 네이티브 채팅 경로 외에는 빈 문자열이다.
  */
 (() => {
-    const STORAGE_KEY = "betterchzzk:chat-multiview:v1";
+    const STORAGE_KEY = globalThis.CheeseSpannerLegacyIdentifiers.local.chatMultiview;
     const VERSION = 2;
     const MAX_CHANNELS = 4;
     const MAX_NAME_LENGTH = 100;

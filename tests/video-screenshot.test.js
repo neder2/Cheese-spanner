@@ -1,3 +1,4 @@
+const { dataScripts } = require("./helpers/data-scripts.js");
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const { JSDOM } = require("jsdom");
@@ -150,7 +151,7 @@ async function fixture(t, initial = {}, path = "/live/current") {
             },
         },
     });
-    for (const file of ["shared/settings.js", "shared/data.js", "content.js", "features/videoScreenshot.js"]) {
+    for (const file of ["shared/settings.js", ...dataScripts, "content.js", "features/videoScreenshot.js"]) {
         w.eval(readRepoFile(file));
     }
     t.after(() => {
