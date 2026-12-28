@@ -2201,6 +2201,7 @@ ${ORDER_RULES}
         document.querySelectorAll(`[${LEGACY_MANAGE_ATTR}]`).forEach((node) => node.remove());
         removeRouteListener = startPageChangeDetection(scheduleSync);
         observer = createMutationObserverSync({
+            feature: "팔로잉 폴더",
             target: getSidebar,
             options: {
                 childList: true,

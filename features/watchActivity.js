@@ -212,6 +212,7 @@
             userId = "";
             try {
                 const json = await fetchJson(USER_URL, {
+                    monitorFeature: "시청 활동",
                     credentials: "include",
                     signal: controller.signal,
                     timeoutMs: 8000,
@@ -291,6 +292,7 @@
                 for (const row of rows || []) classifyBaselineRow(row, previousUserId, readable);
             }
             observer = createMutationObserverSync({
+                feature: "시청 활동",
                 target: LOG_SELECTOR,
                 targetAttributeFilter: ["role", "id"],
                 options: {

@@ -584,6 +584,7 @@
         }
         if (!observer) {
             observer = createMutationObserverSync({
+                feature: "시청 안내",
                 options: {
                     attributes: true,
                     attributeOldValue: true,

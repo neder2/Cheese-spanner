@@ -629,6 +629,7 @@
         let channel = null;
         try {
             const json = await fetchJson("https://api.chzzk.naver.com/service/v1/channels/" + channelId, {
+                monitorFeature: "채팅 멀티뷰",
                 signal: request.signal,
                 timeoutMs: REQUEST_TIMEOUT_MS,
             });
@@ -658,6 +659,7 @@
         try {
             const params = new URLSearchParams({ keyword, offset: "0", size: "5", withFirstChannelContent: "false" });
             const response = await fetchJson("https://api.chzzk.naver.com/service/v1/search/channels?" + params, {
+                monitorFeature: "채팅 멀티뷰",
                 signal: request.signal,
                 timeoutMs: REQUEST_TIMEOUT_MS,
             });
@@ -796,6 +798,8 @@
     }
     function stopWatching(cell) {
         clearWait(cell);
+        cell.layout?.stop();
+        cell.layout = null;
         cell.unwatch?.();
         cell.unwatch = null;
         cell.verified = false;
@@ -833,6 +837,21 @@
         const base = FRAME_FIT + "\n" + rules.join(",\n") + "{display:none!important}";
         return [base, donations, nicknames, welcome].filter(Boolean).join("\n");
     }
+    function syncFrameLayout(cell, doc) {
+        if (cell.state !== "ready" || !root.chatTools?.watchFrameLayout) return;
+        if (cell.layout && cell.layout.doc !== doc) {
+            cell.layout.stop();
+            cell.layout = null;
+        }
+        if (!welcomeMessagesHidden && !donationMessagesHidden) {
+            cell.layout?.stop({ restore: true });
+            cell.layout = null;
+            return;
+        }
+        const target = panel;
+        cell.layout ??= root.chatTools.watchFrameLayout(cell.frame, doc, () => verifyCell(target, cell));
+        cell.layout.update({ welcome: welcomeMessagesHidden, donations: donationMessagesHidden });
+    }
     function syncFrameStyle(cell) {
         if (!cell.verified || !isChatLocation(frameLocation(cell.frame), cell)) return;
         try {
@@ -846,6 +865,7 @@
                 (doc.head || doc.documentElement).append(style);
             }
             if (style.textContent !== css) style.textContent = css;
+            syncFrameLayout(cell, doc);
         } catch (_) {
             /* 문서가 바뀌는 중이에요. 다음 load에서 다시 맞춰요. */
         }
@@ -1038,6 +1058,7 @@
             verifiedAttempt: 0,
             timer: 0,
             observer: null,
+            layout: null,
             unwatch: null,
         };
         back.addEventListener("click", (event) => {
@@ -1875,6 +1896,7 @@
         config = model.createDefaultConfig();
         queue = Promise.resolve();
         observer = createMutationObserverSync({
+            feature: "채팅 멀티뷰",
             target: () => document.getElementById("header"),
             options: { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "id"] },
             shouldSchedule,

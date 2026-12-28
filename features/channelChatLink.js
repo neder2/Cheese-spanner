@@ -96,6 +96,7 @@
         stopPage();
         if (!enabled || !getChannelId()) return;
         observer = createMutationObserverSync({
+            feature: "채널 채팅 링크",
             target: () => document.getElementById("layout-body"),
             options: { childList: true, subtree: true, attributes: true, attributeFilter: ["href", "class", "id"] },
             shouldSchedule,

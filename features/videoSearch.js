@@ -111,7 +111,7 @@
         commentProgressMatchCount = undefined;
         completedCommentSearchEntry = null;
     }
-    const scheduleThrottledMount = createThrottledDomSync(runScheduledMount, 160);
+    const scheduleThrottledMount = createThrottledDomSync(runScheduledMount, 160, "영상 검색");
 
     function isFeatureEnabled() {
         return featureOptions.videoSearchEnabled;
@@ -2107,6 +2107,7 @@
         themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme"] });
         let urlChanged = false;
         observer = createMutationObserverSync({
+            feature: "영상 검색",
             target: () => document.body || document.documentElement,
             options: { childList: true, subtree: true, attributeFilter: ["aria-selected"] },
             onMutations: (mutations) => {

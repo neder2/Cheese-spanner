@@ -181,6 +181,7 @@
         if (active) return;
         active = true;
         layoutObserver = createMutationObserverSync({
+            feature: "상단 배치",
             target: () => document.getElementById("header")?.parentElement,
             options: { childList: true },
             onObserved: bindLayout,

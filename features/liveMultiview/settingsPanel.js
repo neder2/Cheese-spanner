@@ -121,7 +121,7 @@
                 });
                 const response = await root.utils.fetchJson(
                     `https://api.chzzk.naver.com/service/v1/search/channels?${params}`,
-                    { signal: controller.signal }
+                    { monitorFeature: "라이브 멀티뷰", signal: controller.signal }
                 );
                 if (!current()) return;
                 if (response?.code !== 200 || !Array.isArray(response.content?.data))
@@ -164,7 +164,7 @@
                             try {
                                 const response = await root.utils.fetchJson(
                                     `https://api.chzzk.naver.com/service/v2/channels/${result.id}/live-detail`,
-                                    { signal: controller.signal }
+                                    { monitorFeature: "라이브 멀티뷰", signal: controller.signal }
                                 );
                                 if (!current()) return;
                                 const live = response?.content;
@@ -273,7 +273,7 @@
             try {
                 const response = await root.utils.fetchJson(
                     "https://api.chzzk.naver.com/service/v1/channels/following-lives?sortType=RECOMMEND",
-                    { signal: controller.signal }
+                    { monitorFeature: "라이브 멀티뷰", signal: controller.signal }
                 );
                 if (!current()) return;
                 if (response?.code === 401 || response?.code === 403) {
@@ -1004,12 +1004,25 @@
             renderPanel(null);
             (chatButton || launcher)?.focus({ preventScroll: true });
         }
+        function syncLayoutActions(toggle, equalize) {
+            text(toggle, state.freeLayoutEnabled ? "켜짐" : "꺼짐");
+            toggle.setAttribute("aria-checked", String(state.freeLayoutEnabled));
+            equalize.disabled = !equalLayout();
+            equalize.title = state.freeLayoutEnabled
+                ? "자유 배치 해제 시 분할 영역별 정렬 가능"
+                : equalize.disabled
+                  ? "같은 영역에 보조 방송 2개 이상일 때 사용 가능"
+                  : "메인 영역 유지, 보조 영역 방송들을 동일 크기로 정렬";
+        }
         function syncLayer() {
             if (!panel?.isConnected) return;
-            if (document.fullscreenElement && panelId) {
+            if (panelId && (document.fullscreenElement || host?.hasAttribute("data-bcmv-suspended"))) {
                 renderPanel(null);
                 return;
             }
+            const toggle = panel.querySelector(".bcmv-layout-toggle");
+            if (toggle && toggle.getAttribute("aria-checked") !== String(state.freeLayoutEnabled))
+                syncLayoutActions(toggle, panel.querySelector('[data-action="equalize-layout"]'));
             if (panelId && host?.hasAttribute("data-bcmv-viewport")) {
                 panel.setAttribute("popover", "manual");
                 panel.togglePopover(true);
@@ -1063,22 +1076,16 @@
             const help = el("p", "", "창 위치·크기 자유 조절(해제 시 분할 배치 복귀).");
             help.id = PANEL_ID + "-free-help";
             description.append(el("strong", "", "자유 배치"), help);
-            const toggle = button(state.freeLayoutEnabled ? "켜짐" : "꺼짐", "free-layout");
+            const toggle = button("", "free-layout");
             toggle.className = "bcmv-layout-toggle";
             toggle.setAttribute("role", "switch");
             toggle.setAttribute("aria-label", "자유 배치");
-            toggle.setAttribute("aria-checked", String(state.freeLayoutEnabled));
             toggle.setAttribute("aria-describedby", help.id);
             option.append(description, toggle);
             const actions = el("div", "bcmv-actions");
             const equalize = button("보조 방송 정렬", "equalize-layout");
             equalize.prepend(panelIcon("align"));
-            equalize.disabled = !equalLayout();
-            equalize.title = state.freeLayoutEnabled
-                ? "자유 배치 해제 시 분할 영역별 정렬 가능"
-                : equalize.disabled
-                  ? "같은 영역에 보조 방송 2개 이상일 때 사용 가능"
-                  : "메인 영역 유지, 보조 영역 방송들을 동일 크기로 정렬";
+            syncLayoutActions(toggle, equalize);
             const reset = button("기본 배치", "reset-layout");
             reset.prepend(panelIcon("layout"));
             actions.append(reset, equalize);

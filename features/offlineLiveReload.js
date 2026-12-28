@@ -134,7 +134,7 @@
         try {
             const json = await fetchJson(
                 `https://api.chzzk.naver.com/service/v3/channels/${state.channelId}/live-detail`,
-                { signal: controller.signal, timeoutMs: 10000, cache: "no-store" }
+                { monitorFeature: "방송 시작 감지", signal: controller.signal, timeoutMs: 10000, cache: "no-store" }
             );
             if (controller.signal.aborted || !isCurrent(state)) return;
             const content = json?.content;
@@ -265,6 +265,7 @@
         enabled = options.offlineLiveReloadEnabled;
         if (enabled && !observer) {
             observer = createMutationObserverSync({
+                feature: "방송 시작 감지",
                 target: () => document.getElementById("layout-body"),
                 options: { childList: true, subtree: true, characterData: true },
                 shouldSchedule: touchesPlayer,

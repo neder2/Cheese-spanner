@@ -5,7 +5,8 @@
  * 동작 위치: https://chzzk.naver.com/video/{videoNo} 다시보기 시청 페이지 (isolated content script).
  * 하는 일: video-detail API로 방송 시작 시각과 길이를 가져와 currentTime에 더해 실시각 시계를
  *   렌더링하고(#cheese-spanner-vod-broadcast-clock), 17시간 단위로 분할된 장시간 VOD의 세그먼트
- *   오프셋을 보정한다. 시청 기록 스토리지를 읽어 현재 다시보기와 같은 방송으로 추정되는
+ *   오프셋을 계산한다. 현재 채팅 목록에서 확인한 시작 시각은 시계와 구간 표시에만 적용한다.
+ *   시청 기록 스토리지를 읽어 현재 다시보기와 같은 방송으로 추정되는
  *   기록을 채널/liveId/방영 시간대/제목 유사도로 점수화해 매칭하고, 일치하면 방제 변경 이력을
  *   펼침 버튼(#cheese-spanner-vod-title-history-toggle)과 패널로 노출한다.
  * 의존: CheeseSpannerSettings.normalizeOptions, CheeseSpanner.vodTimeline, CheeseSpanner.utils (addTitleHistory, bindFeatureOptions,
@@ -30,6 +31,9 @@
  */
 (() => {
     const CLOCK_ID = "cheese-spanner-vod-broadcast-clock";
+    const CHAT_LIST = 'aside#vod-aside [role="log"] > [class*="_list_"]';
+    const CHAT_CLOCK_REQUEST = "cheese-spanner:vod-chat-clock-request";
+    const CHAT_CLOCK_RESULT = "data-bcbc-chat-clock";
     const BROADCAST_RANGE_ID = "cheese-spanner-vod-broadcast-range";
     const NATIVE_DATE_HIDDEN_ATTR = "data-cheese-spanner-vod-date-hidden";
     const STYLE_ID = "cheese-spanner-vod-broadcast-clock-style";
@@ -89,7 +93,7 @@
     const HISTORY_SAME_OPEN_TOLERANCE_MS = 20 * 60 * 1000;
     // Same rule shared/vodTimeline.js uses to confirm split segments of one broadcast: the record's own
     // live open time must match the replay's start, not merely be near it (a restart can follow within minutes).
-    const HISTORY_SAME_BROADCAST_OPEN_MS = 60 * 1000;
+    const SAME_BROADCAST_OPEN_MS = 60 * 1000;
     const METADATA_RETRY_DELAYS_MS = Object.freeze([5000, 30000, 120000]);
     const MAX_DETAIL_CACHE_ENTRIES = 100;
     const MAX_HISTORY_INFO_CACHE_ENTRIES = 100;
@@ -137,6 +141,8 @@
     let hiddenNativeDateEl = null;
     let currentVideoNo = "";
     let currentStartMs = NaN;
+    let chatStartMs = NaN;
+    let chatClockPending = false;
     let currentOriginalStartMs = NaN;
     let currentSegmentOffsetMs = 0;
     let currentLinkedVideoNos = [];
@@ -168,7 +174,7 @@
     let watchHistorySnapshotPromise = null;
     let watchHistorySnapshotGeneration = 0;
 
-    const scheduleSync = createThrottledDomSync(syncVodBroadcastClock, DOM_SYNC_THROTTLE_MS);
+    const scheduleSync = createThrottledDomSync(syncVodBroadcastClock, DOM_SYNC_THROTTLE_MS, "다시보기 시각");
 
     function isClockEnabled() {
         return featureOptions.vodBroadcastClockEnabled === true;
@@ -432,8 +438,7 @@
         const startMs = getStartMsFromDetail(detail);
         const entryOpenMs = parseChzzkDate(entry?.liveOpenDate)?.getTime();
         const hasEntryOpen = Number.isFinite(entryOpenMs) && Number.isFinite(startMs);
-        const sameOpen =
-            sameChannel && hasEntryOpen && Math.abs(entryOpenMs - startMs) <= HISTORY_SAME_BROADCAST_OPEN_MS;
+        const sameOpen = sameChannel && hasEntryOpen && Math.abs(entryOpenMs - startMs) <= SAME_BROADCAST_OPEN_MS;
 
         // An older split segment of this broadcast, confirmed through the replay's own segment links.
         const replayLinkedSegment = Boolean(entry.replayVideoNo && linkedVideoNos.includes(entry.replayVideoNo));
@@ -673,6 +678,9 @@
 }
 #${CLOCK_ID} .bcbc-time{
   min-width:0;
+}
+#${BROADCAST_RANGE_ID} .bcbc-correction{
+  margin-left:4px;
 }
 #${BROADCAST_RANGE_ID}{
   display:block;
@@ -1014,6 +1022,7 @@
         }
 
         const json = await fetchJson(`${VIDEO_DETAIL_API_BASE}/${encodeURIComponent(videoNo)}`, {
+            monitorFeature: "다시보기 시각",
             headers: { Accept: "application/json" },
             signal,
             timeoutMs: FETCH_TIMEOUT_MS,
@@ -1050,6 +1059,8 @@
         clearMetadataRetry();
         abortMetadataRequest();
         currentStartMs = NaN;
+        chatStartMs = NaN;
+        chatClockPending = false;
         currentOriginalStartMs = NaN;
         currentSegmentOffsetMs = 0;
         currentLinkedVideoNos = [];
@@ -1070,6 +1081,8 @@
         const token = ++metadataToken;
         historyInfoToken += 1;
         currentStartMs = NaN;
+        chatStartMs = NaN;
+        chatClockPending = false;
         currentOriginalStartMs = NaN;
         currentSegmentOffsetMs = 0;
         currentLinkedVideoNos = [];
@@ -1096,6 +1109,7 @@
                     currentLinkedVideoNos = Array.isArray(startInfo.linkedVideoNos) ? startInfo.linkedVideoNos : [];
                     currentStartSource = pickStartDateText(detail);
                     metadataState = "ready";
+                    chatClockPending = true;
                 } else {
                     currentStartMs = NaN;
                     currentOriginalStartMs = NaN;
@@ -1136,6 +1150,79 @@
         removeBroadcastRange();
         removeTitleHistoryExpander();
         loadMetadata(videoNo);
+    }
+
+    function canReadChatClock() {
+        return (
+            isClockEnabled() &&
+            metadataState === "ready" &&
+            !Number.isFinite(chatStartMs) &&
+            currentVideoDetail?.videoType === "REPLAY" &&
+            currentVideoDetail.videoChatEnabled !== false &&
+            pickString(currentVideoDetail.videoNo) === currentVideoNo
+        );
+    }
+
+    function syncChatClock() {
+        if (!chatClockPending || !canReadChatClock()) return;
+        chatClockPending = false;
+        const lists = document.querySelectorAll(CHAT_LIST);
+        if (lists.length !== 1) return;
+        const list = lists[0];
+        const videoNo = currentVideoNo;
+        const token = metadataToken;
+        const durationMs = getVideoDurationSeconds(currentVideoDetail) * 1000;
+        if (!Number.isFinite(durationMs) || list.childElementCount < 4) return;
+        list.removeAttribute(CHAT_CLOCK_RESULT);
+        try {
+            list.dispatchEvent(new Event(CHAT_CLOCK_REQUEST, { bubbles: true }));
+            const result = JSON.parse(list.getAttribute(CHAT_CLOCK_RESULT));
+            if (
+                !result ||
+                result.videoNo !== videoNo ||
+                metadataToken !== token ||
+                currentVideoNo !== videoNo ||
+                getVideoNoFromUrl() !== videoNo ||
+                !list.isConnected ||
+                !list.matches(CHAT_LIST) ||
+                !canReadChatClock()
+            )
+                return;
+            const { start, last } = result;
+            const published = Number(currentVideoDetail.publishDateAt);
+            if (
+                !Number.isSafeInteger(start) ||
+                !Number.isSafeInteger(last) ||
+                last <= 0 ||
+                last > durationMs ||
+                start < currentOriginalStartMs - SAME_BROADCAST_OPEN_MS ||
+                start + last > Date.now() ||
+                (published > 0 && start > published)
+            )
+                return;
+            chatStartMs = start;
+        } catch (_) {
+            // Retain the detail-based clock if no trustworthy sample is available.
+        } finally {
+            list.removeAttribute(CHAT_CLOCK_RESULT);
+        }
+    }
+
+    function displayStartMs() {
+        return Number.isFinite(chatStartMs) ? chatStartMs : currentStartMs;
+    }
+
+    function syncCorrectionLabel(element, corrected) {
+        const existing = element.querySelector(".bcbc-correction");
+        if (!corrected) {
+            existing?.remove();
+        } else if (!existing) {
+            const label = document.createElement("span");
+            label.className = "bcbc-correction";
+            label.textContent = "보정됨";
+            label.title = `채팅 시각 기준으로 보정됨\n보정 전 시작: ${formatFullKst(currentStartMs)}\n보정 후 시작: ${formatFullKst(chatStartMs)}`;
+            element.append(label);
+        }
     }
 
     function formatKstClock(ms, startMs) {
@@ -1327,7 +1414,6 @@
             range = document.createElement("div");
             range.id = BROADCAST_RANGE_ID;
             range.setAttribute("role", "group");
-            range.setAttribute("aria-label", "다시보기 시작·종료 시각(한국 시간, 영상 길이 기준)");
             const start = document.createElement("time");
             start.className = "bcbc-range-start";
             const end = document.createElement("time");
@@ -1345,23 +1431,27 @@
             : null;
 
         const duration = getVideoDurationSeconds(currentVideoDetail);
-        const endMs = currentStartMs + duration * 1000;
+        const startMs = displayStartMs();
+        const corrected = startMs !== currentStartMs;
+        syncCorrectionLabel(range, corrected);
+        setAttributeIfChanged(
+            range,
+            "aria-label",
+            "다시보기 시작·종료 시각(한국 시간, 영상 길이 기준)" + (corrected ? ", 채팅 시각 기준 보정됨" : "")
+        );
+        const endMs = startMs + duration * 1000;
         // "10.25(일) 17:56 ~ 23:08", or "10.26(월) 17:59 ~ 10.27(화) 00:02" when the end falls on another day.
         const endValid = Number.isFinite(endMs) && Number.isFinite(new Date(endMs).getTime());
         for (const [kind, ms, text] of [
-            [
-                "start",
-                currentStartMs,
-                `${formatRangeDate(currentStartMs, Date.now())} ${formatRangeClock(currentStartMs)}`,
-            ],
+            ["start", startMs, `${formatRangeDate(startMs, Date.now())} ${formatRangeClock(startMs)}`],
             [
                 "end",
                 endMs,
                 !endValid
                     ? "확인 불가"
-                    : sameKstDate(currentStartMs, endMs)
+                    : sameKstDate(startMs, endMs)
                       ? formatRangeClock(endMs)
-                      : `${formatRangeDate(endMs, currentStartMs)} ${formatRangeClock(endMs)}`,
+                      : `${formatRangeDate(endMs, startMs)} ${formatRangeClock(endMs)}`,
             ],
         ]) {
             const time = range.querySelector(`.bcbc-range-${kind}`);
@@ -1613,11 +1703,12 @@
         if (!Number.isFinite(currentStartMs)) return NaN;
         const currentTime = Number(video?.currentTime);
         if (!Number.isFinite(currentTime) || currentTime < 0) return NaN;
-        return currentStartMs + Math.floor(currentTime) * 1000;
+        return displayStartMs() + Math.floor(currentTime * 1000);
     }
 
     function updateClockText(clock, video) {
         const broadcastMs = getBroadcastTimeMs(video);
+        const startMs = displayStartMs();
         if (!Number.isFinite(broadcastMs)) {
             const text = "--:--:--";
             if (!clockTextEl || !clock.contains(clockTextEl)) {
@@ -1631,18 +1722,18 @@
             return true;
         }
 
-        const text = formatKstClock(broadcastMs, currentStartMs);
+        const text = formatKstClock(broadcastMs, startMs);
         if (!clockTextEl || !clock.contains(clockTextEl)) {
             clockTextEl = clock.querySelector(".bcbc-time");
         }
         if (clockTextEl && clockTextEl.textContent !== text) clockTextEl.textContent = text;
 
         const title = [
-            `방송 기준 시작: ${formatFullKst(currentStartMs)}`,
+            `방송 기준 시작: ${formatFullKst(startMs)}`,
             `현재 재생 위치: ${formatDuration(video.currentTime)}`,
             `현재 방송 시각: ${formatFullKst(broadcastMs)}`,
         ];
-        if (currentSegmentOffsetMs > 0) {
+        if (startMs === currentStartMs && currentSegmentOffsetMs > 0) {
             title.push(`분할 VOD 보정: +${formatDuration(currentSegmentOffsetMs / 1000)}`);
 
             if (Number.isFinite(currentOriginalStartMs)) {
@@ -1701,6 +1792,7 @@
         const video = getMainVideo();
         if (isTitleHistoryEnabled()) syncTitleHistoryExpander(video);
         else removeTitleHistoryExpander();
+        syncChatClock();
         syncBroadcastRange(video);
 
         if (!isClockEnabled()) {
@@ -1822,10 +1914,22 @@
         if (domObserver) return;
 
         domObserver = createMutationObserverSync({
+            feature: "다시보기 시각",
             onMutations(mutations) {
                 handlePageChange();
                 if (!isVodFeatureEnabled() || !isVodRoute()) return;
-                if (mutations.some(mutationCouldAffectClock)) scheduleSync();
+                // Also handle a late first chat batch while playback is paused. Once confirmed,
+                // subsequent chat traffic does not cause any clock reads.
+                const chatChanged =
+                    canReadChatClock() &&
+                    mutations.some(
+                        (mutation) =>
+                            mutation.type === "childList" &&
+                            mutation.addedNodes.length &&
+                            (mutation.target.matches?.(CHAT_LIST) || mutationMatchesSelector(mutation, CHAT_LIST))
+                    );
+                if (chatChanged) chatClockPending = true;
+                if (chatChanged || mutations.some(mutationCouldAffectClock)) scheduleSync();
             },
             onBodyReady() {
                 refreshDomObserverConfig();
@@ -1928,6 +2032,10 @@
     }
 
     function applyOptions(options) {
+        if (isClockEnabled() !== (options.vodBroadcastClockEnabled === true)) {
+            chatStartMs = NaN;
+            chatClockPending = true;
+        }
         featureOptions = options;
         if (!isVodFeatureEnabled()) {
             teardownRuntime();

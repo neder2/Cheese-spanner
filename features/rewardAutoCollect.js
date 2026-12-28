@@ -242,6 +242,22 @@
         );
     }
 
+    function fetchReward(url, options) {
+        const finish = CheeseSpanner.resourceMetrics?.request("통나무 보상");
+        if (!finish) return fetch(url, options);
+        try {
+            const request = fetch(url, options);
+            request.then(
+                (response) => finish(response?.ok ? "ok" : response?.status === 429 ? "limit" : "error"),
+                () => finish(options.signal.aborted ? "cancel" : "error")
+            );
+            return request;
+        } catch (error) {
+            finish("error");
+            throw error;
+        }
+    }
+
     async function submitApiClaim(channelId, claimId, signal) {
         const controller = new AbortController();
         const abort = () => controller.abort();
@@ -253,7 +269,7 @@
             );
             return await Promise.race([
                 canceled,
-                fetch(getClaimUrl(channelId, claimId), {
+                fetchReward(getClaimUrl(channelId, claimId), {
                     method: "PUT",
                     credentials: "include",
                     signal: controller.signal,
@@ -292,7 +308,7 @@
         controller.signal.addEventListener("abort", () => window.clearTimeout(deadline), { once: true });
 
         try {
-            const response = await fetch(getLogPowerUrl(channelId), {
+            const response = await fetchReward(getLogPowerUrl(channelId), {
                 credentials: "include",
                 signal: controller.signal,
             });
@@ -715,6 +731,7 @@
         }
 
         domObserver = createMutationObserverSync({
+            feature: "통나무 보상",
             target: SCAN_ROOT_SELECTOR,
             targetAttributeFilter: ["id"],
             onTargetLost: () => {

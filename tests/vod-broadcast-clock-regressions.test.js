@@ -108,6 +108,170 @@ const B_DETAIL = {
     publishDate: "2026-10-25 23:05:00",
 };
 
+// Native replay shape. Only timestamps are needed, even with the timestamp option disabled.
+function attachChat({ dom, document }, start, positions = [48, 58, 138], id = Number(VIDEO_NO)) {
+    evalRepoScript(dom, "features", "chatTools", "listLayoutPage.js");
+    const aside = document.createElement("aside");
+    aside.id = "vod-aside";
+    aside.innerHTML = '<div role="log"><div class="_list_chat"><div class="_list_bottom_chat"></div></div></div>';
+    const list = aside.querySelector("._list_chat");
+    const root = { tag: 3, stateNode: {} };
+    root.stateNode.current = root;
+    const owner = { memoizedProps: { videoNo: id }, return: root };
+    list.__reactFiber$clock = { stateNode: list, return: owner };
+    list.__reactProps$clock = {};
+    const add = (position, origin = start) => {
+        const row = document.createElement("div");
+        row.className = "_item_chat";
+        const chatMessage = { time: origin + position, playerMessageTime: position };
+        row.__reactProps$clock = { children: { props: { chatMessage } } };
+        list.append(row);
+        return row;
+    };
+    positions.forEach((value) => add(value));
+    let reads = 0;
+    list.addEventListener("cheese-spanner:vod-chat-clock-request", () => reads++);
+    document.body.append(aside);
+    return { list, owner, add, reads: () => reads };
+}
+
+const SPLIT_OPEN = Date.parse("2025-12-23T19:55:57+09:00");
+const PART_FOUR = SPLIT_OPEN + 51 * 3600000 + 4000;
+const SPLIT_DETAIL = {
+    ...B_DETAIL,
+    liveOpenDate: "2025-12-23 19:55:57",
+    publishDate: "2025-12-27 01:02:06",
+    publishDateAt: Date.parse("2025-12-27T01:02:06+09:00"),
+    videoChatEnabled: true,
+    duration: 61201,
+    nextVideo: { videoNo: 12344, duration: 7039 },
+};
+
+test("out-of-order fourth part uses native chat time for both displays, including a paused late mount and midnight", async () => {
+    const f = await createFixture({ detail: SPLIT_DETAIL });
+    const { document, dom, video } = f;
+    const clock = document.getElementById(CLOCK_ID);
+    const range = document.getElementById("cheese-spanner-vod-broadcast-range");
+    assert.equal(clock.querySelector(".bcbc-time").textContent, "19:55:59");
+    assert.equal(document.querySelector(".bcbc-correction"), null);
+    const chat = attachChat(f, PART_FOUR);
+    await waitForCondition(() => range.querySelector(".bcbc-correction"));
+    assert.equal(clock.querySelector(".bcbc-time").textContent, "22:56:03");
+    assert.match(clock.title, /2025-12-25 22:56:01 KST/);
+    assert.equal(clock.getAttribute("aria-label"), "현재 방송 시각 22:56:03");
+    assert.doesNotMatch(clock.textContent, /보정됨/);
+    assert.doesNotMatch(clock.title, /보정됨/);
+    assert.match(range.getAttribute("aria-label"), /보정됨/);
+    assert.equal(range.querySelector(".bcbc-correction").textContent, "보정됨");
+    assert.equal(range.querySelector("time").dateTime, new Date(PART_FOUR).toISOString());
+    assert.equal(range.querySelector(".bcbc-range-end").dateTime, new Date(PART_FOUR + 61201000).toISOString());
+    assert.equal(chat.list.hasAttribute("data-bcbc-chat-clock"), false);
+    assert.equal(chat.list.querySelector("[data-bcmt-time], [data-bcmt-source-time]"), null);
+    assert.equal(video.currentTime, 2);
+    chat.add(3900);
+    video.currentTime = 30570;
+    video.dispatchEvent(new dom.window.Event("seeked"));
+    await waitForCondition(() => clock.querySelector(".bcbc-time").textContent === "12/26 07:25:31");
+    assert.equal(chat.reads(), 1);
+    assert.equal(document.querySelectorAll(".bcbc-correction").length, 1);
+    assert.equal(range.querySelector(".bcbc-correction").textContent, "보정됨");
+    assert.deepEqual(f.requests, [VIDEO_NO]);
+
+    dom.window.history.pushState({}, "", "/video/12346");
+    dom.window.dispatchEvent(new dom.window.Event("cheese-spanner:routechange"));
+    await waitForCondition(
+        () => f.requests.includes("12346") && document.querySelector("#" + CLOCK_ID + " .bcbc-time")
+    );
+    assert.equal(document.querySelector(".bcbc-correction"), null, "the old chat still belongs to the last video");
+    assert.equal(document.querySelector(".bcbc-range-start").dateTime, new Date(SPLIT_OPEN).toISOString());
+});
+
+test("the fifth part corrects a plausible but incomplete 51-hour link calculation and restores on option changes", async () => {
+    const detail = {
+        ...SPLIT_DETAIL,
+        duration: 1825,
+        publishDateAt: Date.parse("2025-12-26T16:41:36+09:00"),
+        nextVideo: { videoNo: 12343, duration: 61200 },
+    };
+    const f = await createFixture({
+        detail,
+        fetchDetail: async (no) =>
+            no === VIDEO_NO
+                ? detail
+                : {
+                      ...SPLIT_DETAIL,
+                      duration: 61200,
+                      nextVideo: Number(no) > 12341 ? { videoNo: Number(no) - 1, duration: 61200 } : null,
+                  },
+    });
+    const { document, chrome } = f;
+    assert.match(document.getElementById(CLOCK_ID).title, /분할 VOD 보정: \+51:00:00/);
+    const chat = attachChat(f, PART_FOUR + 17 * 3600000);
+    await waitForCondition(() => document.querySelector(".bcbc-correction"));
+    assert.equal(document.querySelector(".bcbc-time").textContent, "15:56:03");
+    assert.doesNotMatch(document.getElementById(CLOCK_ID).title, /분할 VOD 보정/);
+    const toggle = (enabled) => {
+        chrome.testState.sync.vodBroadcastClockEnabled = enabled;
+        for (const listener of chrome.testState.storageChangeListeners) {
+            listener({ vodBroadcastClockEnabled: { newValue: enabled } }, "sync");
+        }
+    };
+    toggle(false);
+    await waitForCondition(() => !document.getElementById(CLOCK_ID));
+    assert.equal(document.querySelector(".bcbc-correction"), null);
+    chat.add(700);
+    toggle(true);
+    await waitForCondition(() => document.querySelector("#cheese-spanner-vod-broadcast-range .bcbc-correction"));
+    assert.equal(document.querySelectorAll(".bcbc-correction").length, 1);
+    assert.equal(document.querySelector(".bcbc-time").textContent, "15:56:03");
+    assert.equal(chat.reads(), 2);
+    assert.deepEqual(f.requests, [VIDEO_NO, "12343", "12342", "12341"]);
+});
+
+test("inconsistent, stale and out-of-bounds chat times leave the original clock and timestamps untouched", async () => {
+    const f = await createFixture({ detail: SPLIT_DETAIL });
+    const chat = attachChat(f, PART_FOUR, [10, 10, 20]);
+    const { list, add } = chat;
+    list.lastElementChild.setAttribute("data-bcmt-time", "22:56");
+    const unchanged = async (reads) => {
+        await waitForCondition(() => chat.reads() >= reads);
+        assert.equal(f.document.querySelector(".bcbc-time").textContent, "19:55:59");
+        assert.equal(f.document.querySelector(".bcbc-correction"), null);
+        assert.equal(list.hasAttribute("data-bcbc-chat-clock"), false);
+        assert.equal(list.querySelector("[data-bcmt-time]").dataset.bcmtTime, "22:56");
+    };
+    await unchanged(1);
+    const conflict = add(30, PART_FOUR + 1000);
+    add(40);
+    await unchanged(2);
+    conflict.remove();
+    const invalid = add(61202000);
+    await unchanged(3);
+    invalid.remove();
+    chat.owner.memoizedProps.videoNo = 555;
+    add(50);
+    await unchanged(4);
+    chat.owner.memoizedProps.videoNo = Number(VIDEO_NO);
+    add(60);
+    await waitForCondition(() => f.document.querySelector(".bcbc-time").textContent === "22:56:03");
+    assert.equal(list.querySelector("[data-bcmt-time]").dataset.bcmtTime, "22:56");
+});
+
+test("unchanged chat time has no correction label and a replaced list cannot supply a stale clock", async () => {
+    const f = await createFixture({ detail: SPLIT_DETAIL });
+    const chat = attachChat(f, SPLIT_OPEN);
+    await waitForCondition(() => chat.reads() === 1);
+    assert.equal(f.document.querySelector(".bcbc-correction"), null);
+    assert.equal(f.document.querySelector(".bcbc-time").textContent, "19:55:59");
+    chat.list.closest("aside").remove();
+    const other = attachChat(f, PART_FOUR);
+    f.video.currentTime = 5;
+    f.video.dispatchEvent(new f.dom.window.Event("timeupdate"));
+    await waitForCondition(() => f.document.querySelector(".bcbc-time").textContent === "19:56:02");
+    assert.equal(other.reads(), 0);
+    assert.equal(f.document.querySelector(".bcbc-correction"), null);
+});
+
 test("an ordinary replay heading is checked on each tick without cloning its subtree", async () => {
     const { document, video, dom } = await createFixture({ detail: B_DETAIL });
     const title = document.getElementById("title");

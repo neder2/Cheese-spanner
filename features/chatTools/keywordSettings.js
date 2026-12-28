@@ -71,7 +71,7 @@
     let ready = false;
     let enabled = false;
     let suspended = false;
-    const sync = createThrottledDomSync(syncMenu, 80);
+    const sync = createThrottledDomSync(syncMenu, 80, "채팅 도구");
 
     function host() {
         return isLiveRoute() ? document.querySelector("aside#aside-chatting") : null;
@@ -481,6 +481,7 @@
         observer = null;
         if (!enabled || suspended || !isLiveRoute()) return;
         observer = createMutationObserverSync({
+            feature: "채팅 도구",
             target: host,
             options: { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-expanded"] },
             shouldSchedule: (records) =>

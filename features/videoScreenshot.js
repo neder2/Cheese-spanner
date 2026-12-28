@@ -27,7 +27,7 @@
     const acceptMediaRoute = u.createMediaRouteGuard();
     const initialRoute = routeKey(location.pathname);
     let loads = new WeakMap();
-    const schedule = u.createThrottledDomSync(sync, 120);
+    const schedule = u.createThrottledDomSync(sync, 120, "화면 캡처");
     const candidateClasses = [
         "chzzk_player",
         "type_live",
@@ -461,6 +461,7 @@
 `
             );
             observer = u.createMutationObserverSync({
+                feature: "화면 캡처",
                 target: () => document.body,
                 options: { subtree: true, childList: true },
                 shouldSchedule: (rows) =>

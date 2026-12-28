@@ -66,7 +66,7 @@
         clickCleanup = null;
     let confirmedLayout = null;
     const signatures = new WeakMap();
-    const schedule = createThrottledDomSync(sync, 0);
+    const schedule = createThrottledDomSync(sync, 0, "패널 조절");
     const stopIfContextLost = createContextLossGuard(() => root.panelResize.stop());
 
     function styles() {
@@ -1026,6 +1026,7 @@ ${CHAT_ASIDES}[${SIDE}="left"] { order:-1!important; }
                   })
                 : null;
         discovery = createMutationObserverSync({
+            feature: "패널 조절",
             target: document.body,
             options: { childList: true, subtree: true },
             shouldSchedule: relevantMutations,

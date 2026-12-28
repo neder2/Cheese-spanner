@@ -648,14 +648,23 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
         const badgeAssetsPromise =
             needFullSort && sourceBadgeAssets.size
                 ? null
-                : fetchJson(BADGE_ASSET_API_URL, { headers, signal: controller.signal }).catch((error) => {
+                : fetchJson(BADGE_ASSET_API_URL, {
+                      monitorFeature: "사이드바",
+                      headers,
+                      signal: controller.signal,
+                  }).catch((error) => {
                       if (!controller.signal.aborted)
                           console.warn("[Cheese Spanner] 팔로잉 채널 배지 자산 조회 실패", error);
                       return null;
                   });
         sourceFetchPromise = Promise.all([
-            fetchJson(`${FOLLOWING_API_BASE}/followings/live`, { headers, signal: controller.signal }),
+            fetchJson(`${FOLLOWING_API_BASE}/followings/live`, {
+                monitorFeature: "사이드바",
+                headers,
+                signal: controller.signal,
+            }),
             fetchJson(`${FOLLOWING_API_BASE}/followings?page=0&size=${FOLLOWING_FETCH_SIZE}&sortType=FOLLOW`, {
+                monitorFeature: "사이드바",
                 headers,
                 signal: controller.signal,
             }),
@@ -833,6 +842,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
     function applySectionOptions() {
         if (Array.from(SECTION_OPTIONS.values()).some((key) => featureOptions[key])) {
             sectionObserver ||= createMutationObserverSync({
+                feature: "사이드바",
                 target: getSidebar,
                 options: { childList: true, subtree: true, characterData: true },
                 schedule: scheduleSections,
@@ -1623,6 +1633,7 @@ html[${BANNERS_HIDDEN_ATTR}] #sidebar ${BANNER_LINK_SELECTOR}{
         document.addEventListener("keydown", handleKeyDown, true);
         removeStorageChangeListener = startStorageChangeListener(handlePinnedStorageChange, "sync");
         domObserver = createMutationObserverSync({
+            feature: "사이드바",
             target: getSidebar,
             options: {
                 childList: true,

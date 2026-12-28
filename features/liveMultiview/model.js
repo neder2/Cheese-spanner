@@ -76,7 +76,8 @@
                       value?.layoutVersion === 2 ? splits(value.rows) : DEFAULT_SPLITS
                   ),
             customLayout:
-                value?.layoutVersion === 3 ? hasDockTree && value.customLayout === true : value?.layoutVersion === 2,
+                channels.length > 1 &&
+                (value?.layoutVersion === 3 ? hasDockTree && value.customLayout === true : value?.layoutVersion === 2),
         };
     }
     const branch = (axis, ratio, a, b) => ({ axis, ratio, a, b });
@@ -122,6 +123,51 @@
     function moveWindow(rect, dx, dy) {
         const [x, y, w, h] = rect;
         return [Math.max(0, Math.min(1 - w, x + dx)), Math.max(0, Math.min(1 - h, y + dy)), w, h];
+    }
+    function fitWindow(rect, bounds, aspect, position = [0.5, 0.5]) {
+        if (!bounds?.width || !bounds.height) return rect;
+        const [x, y, w, h] = rect;
+        const width = Math.min(w, (h * bounds.height * aspect) / bounds.width);
+        const height = Math.min(h, (w * bounds.width) / aspect / bounds.height);
+        if (w - width <= Number.EPSILON && h - height <= Number.EPSILON) return rect;
+        return [x + (w - width) * position[0], y + (h - height) * position[1], width, height];
+    }
+    // Keep existing windows, their stacking order and any intentional overlaps. Only new windows need a slot.
+    function placeWindows(tiled, saved, place) {
+        const windows = [...saved];
+        const stored = new Set(saved.map((cell) => cell.id));
+        const spare = tiled.filter((cell) => !cell.id || stored.has(cell.id));
+        const available = ([x, y, w, h]) =>
+            !windows.some(
+                ({ rect: [left, top, width, height] }) =>
+                    Math.min(x + w, left + width) - Math.max(x, left) > 1e-6 &&
+                    Math.min(y + h, top + height) - Math.max(y, top) > 1e-6
+            );
+        for (const cell of tiled) {
+            const { id } = cell;
+            if (!id || stored.has(id)) continue;
+            let rect = place(id, cell.rect);
+            if (!available(rect)) {
+                const slot = spare.map((item) => place(id, item.rect)).find(available);
+                // If the original grid is full, a same-size window can still fit beside it.
+                rect = slot || findViewportGap(rect, windows, available) || rect;
+            }
+            windows.push({ id, rect });
+        }
+        return windows;
+    }
+    function findViewportGap([, , width, height], windows, available) {
+        const edges = (axis) => [0, ...windows.map(({ rect }) => rect[axis] + rect[axis + 2])];
+        const lefts = edges(0);
+        for (const top of edges(1)) {
+            if (top + height > 1) continue;
+            for (const left of lefts) {
+                if (left + width > 1) continue;
+                const candidate = [left, top, width, height];
+                if (available(candidate)) return candidate;
+            }
+        }
+        return null;
     }
     function toViewportWindow(rect, source, viewport) {
         const [x, y, w, h] = rect;
@@ -245,6 +291,41 @@
             layout.handles.push({ ...divider, key: "bottom", value: 1, position: 1 });
         }
         return layout;
+    }
+    function splitDropAt(cells, bounds, x, y) {
+        const px = (x - bounds.left) / bounds.width;
+        const py = (y - bounds.top) / bounds.height;
+        const cell = cells.find(
+            ({ rect: [left, top, width, height] }) => px >= left && px < left + width && py >= top && py < top + height
+        );
+        if (!cell) return null;
+        const [left, top, width, height] = cell.rect;
+        const rx = (px - left) / width;
+        const ry = (py - top) / height;
+        const edges = [
+            ["left", rx],
+            ["right", 1 - rx],
+            ["top", ry],
+            ["bottom", 1 - ry],
+        ];
+        const [edge, distance] = edges.reduce((near, next) => (next[1] < near[1] ? next : near));
+        return { cell, side: cell.id && distance < 0.25 ? edge : "center" };
+    }
+    function nearestCell(cells, id, direction) {
+        const origin = cells.find((cell) => cell.id === id);
+        if (!origin) return null;
+        const center = ([x, y, w, h]) => [x + w / 2, y + h / 2];
+        const [x, y] = center(origin.rect);
+        let nearest = null;
+        let distance = Infinity;
+        for (const cell of cells) {
+            const [cx, cy] = center(cell.rect);
+            const delta = Math.hypot(cx - x, cy - y);
+            if ((cx - x) * direction[0] + (cy - y) * direction[1] <= 0.0001 || delta >= distance) continue;
+            nearest = cell;
+            distance = delta;
+        }
+        return nearest;
     }
     function orderedCells(cells, mainId) {
         // Round shared row boundaries before comparing horizontal positions.
@@ -404,6 +485,12 @@
         }
         return ids.length ? { tree, ids } : null;
     }
+    function dragSplitRatio(handle, bounds, dx, dy, locked) {
+        const vertical = handle.axis === "columns";
+        const span = vertical ? bounds.width * handle.region[2] : bounds.height * handle.region[3];
+        const raw = handle.value + (vertical ? dx : dy) / span;
+        return snapRatio(handle, raw, span, locked, handle.value);
+    }
     function snapRatio(handle, raw, pixels, locked, origin) {
         const value = Math.min(handle.upper, Math.max(handle.lower, raw));
         if (!(pixels > 0) || !Number.isFinite(value)) return { value: handle.value, locked: null };
@@ -528,12 +615,17 @@
         validTree,
         treeLayout,
         splitLayout,
+        splitDropAt,
+        dragSplitRatio,
+        nearestCell,
         orderedCells,
         layout,
         freeLayout,
         normalizeWindows,
         sameWindows,
         moveWindow,
+        fitWindow,
+        placeWindows,
         toViewportWindow,
         resizeWindow,
         mapTree,

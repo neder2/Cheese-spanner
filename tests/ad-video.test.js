@@ -2708,3 +2708,500 @@ test("OFF restores inherited and own initAd descriptors and disarms saved guards
         assert.equal(controller.initAd, original);
     }
 });
+
+test("delayed mid-roll schedules complete before the 1-second dim countdown without duplicate timer starts", async (t) => {
+    for (const mode of ["direct", "shared", "pip"]) {
+        const win = createPage(t, "/live/measured-channel");
+        win.eval(source);
+        const h = mode === "pip" ? createPipScheduleHarness(win, true) : createScheduleHarness(win);
+        const map = new win.WeakMap();
+        let sharedInfo = null;
+        if (mode === "shared") {
+            const controller = createAdController(win);
+            wrapControllerVideoSlot(win, controller);
+            controller.viewSlot = controller.videoSlot.shadowRoot.appendChild(win.document.createElement("div"));
+            sharedInfo = { adVideoContainer: controller.viewSlot, contentVideo: controller.videoSlot };
+            const sharedManager = {
+                getAdDisplayContainerInfo: () => sharedInfo,
+                loadWithAdSchedule() {},
+                startAdSchedule() {},
+            };
+            h.owner.memoizedProps.player = { adsController: controller };
+            map.set(controller.viewSlot, sharedManager);
+        } else if (mode === "pip") {
+            win.history.replaceState(null, "", "/lives");
+        }
+
+        let startCalls = 0;
+        let completed = false;
+        let dimmed = false;
+        h.manager.startAdSchedule = function () {
+            assert.equal(this, h.manager);
+            startCalls++;
+            if (h.calls.at(-1).schedule.adBreaks.every((entry) => entry.adSources.length === 0)) {
+                completed = true;
+                return "SCHEDULE_COMPLETE";
+            }
+            return "prepare";
+        };
+        map.set(h.container, h.manager);
+        if (sharedInfo) h.manager.getAdDisplayContainerInfo = () => sharedInfo;
+
+        // MidAd loads the schedule ~30s ahead and defers startAdSchedule via random setTimeout.
+        h.manager.loadWithAdSchedule(liveSchedule("w_live_chzzk_naver_va_mid"));
+        await Promise.resolve();
+
+        // If still incomplete 1 second before ad start, MidAd turns on the player .dimmed overlay.
+        if (!completed) dimmed = true;
+        assert.equal(completed, true, `${mode}: emptied mid-roll schedule should start immediately`);
+        assert.equal(dimmed, false, `${mode}: player dim overlay must never trigger`);
+        assert.equal(startCalls, 1, `${mode}: auto-start runs once`);
+
+        // A late native setTimeout(..., 0) callback for the same emptied schedule must not leak a second interval.
+        assert.equal(h.manager.startAdSchedule(), "SCHEDULE_COMPLETE");
+        assert.equal(startCalls, 1, `${mode}: duplicate native startAdSchedule is suppressed for the same generation`);
+
+        // A subsequent schedule generation on the same manager still starts normally.
+        h.manager.loadWithAdSchedule(liveSchedule("w_live_chzzk_naver_va_mid"));
+        await Promise.resolve();
+        assert.equal(startCalls, 2, `${mode}: a new schedule generation starts once`);
+    }
+});
+
+test("synchronous pre-roll start, partial schedules, invalidated state and later start wrappers stay safe", async (t) => {
+    const win = createPage(t, "/live/measured-channel");
+    win.eval(source);
+    const map = new win.WeakMap();
+
+    // 1. PreRollAd calls startAdSchedule synchronously right after loadWithAdSchedule.
+    const pre = createScheduleHarness(win);
+    let preStarts = 0;
+    pre.manager.startAdSchedule = () => {
+        preStarts++;
+        return "SCHEDULE_COMPLETE";
+    };
+    map.set(pre.container, pre.manager);
+    pre.manager.loadWithAdSchedule(liveSchedule("w_live_chzzk_naver_va"));
+    assert.equal(pre.manager.startAdSchedule(), "SCHEDULE_COMPLETE");
+    await Promise.resolve();
+    assert.equal(preStarts, 1, "microtask does not re-run after synchronous caller start");
+
+    // 2. Schedules with remaining unknown adSources are not auto-started early.
+    const partial = createScheduleHarness(win);
+    let partialStarts = 0;
+    partial.manager.startAdSchedule = () => {
+        partialStarts++;
+        return "prepare";
+    };
+    map.set(partial.container, partial.manager);
+    const unknownBreak = { ...liveSchedule("").adBreaks[0] };
+    partial.manager.loadWithAdSchedule({
+        ...liveSchedule("w_live_chzzk_naver_va_mid"),
+        adBreaks: [unknownBreak, ...liveSchedule("w_live_chzzk_naver_va_mid").adBreaks],
+    });
+    await Promise.resolve();
+    assert.equal(partialStarts, 0, "partial schedules keep native start timing");
+
+    // 3. Registry deletion, DOM detachment, superseding unblocked load, or OFF before microtask cancels auto-start.
+    for (const invalidate of [
+        ({ registry, harness }) => registry.delete(harness.container),
+        ({ harness }) => harness.container.remove(),
+        ({ harness }) => harness.manager.loadWithAdSchedule(liveSchedule("")),
+        ({ page }) => setEnabled(page, false),
+    ]) {
+        const page = createPage(t, "/live/measured-channel");
+        page.eval(source);
+        const registry = new page.WeakMap();
+        const harness = createScheduleHarness(page);
+        let starts = 0;
+        harness.manager.startAdSchedule = () => {
+            starts++;
+        };
+        registry.set(harness.container, harness.manager);
+        harness.manager.loadWithAdSchedule(liveSchedule("w_live_chzzk_naver_va_mid"));
+        invalidate({ page, registry, harness });
+        await Promise.resolve();
+        assert.equal(starts, 0, "invalidated schedule must not auto-start");
+    }
+
+    // 4. Later wrappers or replacements on startAdSchedule after registration stand down from auto-start
+    //    so neither synchronous callers nor delayed native timers invoke the outer function twice, and
+    //    later async rejecting wrappers never produce unhandled rejections.
+    const replacedSync = createScheduleHarness(win);
+    map.set(replacedSync.container, replacedSync.manager);
+    let replacedSyncStarts = 0;
+    replacedSync.manager.startAdSchedule = () => {
+        replacedSyncStarts++;
+        return "CUSTOM_COMPLETE";
+    };
+    replacedSync.manager.loadWithAdSchedule(liveSchedule("w_live_chzzk_naver_va"));
+    assert.equal(replacedSync.manager.startAdSchedule(), "CUSTOM_COMPLETE");
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(replacedSyncStarts, 1, "post-registration startAdSchedule replacement must not be called twice");
+
+    const wrapped = createScheduleHarness(win);
+    let nativeStarts = 0;
+    let laterStarts = 0;
+    const borrowedReceiver = {};
+    let lastReceiver = null;
+    wrapped.manager.startAdSchedule = function () {
+        lastReceiver = this;
+        nativeStarts++;
+        return "SCHEDULE_COMPLETE";
+    };
+    map.set(wrapped.container, wrapped.manager);
+    const installedStart = wrapped.manager.startAdSchedule;
+    const laterWrapper = function (...args) {
+        laterStarts++;
+        return Reflect.apply(installedStart, this, args);
+    };
+    wrapped.manager.startAdSchedule = laterWrapper;
+    wrapped.manager.loadWithAdSchedule(liveSchedule("w_live_chzzk_naver_va_mid"));
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(laterStarts, 0, "auto-start stands down when startAdSchedule was replaced after registration");
+    assert.equal(wrapped.manager.startAdSchedule(), "SCHEDULE_COMPLETE");
+    assert.equal(laterStarts, 1);
+    assert.equal(nativeStarts, 1);
+    assert.equal(lastReceiver, wrapped.manager);
+    installedStart.call(borrowedReceiver);
+    assert.equal(lastReceiver, borrowedReceiver);
+    assert.equal(nativeStarts, 2);
+    setEnabled(win, false);
+    assert.equal(wrapped.manager.startAdSchedule, laterWrapper);
+    wrapped.manager.startAdSchedule();
+    assert.equal(laterStarts, 2);
+    assert.equal(nativeStarts, 3);
+});
+
+test("an async wrapper installed on an active schedule hook only runs for the native caller", async (t) => {
+    const win = createPage(t);
+    win.eval(source);
+    const laterAsync = createScheduleHarness(win);
+    const nativeAsyncStart = laterAsync.manager.startAdSchedule;
+    new win.WeakMap().set(laterAsync.container, laterAsync.manager);
+    const prevAsyncStart = laterAsync.manager.startAdSchedule;
+    assert.notEqual(prevAsyncStart, nativeAsyncStart, "the async wrapper must exercise an active schedule hook");
+    let laterAsyncCalls = 0;
+    let unhandled = null;
+    const onUnhandled = (reason) => {
+        unhandled = reason;
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+        laterAsync.manager.startAdSchedule = async function (...args) {
+            laterAsyncCalls++;
+            await Reflect.apply(prevAsyncStart, this, args);
+            throw new Error("later async wrapper failure");
+        };
+        laterAsync.manager.loadWithAdSchedule(liveSchedule("w_live_chzzk_naver_va_mid"));
+        assert.equal(laterAsync.calls[0].schedule.adBreaks[0].adSources.length, 0);
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(laterAsyncCalls, 0);
+        assert.equal(unhandled, null, "later async wrapper must not cause an unhandled Promise rejection");
+        await assert.rejects(() => laterAsync.manager.startAdSchedule(), /later async wrapper failure/);
+        assert.equal(laterAsyncCalls, 1);
+    } finally {
+        process.off("unhandledRejection", onUnhandled);
+    }
+});
+
+test("a rejected async auto-start lets a later native caller retry", async (t) => {
+    const asyncPage = createPage(t, "/live/measured-channel");
+    asyncPage.eval(source);
+    const asyncMap = new asyncPage.WeakMap();
+    const asyncHarness = createScheduleHarness(asyncPage);
+    let asyncAttempts = 0;
+    asyncHarness.manager.startAdSchedule = () => {
+        asyncAttempts++;
+        if (asyncAttempts === 1) return Promise.reject(new Error("transient adapter init error"));
+        return Promise.resolve("SCHEDULE_COMPLETE");
+    };
+    asyncMap.set(asyncHarness.container, asyncHarness.manager);
+    asyncHarness.manager.loadWithAdSchedule(liveSchedule("w_live_chzzk_naver_va_mid"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(asyncAttempts, 1);
+    assert.equal(await asyncHarness.manager.startAdSchedule(), "SCHEDULE_COMPLETE");
+    assert.equal(asyncAttempts, 2, "a failed async auto-start lets the native delayed call retry");
+});
+
+test("async load settlement, broadcast identity changes, and repopulated or re-entrant schedules guard auto-start", async (t) => {
+    // 1. Async loadWithAdSchedule: waits for fulfillment, skips on load rejection, and lets awaited pre-roll caller own start.
+    const win = createPage(t, "/live/measured-channel");
+    win.eval(source);
+    const map = new win.WeakMap();
+
+    const delayedLoad = createScheduleHarness(win);
+    let resolveLoad = null;
+    let loadReady = false;
+    let delayedStarts = 0;
+    const baseLoad = delayedLoad.manager.loadWithAdSchedule;
+    delayedLoad.manager.loadWithAdSchedule = function (...args) {
+        Reflect.apply(baseLoad, this, args);
+        return new Promise((resolve) => {
+            resolveLoad = () => {
+                loadReady = true;
+                resolve("async-loaded");
+            };
+        });
+    };
+    delayedLoad.manager.startAdSchedule = () => {
+        delayedStarts++;
+        if (!loadReady) return "STARTED_TOO_EARLY";
+        return "SCHEDULE_COMPLETE";
+    };
+    map.set(delayedLoad.container, delayedLoad.manager);
+
+    const loadPromise = delayedLoad.manager.loadWithAdSchedule(liveSchedule("w_live_chzzk_naver_va_mid"));
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(delayedStarts, 0, "must not start before async loadWithAdSchedule resolves");
+
+    resolveLoad();
+    await loadPromise;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(delayedStarts, 1, "auto-starts once after async loadWithAdSchedule resolves");
+    assert.equal(
+        delayedLoad.manager.startAdSchedule(),
+        "SCHEDULE_COMPLETE",
+        "late native timer receives valid completion"
+    );
+    assert.equal(delayedStarts, 1);
+
+    // Rejecting async loadWithAdSchedule must never trigger startAdSchedule or suppress subsequent starts.
+    const failedLoad = createScheduleHarness(win);
+    let failedStarts = 0;
+    failedLoad.manager.loadWithAdSchedule = () => Promise.reject(new Error("schedule fetch failed"));
+    failedLoad.manager.startAdSchedule = () => {
+        failedStarts++;
+        return "MANUAL_START";
+    };
+    map.set(failedLoad.container, failedLoad.manager);
+    await assert.rejects(
+        () => failedLoad.manager.loadWithAdSchedule(liveSchedule("w_live_chzzk_naver_va_mid")),
+        /schedule fetch failed/
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(failedStarts, 0, "rejected loadWithAdSchedule must never auto-start");
+    assert.equal(failedLoad.manager.startAdSchedule(), "MANUAL_START");
+    assert.equal(failedStarts, 1);
+
+    // Awaited pre-roll caller (`await loadWithAdSchedule(); startAdSchedule();`) runs start once without race.
+    const asyncPre = createScheduleHarness(win);
+    let asyncPreStarts = 0;
+    asyncPre.manager.loadWithAdSchedule = () => new Promise((resolve) => setTimeout(() => resolve("ok"), 5));
+    asyncPre.manager.startAdSchedule = () => {
+        asyncPreStarts++;
+        return "SCHEDULE_COMPLETE";
+    };
+    map.set(asyncPre.container, asyncPre.manager);
+    await asyncPre.manager.loadWithAdSchedule(liveSchedule("w_live_chzzk_naver_va"));
+    assert.equal(asyncPre.manager.startAdSchedule(), "SCHEDULE_COMPLETE");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.equal(asyncPreStarts, 1);
+
+    // 2. Broadcast identity snapshot: liveId change (1 -> 2) cancels pending auto-start and disables old duplicate suppression,
+    //    while a benign React re-render for the same liveId still auto-starts.
+    const liveSwitch = createScheduleHarness(win);
+    let switchResolve = null;
+    let switchStarts = 0;
+    liveSwitch.manager.loadWithAdSchedule = () =>
+        new Promise((resolve) => {
+            switchResolve = resolve;
+        });
+    liveSwitch.manager.startAdSchedule = () => {
+        switchStarts++;
+        return `START_LIVE_${liveSwitch.owner.memoizedProps.liveId}`;
+    };
+    map.set(liveSwitch.container, liveSwitch.manager);
+    const switchPromise = liveSwitch.manager.loadWithAdSchedule(liveSchedule("w_live_chzzk_naver_va_mid"));
+    liveSwitch.owner.memoizedProps = { ...liveSwitch.owner.memoizedProps, liveId: 2 };
+    if (liveSwitch.owner.alternate) {
+        liveSwitch.owner.alternate.memoizedProps = liveSwitch.owner.memoizedProps;
+    }
+    switchResolve("loaded");
+    await switchPromise;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(switchStarts, 0, "auto-start from liveId 1 must not execute after liveId changes to 2");
+    assert.equal(liveSwitch.manager.startAdSchedule(), "START_LIVE_2");
+    assert.equal(switchStarts, 1);
+
+    const benignRerender = createScheduleHarness(win);
+    let rerenderResolve = null;
+    let rerenderStarts = 0;
+    benignRerender.manager.loadWithAdSchedule = () =>
+        new Promise((resolve) => {
+            rerenderResolve = resolve;
+        });
+    benignRerender.manager.startAdSchedule = () => {
+        rerenderStarts++;
+        return "SCHEDULE_COMPLETE";
+    };
+    map.set(benignRerender.container, benignRerender.manager);
+    const rerenderPromise = benignRerender.manager.loadWithAdSchedule(liveSchedule("w_live_chzzk_naver_va_mid"));
+    benignRerender.owner.memoizedProps = { ...benignRerender.owner.memoizedProps, miniMode: true };
+    if (benignRerender.owner.alternate) {
+        benignRerender.owner.alternate.memoizedProps = benignRerender.owner.memoizedProps;
+    }
+    rerenderResolve("loaded");
+    await rerenderPromise;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(rerenderStarts, 1, "same broadcast re-render still auto-starts");
+
+    // Unregistering after auto-start must not keep suppressing normal startAdSchedule calls.
+    map.delete(benignRerender.container);
+    assert.equal(benignRerender.manager.startAdSchedule(), "SCHEDULE_COMPLETE");
+    assert.equal(
+        rerenderStarts,
+        2,
+        "unregistered manager delegates startAdSchedule normally instead of returning cached result"
+    );
+
+    // 3. Repopulating adSources during load or loading a new schedule during ownership check cancels early start.
+    const repopulated = createScheduleHarness(win);
+    let repopulatedStarts = 0;
+    repopulated.manager.loadWithAdSchedule = (sched) => {
+        sched.adBreaks[0].adSources.push({ type: "vast", url: "https://ads.example/late.xml" });
+        return "loaded";
+    };
+    repopulated.manager.startAdSchedule = () => {
+        repopulatedStarts++;
+        return "prepare";
+    };
+    map.set(repopulated.container, repopulated.manager);
+    repopulated.manager.loadWithAdSchedule(liveSchedule("w_live_chzzk_naver_va_mid"));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(repopulatedStarts, 0, "schedule whose adSources were repopulated during load must not auto-start");
+
+    const reentrant = createScheduleHarness(win);
+    let reentrantStarts = 0;
+    let triggerReentrantLoad = false;
+    const origInfo = reentrant.info;
+    reentrant.manager.getAdDisplayContainerInfo = () => {
+        if (triggerReentrantLoad) {
+            triggerReentrantLoad = false;
+            reentrant.manager.loadWithAdSchedule(liveSchedule(""));
+        }
+        return origInfo;
+    };
+    reentrant.manager.startAdSchedule = () => {
+        reentrantStarts++;
+        return "prepare";
+    };
+    map.set(reentrant.container, reentrant.manager);
+    reentrant.manager.loadWithAdSchedule(liveSchedule("w_live_chzzk_naver_va_mid"));
+    triggerReentrantLoad = true;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(reentrantStarts, 0, "re-entrant unemptied load during ownership check must cancel early start");
+});
+
+for (const timing of ["before", "after"]) {
+    test(`replacing the load method ${timing} auto-start leaves the next schedule to its native caller`, async (t) => {
+        const win = createPage(t);
+        win.eval(source);
+        const h = createScheduleHarness(win);
+        const nativeLoad = h.manager.loadWithAdSchedule;
+        const starts = [];
+        h.manager.startAdSchedule = () => {
+            const schedule = h.calls.at(-1).schedule;
+            starts.push(schedule.requestId);
+            return schedule.adBreaks[0].adSources.length ? "prepare" : "SCHEDULE_COMPLETE";
+        };
+        new win.WeakMap().set(h.container, h.manager);
+        h.manager.loadWithAdSchedule({ ...liveSchedule("w_live_chzzk_naver_va_mid"), requestId: "A" });
+        if (timing === "after") await Promise.resolve();
+        const previous = timing === "after" ? ["A"] : [];
+        assert.deepEqual(starts, previous);
+
+        h.manager.loadWithAdSchedule = nativeLoad;
+        h.manager.loadWithAdSchedule({ ...liveSchedule(), requestId: "B" });
+        await Promise.resolve();
+        assert.deepEqual(starts, previous, "the stale task must not start schedule B");
+        assert.equal(h.manager.startAdSchedule(), "prepare", "schedule B must not inherit A's completion");
+        assert.deepEqual(starts, [...previous, "B"]);
+    });
+}
+
+test("a start wrapper installed after auto-start receives normal native results and arguments", async (t) => {
+    const win = createPage(t);
+    win.eval(source);
+    const h = createScheduleHarness(win);
+    const starts = [];
+    const nativeResult = Promise.resolve("later start");
+    h.manager.startAdSchedule = function (...args) {
+        assert.equal(this, h.manager);
+        starts.push(args);
+        return args.length ? nativeResult : "auto";
+    };
+    new win.WeakMap().set(h.container, h.manager);
+    h.manager.loadWithAdSchedule(liveSchedule("w_live_chzzk_naver_va_mid"));
+    await Promise.resolve();
+    assert.deepEqual(starts, [[]]);
+
+    const installed = h.manager.startAdSchedule;
+    h.manager.startAdSchedule = function (...args) {
+        return Reflect.apply(installed, this, args);
+    };
+    assert.equal(h.manager.startAdSchedule("native", 42), nativeResult);
+    assert.deepEqual(starts, [[], ["native", 42]]);
+});
+
+test("a native call overlapping async auto-start runs once on rejection and shares success otherwise", async (t) => {
+    for (const fails of [true, false]) {
+        const win = createPage(t);
+        win.eval(source);
+        const h = createScheduleHarness(win);
+        const pending = Promise.withResolvers();
+        const starts = [];
+        h.manager.startAdSchedule = function (...args) {
+            assert.equal(this, h.manager);
+            starts.push(args);
+            return starts.length === 1 ? pending.promise : Promise.resolve("native completion");
+        };
+        new win.WeakMap().set(h.container, h.manager);
+        h.manager.loadWithAdSchedule(liveSchedule("w_live_chzzk_naver_va_mid"));
+        await Promise.resolve();
+        const timer = h.manager.startAdSchedule("timer", 42);
+        assert.equal(h.manager.startAdSchedule("duplicate"), timer);
+        assert.deepEqual(starts, [[]], "no concurrent native starts");
+        if (fails) pending.reject(new Error("early start failed"));
+        else pending.resolve("auto completion");
+        assert.equal(await timer, fails ? "native completion" : "auto completion");
+        assert.deepEqual(starts, fails ? [[], ["timer", 42]] : [[]]);
+        if (!fails) assert.equal(h.manager.startAdSchedule(), pending.promise);
+    }
+});
+
+test("an overlapping native call cannot retry a rejected auto-start against stale state", async (t) => {
+    for (const invalidate of [
+        (h) => h.manager.loadWithAdSchedule(liveSchedule("")),
+        (h) => h.owner.memoizedProps.liveId++,
+        (h) => h.calls[0].schedule.adBreaks[0].adSources.push({ id: "late" }),
+        (h, registry) => registry.delete(h.container),
+        (h) => (h.manager.loadWithAdSchedule = () => {}),
+        (h) => (h.manager.startAdSchedule = () => {}),
+        (h, registry, win) => setEnabled(win, false),
+    ]) {
+        const win = createPage(t);
+        win.eval(source);
+        const h = createScheduleHarness(win);
+        const registry = new win.WeakMap();
+        const pending = Promise.withResolvers();
+        let starts = 0;
+        h.manager.startAdSchedule = () => {
+            starts++;
+            return pending.promise;
+        };
+        registry.set(h.container, h.manager);
+        h.manager.loadWithAdSchedule(liveSchedule("w_live_chzzk_naver_va_mid"));
+        await Promise.resolve();
+        assert.equal(starts, 1);
+        const timer = h.manager.startAdSchedule();
+        invalidate(h, registry, win);
+        const failure = new Error("stale auto-start");
+        pending.reject(failure);
+        await assert.rejects(timer, (error) => error === failure);
+        assert.equal(starts, 1);
+    }
+});

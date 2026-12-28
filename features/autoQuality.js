@@ -72,7 +72,8 @@
     } = CheeseSpanner.utils;
     const scheduleDomApply = createThrottledDomSync(
         () => requestQualityApplyBurst(RECOVERY_BURST_WINDOW_MS),
-        DOM_APPLY_THROTTLE_MS
+        DOM_APPLY_THROTTLE_MS,
+        "자동 화질"
     );
     const stopIfContextLost = createContextLossGuard(() => {
         teardownRuntime();
@@ -343,6 +344,7 @@
         if (domObserver) return;
 
         domObserver = createMutationObserverSync({
+            feature: "자동 화질",
             onMutations(mutations) {
                 handlePageChange();
                 if (!isEnabled()) return;

@@ -270,6 +270,7 @@
                             const json = await fetchJson(
                                 `${API_BASE}/v1/categories/${encodeURIComponent(category.categoryType)}/${encodeURIComponent(category.categoryId)}/info`,
                                 {
+                                    monitorFeature: "방송 목록",
                                     headers: { Accept: "application/json" },
                                     signal: request.controller.signal,
                                     timeoutMs: Math.min(3000, remainingMs),
@@ -364,6 +365,7 @@
                 const params = new URLSearchParams({ keyword: query, size: String(CATEGORY_SEARCH_RESULT_LIMIT) });
                 request.promise = (async () => {
                     const json = await fetchJson(`${CATEGORY_SEARCH_URL}?${params.toString()}`, {
+                        monitorFeature: "방송 목록",
                         headers: { Accept: "application/json" },
                         signal: request.controller.signal,
                     });
@@ -514,6 +516,7 @@
             const request = { controller: new AbortController(), consumers: new Set([consumer]), promise: null };
             pageRequests.set(url, request);
             request.promise = fetchJson(url, {
+                monitorFeature: "방송 목록",
                 headers: { Accept: "application/json" },
                 signal: request.controller.signal,
             })
@@ -799,6 +802,7 @@
             if (followerInflight.has(channelId)) return followerInflight.get(channelId).promise;
             const request = { generation: followerGeneration, controller: new AbortController(), promise: null };
             request.promise = fetchJson(`${API_BASE}/v1/channels/${encodeURIComponent(channelId)}/followers/count`, {
+                monitorFeature: "방송 목록",
                 headers: { Accept: "application/json" },
                 signal: request.controller.signal,
             })
@@ -844,6 +848,7 @@
                 let grade = "";
                 try {
                     const json = await fetchJson(`${API_BASE}/v1/channels/${channelId}`, {
+                        monitorFeature: "방송 목록",
                         signal: request.controller.signal,
                         timeoutMs: 3000,
                     });

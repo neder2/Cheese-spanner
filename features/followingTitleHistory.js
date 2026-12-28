@@ -515,6 +515,7 @@
         lastFetches.set(candidate.channelId, { requestedAt: Date.now() });
 
         fetchJson(`${LIVE_DETAIL_API_BASE}/${encodeURIComponent(candidate.channelId)}/live-detail`, {
+            monitorFeature: "방제 이력",
             signal: controller.signal,
             timeoutMs: FETCH_TIMEOUT_MS,
         })
@@ -866,9 +867,10 @@
         runtimeInstalled = true;
         runtimeGeneration += 1;
         injectStyles();
-        liveSearchSync = createThrottledDomSync(syncCandidates, LIVE_SEARCH_THROTTLE_MS);
+        liveSearchSync = createThrottledDomSync(syncCandidates, LIVE_SEARCH_THROTTLE_MS, "방제 이력");
         removePageChangeDetection = startPageChangeDetection(handlePageChange);
         domObserver = createMutationObserverSync({
+            feature: "방제 이력",
             onMutations(mutations) {
                 if (stopIfContextLost()) return;
                 if (!isFollowingRoute()) {

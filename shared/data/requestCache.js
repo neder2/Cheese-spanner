@@ -25,7 +25,9 @@
         function fetchCachedRequest(cache, key, request, { signal, maxEntries, ttlMs, timeoutMs }) {
             if (signal?.aborted) return Promise.reject(createAbortError());
             let entry = cache.get(key);
-            if (!isReusableCacheEntry(entry, ttlMs)) {
+            const reused = isReusableCacheEntry(entry, ttlMs);
+            globalThis.CheeseSpanner?.resourceMetrics?.cache(reused, Boolean(entry?.settled));
+            if (!reused) {
                 entry = { controller: new AbortController(), consumers: 0, settled: false, fetchedAt: 0 };
                 const pending = entry;
                 pending.promise = Promise.resolve()
@@ -118,7 +120,16 @@
         function fetchChannelVideoPage(
             channelId,
             page,
-            { request, signal, shared, timeoutMs = defaultTimeoutMs, beforeFetch, sortType = "LATEST", videoType = "" }
+            {
+                request,
+                signal,
+                shared,
+                monitorFeature,
+                timeoutMs = defaultTimeoutMs,
+                beforeFetch,
+                sortType = "LATEST",
+                videoType = "",
+            }
         ) {
             const load = async (requestSignal, requestTimeoutMs) => {
                 if (beforeFetch) await beforeFetch(page, requestSignal);
@@ -131,6 +142,7 @@
                 if (videoType) params.set("videoType", videoType);
                 const url = `https://api.chzzk.naver.com/service/v1/channels/${encodeURIComponent(channelId)}/videos?${params}`;
                 const json = await request(url, {
+                    monitorFeature,
                     headers: { Accept: "application/json" },
                     signal: requestSignal,
                     timeoutMs: requestTimeoutMs,

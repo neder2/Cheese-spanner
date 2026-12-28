@@ -17,10 +17,17 @@
             resize = null;
         let viewportLayer = false,
             ownsPopover = false,
+            modeObserver = null,
             dockBounds = null;
         const viewportBounds = () => ({ left: 0, top: 0, width: window.innerWidth, height: window.innerHeight });
         const layoutBounds = () => (viewportLayer ? viewportBounds() : host?.getBoundingClientRect());
-        const freeActive = () => state.freeLayoutEnabled && viewportLayer && !document.fullscreenElement;
+        const suspended = () =>
+            Boolean(
+                document.fullscreenElement ||
+                native?.matches(".pip_mode, .miniplayer") ||
+                host?.matches(".pip_mode, .miniplayer")
+            );
+        const freeActive = () => state.freeLayoutEnabled && viewportLayer && !suspended();
         function closeViewportLayer() {
             viewportLayer = false;
             if (!ownsPopover) return;
@@ -35,7 +42,7 @@
             onLayerChange();
         }
         function syncViewportLayer() {
-            if (!state.freeLayoutEnabled || document.fullscreenElement) {
+            if (!state.freeLayoutEnabled || suspended()) {
                 closeViewportLayer();
                 return false;
             }
@@ -72,27 +79,64 @@
             cancelGesture();
             positionCells();
         }
-        function boxRect(id, rect, bounds = layoutBounds()) {
+        function onModeChange() {
+            if (!host || host.hasAttribute("data-bcmv-suspended") === suspended()) return;
+            cancelGesture();
+            positionCells();
+        }
+        function onLayerToggle(event) {
+            if (
+                event.target !== host ||
+                event.newState !== "closed" ||
+                !ownsPopover ||
+                !viewportLayer ||
+                !host.isConnected ||
+                native?.parentElement !== host ||
+                overlay?.parentElement !== host ||
+                host.matches(":popover-open")
+            )
+                return;
+            // A temporary display mode must keep the user's preference and saved window positions.
+            const temporary = suspended();
+            if (!temporary) state.freeLayoutEnabled = false;
+            cancelGesture();
+            positionCells();
+            if (!temporary) {
+                persistSession();
+                onError("자유 배치 종료");
+            }
+        }
+        function videoPosition(id) {
+            return (
+                (pointerDrag?.player.id === id && pointerDrag.position) ||
+                state.channels.find((entry) => entry.id === id)?.position || [0.5, 0.5]
+            );
+        }
+        function alignVideo(surface, id, position) {
+            const value = position ? `${position[0] * 100}% ${position[1] * 100}%` : "";
+            if (surface.style.getPropertyValue("--bcmv-video-position") === value) return;
+            surface.style.setProperty("--bcmv-video-position", value);
             const video = players.get(id)?.video;
-            if (!bounds?.width || !bounds.height) return rect;
-            const ratio =
-                video?.videoWidth > 0 && video?.videoHeight > 0 ? video.videoWidth / video.videoHeight : 16 / 9;
-            const [x, y, w, h] = rect;
-            const width = Math.min(w, (h * bounds.height * ratio) / bounds.width);
-            const height = Math.min(h, (w * bounds.width) / ratio / bounds.height);
-            const position = freeActive()
-                ? [0.5, 0.5]
-                : (pointerDrag?.player.id === id && pointerDrag.position) ||
-                  state.channels.find((entry) => entry.id === id)?.position || [0.5, 0.5];
-            return [x + (w - width) * position[0], y + (h - height) * position[1], width, height];
+            if (video?.hasAttribute("data-bcz-zoomed")) root.playerZoom?.refreshAlignment?.(video);
+        }
+        function fittedVideoRect(id, rect, bounds = layoutBounds()) {
+            const aspect = view.videoAspect(players.get(id)?.video);
+            return model.fitWindow(rect, bounds, aspect, freeActive() ? undefined : videoPosition(id));
         }
         function positionCells(tree = dragState?.previewTree || state.dockTree) {
             if (!overlay || !host || !tree) return;
+            const inactive = suspended();
+            const modeChanged = host.hasAttribute("data-bcmv-suspended") !== inactive;
+            const wasFloating = viewportLayer;
+            host.toggleAttribute("data-bcmv-suspended", inactive);
+            overlay.hidden = inactive && !overlay.contains(document.fullscreenElement);
             const migrated = syncViewportLayer();
+            if (modeChanged && wasFloating === viewportLayer) onLayerChange();
             const free = freeActive();
             const layout = free ? model.freeLayout(state) : model.splitLayout(tree);
-            const bounds = layoutBounds();
+            const bounds = free && layoutBounds();
             host.toggleAttribute("data-bcmv-free", free);
+            host.toggleAttribute("data-bcmv-motion", !inactive && !free && !resize && state.channels.length > 1);
             for (const cell of overlay.querySelectorAll(".bcmv-cell")) {
                 const id = cell.dataset.bcmvChannel,
                     leaf = layout.cells.find((item) => item.id === id);
@@ -100,7 +144,8 @@
                 const preview =
                     (pointerDrag?.player.id === id && pointerDrag.freeRect) ||
                     (resize?.free && resize.player.id === id && resize.preview);
-                const [x, y, w, h] = preview || boxRect(id, leaf.rect, bounds);
+                // In split mode the player owns the entire cell. Only the picture moves within its margins.
+                const rect = free ? preview || fittedVideoRect(id, leaf.rect, bounds) : leaf.rect;
                 const layer = 2 + layout.cells.indexOf(leaf) * 2;
                 const name = cell.querySelector(".bcmv-name");
                 const hint = free
@@ -108,20 +153,16 @@
                     : "우클릭으로 음소거 전환 · 드래그하여 위치 이동 · Alt + 드래그로 박스 안 이동";
                 if (name && name.title !== hint) name.title = hint;
                 cell.style.zIndex = free ? String(layer + Number(id === routeId)) : "";
-                if (free) {
+                if (!inactive && (free || state.channels.length > 1)) {
                     cell.tabIndex = 0;
                     cell.setAttribute("aria-label", `${players.get(id)?.name || id.slice(0, 8)} 화면 · 방향키로 이동`);
                 } else {
                     cell.removeAttribute("tabindex");
                     cell.removeAttribute("aria-label");
                 }
-                Object.assign(cell.style, {
-                    left: x * 100 + "%",
-                    top: y * 100 + "%",
-                    width: w * 100 + "%",
-                    height: h * 100 + "%",
-                });
+                view.positionRect(cell, rect);
                 if (id === routeId) {
+                    const [x, y, w, h] = rect;
                     host.style.setProperty("--bcmv-main-left", x * 100 + "%");
                     host.style.setProperty("--bcmv-main-top", y * 100 + "%");
                     host.style.setProperty("--bcmv-main-width", w * 100 + "%");
@@ -129,10 +170,11 @@
                     if (free) host.style.setProperty("--bcmv-main-layer", String(layer));
                     else host.style.removeProperty("--bcmv-main-layer");
                 }
+                alignVideo(id === routeId ? host : cell, id, free ? null : videoPosition(id));
                 if (!dragState) {
                     for (const corner of ["nw", "ne", "sw", "se"]) {
                         const existing = cell.querySelector(`[data-corner="${corner}"]`);
-                        if (!free && !cornerEdges(id, corner, tree).length) {
+                        if (inactive || (!free && !cornerEdges(id, corner, tree).length)) {
                             existing?.remove();
                             continue;
                         }
@@ -149,15 +191,16 @@
             }
             if (dragState) return;
             const grid = overlay.querySelector(".bcmv-grid");
+            const handles = inactive ? [] : layout.handles;
             for (const handle of grid.querySelectorAll(".bcmv-separator"))
-                if (!layout.handles.some((item) => item.key === handle.dataset.path)) handle.remove();
-            for (const item of layout.handles) {
+                if (!handles.some((item) => item.key === handle.dataset.path)) handle.remove();
+            for (const item of handles) {
                 let handle = grid.querySelector('[data-path="' + item.key + '"]');
                 if (!handle) {
                     handle = el("div", "bcmv-separator");
                     handle.dataset.path = item.key;
                     if (item.key !== "bottom") handle.tabIndex = 0;
-                    handle.setAttribute("role", "separator");
+                    view.bindDividerControls(handle, item.key, getDivider, commitDivider);
                     grid.append(handle);
                 }
                 if (handle.dataset.axis !== item.axis) handle.dataset.axis = item.axis;
@@ -167,42 +210,16 @@
             if (migrated) persistSession();
         }
         function rememberWindows(source = viewportLayer ? dockBounds : host?.getBoundingClientRect()) {
-            if (
-                !host ||
-                document.fullscreenElement ||
-                !source?.width ||
-                !source.height ||
-                !window.innerWidth ||
-                !window.innerHeight
-            )
+            if (!host || suspended() || !source?.width || !source.height || !window.innerWidth || !window.innerHeight)
                 return false;
             const legacy = state.freeWindowSpace !== "viewport";
-            const stored = new Set(state.freeWindows.map((cell) => cell.id));
             const viewport = viewportBounds();
-            const place = (id, rect) => model.toViewportWindow(boxRect(id, rect, source), source, viewport);
-            const overlaps = (a, b) =>
-                Math.min(a[0] + a[2], b[0] + b[2]) - Math.max(a[0], b[0]) > 1e-6 &&
-                Math.min(a[1] + a[3], b[1] + b[3]) - Math.max(a[1], b[1]) > 1e-6;
-            // 저장한 자유 창(앞쪽)은 겹침까지 그대로 두고, 자유 창이 없는 방송만 배치 칸에서 자리를 받아요. 자기 칸이
-            // 이미 다른 자유 창에 덮여 있으면(예: 목록에 없는 방송으로 이동해 메인 자리를 내준 이전 메인) 빈 칸이나
-            // 자유 창이 옮겨 가 비어 있는 칸을 순서대로 찾고, 모두 덮여 있을 때만 자기 칸에 둬요.
-            const spare = model
-                .treeLayout(state.dockTree)
-                .cells.filter((leaf) => !leaf.id || stored.has(leaf.id))
-                .map((leaf) => leaf.rect);
-            const windows = [];
-            for (const { id, rect } of model.freeLayout(state).cells) {
-                if (stored.has(id)) {
-                    windows.push({ id, rect: legacy ? place(id, rect) : rect });
-                    continue;
-                }
-                const free = [rect, ...spare]
-                    .map((candidate) => place(id, candidate))
-                    .find((candidate) => !windows.some((cell) => overlaps(cell.rect, candidate)));
-                windows.push({ id, rect: free || place(id, rect) });
-            }
+            const place = (id, rect) => model.toViewportWindow(fittedVideoRect(id, rect, source), source, viewport);
+            const stored = model.normalizeWindows(state.freeWindows, state.channels);
+            const saved = legacy ? stored.map(({ id, rect }) => ({ id, rect: place(id, rect) })) : stored;
+            const windows = model.placeWindows(model.treeLayout(state.dockTree).cells, saved, place);
             const changed = legacy || !model.sameWindows(state.freeWindows, windows);
-            if (!model.sameWindows(state.freeWindows, windows)) state.freeWindows = windows;
+            if (changed) state.freeWindows = windows;
             state.freeWindowSpace = "viewport";
             return changed;
         }
@@ -229,7 +246,7 @@
             )
                 return null;
             const { columns, rows } = model.autoSplits();
-            const rect = boxRect(null, [0, 0, 1 - columns[1], rows[0]], dockBounds);
+            const rect = fittedVideoRect(null, [0, 0, 1 - columns[1], rows[0]], dockBounds);
             const [, , width, height] = model.toViewportWindow(rect, dockBounds, bounds);
             return model.moveWindow(
                 [clientX / bounds.width - width / 2, clientY / bounds.height - height / 2, width, height],
@@ -289,6 +306,14 @@
             state.customLayout = true;
             positionCells();
         }
+        function getDivider(key) {
+            if (!overlay || resize || pointerDrag || freeActive()) return null;
+            return model.splitLayout(state.dockTree).handles.find((item) => item.key === key);
+        }
+        function commitDivider(handle, value) {
+            adjustSplit(handle, value);
+            persistSession();
+        }
         function endDrag() {
             const active = Boolean(dragState || pointerDrag?.position || pointerDrag?.freeRect);
             if (active) suppressDragClick = true;
@@ -307,12 +332,20 @@
             gesture?.guide?.remove();
             host?.removeAttribute("data-bcmv-positioning");
             overlay?.removeAttribute("data-dragging");
-            overlay?.querySelectorAll("[data-drag-source]").forEach((cell) => cell.removeAttribute("data-drag-source"));
             window.removeEventListener("blur", endDrag);
             if (active) positionCells();
         }
         function onPointerDown(event) {
-            if (!state.active || !overlay) return;
+            if (
+                !state.active ||
+                !overlay ||
+                suspended() ||
+                event.defaultPrevented ||
+                event.ctrlKey ||
+                event.metaKey ||
+                event.shiftKey
+            )
+                return;
             suppressDragClick = false;
             if (event.button === 0) onFocus(event);
             if (event.target.closest(".bcmv-corner")) {
@@ -349,7 +382,7 @@
                     (item) => item.id === player.id
                 );
             const entry = state.channels.find((item) => item.id === player.id);
-            const fitted = leaf && boxRect(player.id, leaf.rect, bounds);
+            const fitted = (event.altKey || freeActive()) && leaf && fittedVideoRect(player.id, leaf.rect, bounds);
             if ((event.altKey || freeActive()) && (!fitted || !bounds.width || !bounds.height)) return;
             pointerDrag = {
                 player,
@@ -415,21 +448,17 @@
             dragId = player.id;
             const grid = overlay.querySelector(".bcmv-grid"),
                 guide = el("div", "bcmv-drop-preview");
-            guide.append(el("span", "", "여기로 이동"));
             guide.hidden = true;
             guide.setAttribute("aria-hidden", "true");
             grid.append(guide);
             dragState = {
                 source: dragId,
                 rect: grid.getBoundingClientRect(),
-                cells: model
-                    .treeLayout(state.dockTree)
-                    .cells.map((leaf) => ({ ...leaf, hitRect: leaf.id ? boxRect(leaf.id, leaf.rect) : leaf.rect })),
+                cells: model.treeLayout(state.dockTree).cells,
                 tree: state.dockTree,
                 target: null,
                 guide,
             };
-            overlay.querySelector(`[data-bcmv-channel="${player.id}"]`).setAttribute("data-drag-source", "");
             overlay.setAttribute("data-dragging", "");
         }
         function dragTarget(event) {
@@ -446,18 +475,12 @@
             );
             if (row) return { ...row, key: row.path + ":" + row.side };
             let leaf,
-                rx = 0.5,
-                ry = 0.5;
+                side = "center";
             if (rect.width > 0 && rect.height > 0) {
-                const x = (event.clientX - rect.left) / rect.width,
-                    y = (event.clientY - rect.top) / rect.height;
-                leaf =
-                    cells.find(({ hitRect: [l, t, w, h] }) => x >= l && x < l + w && y >= t && y < t + h) ||
-                    cells.find(({ rect: [l, t, w, h] }) => x >= l && x < l + w && y >= t && y < t + h);
-                if (leaf) {
-                    rx = (x - leaf.hitRect[0]) / leaf.hitRect[2];
-                    ry = (y - leaf.hitRect[1]) / leaf.hitRect[3];
-                }
+                const target = model.splitDropAt(cells, rect, event.clientX, event.clientY);
+                if (!target) return null;
+                leaf = target.cell;
+                side = target.side;
             } else {
                 const id = event.target.closest?.("[data-bcmv-channel]")?.dataset.bcmvChannel;
                 leaf = cells.find((item) => item.id === id);
@@ -467,13 +490,7 @@
                 const move = model.moveMainTree(dragState.tree, routeId, leaf.id, leaf.path);
                 return move ? { ...leaf, ...move, key: "main:" + move.path, mainMove: true } : null;
             }
-            const edges = [
-                ["left", rx],
-                ["right", 1 - rx],
-                ["top", ry],
-                ["bottom", 1 - ry],
-            ].sort((a, b) => a[1] - b[1]);
-            const side = leaf.id === null ? "fill" : edges[0][1] < 0.25 ? edges[0][0] : "center";
+            if (leaf.id === null) side = "fill";
             return { ...leaf, side, key: leaf.path + ":" + side };
         }
         function previewDrop(target) {
@@ -497,13 +514,7 @@
             dragState.previewTree = next;
             positionCells(next);
             const allocated = main ? target.rect : model.treeLayout(next).cells.find((leaf) => leaf.id === source).rect;
-            const [x, y, width, height] = boxRect(main ? routeId : source, allocated);
-            Object.assign(guide.style, {
-                left: x * 100 + "%",
-                top: y * 100 + "%",
-                width: width * 100 + "%",
-                height: height * 100 + "%",
-            });
+            view.positionRect(guide, allocated);
             const labels = {
                 left: "왼쪽에 배치",
                 right: "오른쪽에 배치",
@@ -513,10 +524,7 @@
                 fill: "빈 공간에 배치",
                 center: "이 위치로 이동",
             };
-            text(
-                guide.firstElementChild,
-                main ? "메인으로 전환" : target.mainMove ? `메인 ${labels[target.side]}` : labels[target.side]
-            );
+            text(guide, main ? "메인으로 전환" : target.mainMove ? `메인 ${labels[target.side]}` : labels[target.side]);
             guide.hidden = false;
         }
         function onPointerMove(event) {
@@ -531,14 +539,8 @@
                 gesture.started = true;
                 if (gesture.free) host.setAttribute("data-bcmv-positioning", "");
                 else if (gesture.internal) {
-                    const [x, y, width, height] = gesture.region;
                     gesture.guide = el("div", "bcmv-position-guide", "박스 안 이동 · 우클릭 취소");
-                    Object.assign(gesture.guide.style, {
-                        left: x * 100 + "%",
-                        top: y * 100 + "%",
-                        width: width * 100 + "%",
-                        height: height * 100 + "%",
-                    });
+                    view.positionRect(gesture.guide, gesture.region);
                     overlay.append(gesture.guide);
                     host.setAttribute("data-bcmv-positioning", "");
                 } else beginDrag(gesture.player);
@@ -603,13 +605,29 @@
             endDrag();
             if (started && target) {
                 if (target.id === routeId && target.side === "center") swap(source, target.id);
-                else if (model.validTree(next, state.channels)) {
-                    moveSlotAudio(state.dockTree, next, source, target.id, target.mainMove ? "group" : target.side);
-                    state.dockTree = next;
-                    state.customLayout = true;
-                    positionCells();
-                    persistSession();
-                }
+                else commitDock(next, source, target.id, target.mainMove ? "group" : target.side);
+            }
+        }
+        function commitDock(next, source, target, side) {
+            if (!next || !model.validTree(next, state.channels)) return;
+            moveSlotAudio(state.dockTree, next, source, target, side);
+            state.dockTree = next;
+            state.customLayout = true;
+            positionCells();
+            persistSession();
+        }
+        function moveByKey(id, direction) {
+            const tree = state.dockTree;
+            const target = model.nearestCell(model.treeLayout(tree).cells, id, direction);
+            if (!target) return;
+            // Moving a focused cell should never navigate away from the current broadcast.
+            if (id === routeId || target.id === routeId) {
+                const other = id === routeId ? target.id : id;
+                const move = model.moveMainTree(tree, routeId, other, target.path);
+                commitDock(move?.tree, routeId, other, "group");
+            } else {
+                const side = target.id === null ? "fill" : "center";
+                commitDock(model.dockTree(tree, id, target.id, side, routeId, target.path), id, target.id, side);
             }
         }
         function onResizeStart(event) {
@@ -617,8 +635,7 @@
             if (!handle || event.button !== 0 || event.isPrimary === false || dragId) return;
             event.preventDefault();
             cancelResize();
-            const layout = model.splitLayout(state.dockTree);
-            const item = layout.handles.find((entry) => entry.key === handle.dataset.path);
+            const item = getDivider(handle.dataset.path);
             if (!item) return;
             if (item.key === "bottom") {
                 // The grip disappears mid-drag. Keep the existing gesture cancellation on the stable overlay.
@@ -631,6 +648,7 @@
             overlay.querySelector(".bcmv-grid").append(guide);
             resize = {
                 handle: item,
+                divider: handle,
                 bounds: overlay.querySelector(".bcmv-grid").getBoundingClientRect(),
                 startX: event.clientX,
                 startY: event.clientY,
@@ -657,11 +675,17 @@
                 event.preventDefault();
                 event.stopPropagation();
                 corner.focus({ preventScroll: true });
+                corner.setAttribute("data-dragging", "");
                 resize = {
                     free: true,
+                    grip: corner,
                     player,
                     corner: corner.dataset.corner,
-                    leaf: boxRect(id, model.freeLayout(state).cells.find((cell) => cell.id === id).rect, bounds),
+                    leaf: fittedVideoRect(
+                        id,
+                        model.freeLayout(state).cells.find((cell) => cell.id === id).rect,
+                        bounds
+                    ),
                     rect: bounds,
                     startX: event.clientX,
                     startY: event.clientY,
@@ -686,7 +710,9 @@
             guide.dataset.axis = edges[0].axis;
             grid.append(guide);
             const leaf = model.treeLayout(state.dockTree).cells.find((item) => item.id === id);
+            corner.setAttribute("data-dragging", "");
             resize = {
+                grip: corner,
                 corner: corner.dataset.corner,
                 edges,
                 leaf: leaf.rect,
@@ -705,6 +731,20 @@
             window.addEventListener("blur", cancelResize);
             overlay.tabIndex = -1;
             overlay.focus({ preventScroll: true });
+        }
+        function drawSnapGuide(handle, result) {
+            const { guide } = resize;
+            guide.hidden = result.locked === null || result.value === 1;
+            if (guide.hidden) return;
+            const vertical = handle.axis === "columns";
+            const [x, y, w, h] = handle.region;
+            guide.dataset.axis = handle.axis;
+            Object.assign(guide.style, {
+                left: (vertical ? x + w * result.value : x) * 100 + "%",
+                top: (vertical ? y : y + h * result.value) * 100 + "%",
+                width: vertical ? "" : w * 100 + "%",
+                height: vertical ? h * 100 + "%" : "",
+            });
         }
         function onCornerMove(event) {
             const { leaf, rect, corner, tree, edges, startX, startY } = resize;
@@ -730,14 +770,7 @@
                     old.value
                 );
                 next = model.resizeSplit(next, current, result.value);
-                if (result.locked !== null) {
-                    resize.guide.dataset.axis = old.axis;
-                    resize.guide.style.cssText = "";
-                    resize.guide.style[vertical ? "left" : "top"] =
-                        (current.region[vertical ? 0 : 1] + current.region[vertical ? 2 : 3] * result.value) * 100 +
-                        "%";
-                    resize.guide.hidden = false;
-                }
+                if (result.locked !== null) drawSnapGuide(current, result);
             }
             state.dockTree = next;
             state.customLayout = true;
@@ -765,24 +798,13 @@
                 onCornerMove(event);
                 return;
             }
-            const { handle, bounds: rect } = resize,
-                axis = handle.axis;
-            const horizontal = axis === "columns",
-                region = handle.region;
-            const pixels = (horizontal ? rect.width : rect.height) * (horizontal ? region[2] : region[3]);
-            const start =
-                (horizontal ? rect.left : rect.top) + (horizontal ? rect.width * region[0] : rect.height * region[1]);
-            const raw =
-                handle.key === "bottom"
-                    ? 1 + (event.clientY - resize.startY) / pixels
-                    : ((horizontal ? event.clientX : event.clientY) - start) / pixels;
-            const result = model.snapRatio(handle, raw, pixels, resize.locked, handle.value);
+            const { handle, divider, bounds, startX, startY, locked } = resize;
+            const result = model.dragSplitRatio(handle, bounds, event.clientX - startX, event.clientY - startY, locked);
             resize.locked = result.locked;
-            resize.guide.hidden = result.locked === null;
-            resize.guide.style[horizontal ? "left" : "top"] =
-                ((horizontal ? region[0] : region[1]) + (horizontal ? region[2] : region[3]) * result.value) * 100 +
-                "%";
+            drawSnapGuide(handle, result);
             adjustSplit(handle, result.value, resize.tree);
+            // Folding a row can reuse its divider for the perpendicular split.
+            divider.toggleAttribute("data-dragging", divider.dataset.axis === handle.axis);
         }
         function cancelResize(event) {
             if (
@@ -797,7 +819,6 @@
                     state.dockTree = resize.tree;
                     state.customLayout = resize.custom;
                 }
-                positionCells();
             }
             endResize(false);
         }
@@ -819,14 +840,14 @@
             if (changed) persistSession();
             const gesture = resize;
             resize?.guide?.remove();
+            resize?.divider?.removeAttribute("data-dragging");
+            resize?.grip?.removeAttribute("data-dragging");
             resize = null;
             gesture?.capture?.removeEventListener("lostpointercapture", cancelResize);
             if (gesture?.capture?.hasPointerCapture?.(gesture.pointerId))
                 gesture.capture.releasePointerCapture(gesture.pointerId);
-            if (changed) {
-                positionCells();
-                syncPanelOrder();
-            }
+            if (gesture) positionCells();
+            if (changed) syncPanelOrder();
             window.removeEventListener("pointermove", onResizeMove);
             window.removeEventListener("pointerup", endResize);
             window.removeEventListener("pointercancel", cancelResize);
@@ -847,18 +868,14 @@
             const direction = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[
                 event.key
             ];
-            if (
-                freeActive() &&
-                direction &&
-                !event.altKey &&
-                !event.ctrlKey &&
-                !event.metaKey &&
-                (corner || event.target.matches(".bcmv-cell"))
-            ) {
-                event.preventDefault();
-                event.stopPropagation();
-                const id = event.target.closest(".bcmv-cell").dataset.bcmvChannel;
-                const rect = boxRect(id, model.freeLayout(state).cells.find((cell) => cell.id === id).rect);
+            if (!direction || event.altKey || event.ctrlKey || event.metaKey || suspended() || pointerDrag || resize)
+                return;
+            if (!corner && !event.target.matches(".bcmv-cell[tabindex]")) return;
+            event.preventDefault();
+            event.stopPropagation();
+            const id = event.target.closest(".bcmv-cell").dataset.bcmvChannel;
+            if (freeActive()) {
+                const rect = fittedVideoRect(id, model.freeLayout(state).cells.find((cell) => cell.id === id).rect);
                 const [dx, dy] = direction.map((value) => value * (event.shiftKey ? 0.05 : 0.01));
                 setWindowRect(
                     id,
@@ -870,35 +887,22 @@
                 persistSession();
                 return;
             }
-            if (corner && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(event.key)) {
-                const id = corner.closest(".bcmv-cell").dataset.bcmvChannel;
+            if (corner) {
                 const axis = event.key === "ArrowLeft" || event.key === "ArrowRight" ? "columns" : "rows";
                 const handle = cornerEdges(id, corner.dataset.corner).find((item) => item.axis === axis);
-                event.preventDefault();
-                event.stopPropagation();
-                if (handle) {
-                    adjustSplit(handle, handle.value + (["ArrowLeft", "ArrowUp"].includes(event.key) ? -0.01 : 0.01));
-                    persistSession();
-                }
-                return;
-            }
-            const handle = event.target.closest(".bcmv-separator");
-            if (!handle) return;
-            const item = model.treeLayout(state.dockTree).handles.find((entry) => entry.key === handle.dataset.path);
-            if (!item) return;
-            const step = { ArrowLeft: -1, ArrowUp: -1, ArrowRight: 1, ArrowDown: 1 }[event.key];
-            if (!step) return;
-            event.preventDefault();
-            event.stopPropagation();
-            adjustSplit(item, Math.min(item.value + step * 0.01, item.upper));
-            persistSession();
+                if (handle)
+                    commitDivider(handle, handle.value + (["ArrowLeft", "ArrowUp"].includes(event.key) ? -0.01 : 0.01));
+            } else moveByKey(id, direction);
         }
 
         function release() {
             cancelResize();
             endDrag();
             window.removeEventListener("resize", onViewportChange);
-            document.removeEventListener("fullscreenchange", onViewportChange);
+            document.removeEventListener("fullscreenchange", onModeChange);
+            modeObserver?.disconnect();
+            modeObserver = null;
+            host?.removeEventListener("toggle", onLayerToggle);
             closeViewportLayer();
             host?.removeEventListener("pointerdown", onPointerDown, true);
             host?.removeEventListener("click", onHostClick, true);
@@ -906,7 +910,10 @@
             host?.removeEventListener("focusin", onFocus);
             document.removeEventListener("visibilitychange", onVisibility);
             host?.removeAttribute("data-bcmv-free");
+            host?.removeAttribute("data-bcmv-suspended");
+            host?.removeAttribute("data-bcmv-motion");
             host?.style.removeProperty("--bcmv-main-layer");
+            if (host) alignVideo(host, routeId, null);
             overlay?.removeEventListener("keydown", onKey);
             host = native = overlay = null;
             dockBounds = null;
@@ -923,7 +930,11 @@
             host.addEventListener("focusin", onFocus);
             document.addEventListener("visibilitychange", onVisibility);
             window.addEventListener("resize", onViewportChange);
-            document.addEventListener("fullscreenchange", onViewportChange);
+            document.addEventListener("fullscreenchange", onModeChange);
+            host.addEventListener("toggle", onLayerToggle);
+            modeObserver = new MutationObserver(onModeChange);
+            for (const node of [host, native])
+                modeObserver.observe(node, { attributes: true, attributeFilter: ["class"] });
             overlay.addEventListener("keydown", onKey);
         }
         function cancelPointer() {

@@ -1285,6 +1285,25 @@ async function addAuxiliary(f, channel, box = { left: 950, top: 60, width: 400, 
     };
 }
 
+test("zoom keeps a narrow split video aligned inside the cell when its Alt-drag position changes", async (t) => {
+    const f = fixture(t);
+    const a = await addAuxiliary(f, "channel-a", { left: 720, top: 0, width: 240, height: 540 });
+    a.video.style.objectPosition = "50% 0%";
+    a.wheel();
+    closeTo(transform(a.video).y, 0);
+    a.video.style.objectPosition = "50% 100%";
+    f.w.CheeseSpanner.playerZoom.refreshAlignment(a.video);
+    closeTo(transform(a.video).scale, 1.2);
+    closeTo(transform(a.video).y, -108);
+    a.setPercent(500);
+    const bottom = (540 - 135) * 5;
+    const offset = transform(a.video).y;
+    assert.ok(offset + bottom <= 0 && offset + bottom + 135 * 5 >= 540);
+    a.reset().click();
+    assert.equal(a.video.style.objectPosition, "50% 100%");
+    assert.equal(transform(a.video).scale, 1);
+});
+
 test("multiview main and auxiliary videos zoom independently without becoming the shared main video", async (t) => {
     const f = fixture(t);
     const a = await addAuxiliary(f, "channel-a");

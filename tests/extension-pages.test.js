@@ -1035,7 +1035,7 @@ test("manifest loads shared and playback scripts in the expected worlds", () => 
 
     assert.ok(mainScript);
     assert.ok(isolatedScript);
-    assert.equal(manifest.version, "1.5.5");
+    assert.equal(manifest.version, "1.5.6");
     assert.equal(packageJson.version, manifest.version);
     assert.equal(packageLock.version, manifest.version);
     assert.equal(packageLock.packages[""].version, manifest.version);
@@ -1134,6 +1134,8 @@ test("manifest loads shared and playback scripts in the expected worlds", () => 
     assert.ok(isolatedScript.js.includes("shared/vodLiveResumeModel.js"));
     assert.ok(isolatedScript.js.includes("shared/vodDetailStore.js"));
     assert.ok(isolatedScript.js.includes("features/vodLiveResume.js"));
+    assert.ok(isolatedScript.js.indexOf("features/vodShareTime.js") > isolatedScript.js.indexOf("shared/uiTheme.js"));
+    assert.ok(!mainScript.js.includes("features/vodShareTime.js"));
     assert.ok(isolatedScript.js.indexOf("shared/vodTimeline.js") > isolatedScript.js.indexOf("content.js"));
     assert.ok(
         isolatedScript.js.indexOf("shared/vodTimeline.js") < isolatedScript.js.indexOf("shared/vodLiveResumeModel.js")
@@ -1161,6 +1163,11 @@ test("manifest loads shared and playback scripts in the expected worlds", () => 
         isolatedScript.js.indexOf("content.js") < isolatedScript.js.indexOf("features/followingPreviewTooltip.js")
     );
     assert.ok(isolatedScript.js.includes("features/chatTools.js"));
+    const badgeSettings = "features/chatTools/badgeSettings.js";
+    assert.equal(mainScript.js.includes(badgeSettings), false);
+    assert.equal(mainScript.js.includes("features/chatTools/badges.js"), false);
+    assert.ok(isolatedScript.js.indexOf(badgeSettings) > isolatedScript.js.indexOf("shared/uiTheme.js"));
+    assert.ok(isolatedScript.js.indexOf(badgeSettings) < isolatedScript.js.indexOf("features/skipControl.js"));
     assert.equal(isolatedScript.js.filter((name) => name === "features/chatTools/keywordSettings.js").length, 1);
     assert.equal(mainScript.js.includes("features/chatTools/keywordSettings.js"), false);
     assert.ok(

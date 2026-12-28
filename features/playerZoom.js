@@ -41,6 +41,8 @@
     let mainView = null;
     let nextAuxId = 0;
     const views = new Map();
+    // Moving a picture inside a fixed split cell does not trigger ResizeObserver.
+    CheeseSpanner.playerZoom.refreshAlignment = (video) => views.get(video)?.refreshAlignment();
 
     const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
     const routeKey = () => location.pathname.replace(/\/+$/, "");
@@ -160,19 +162,27 @@
             const { video, width, height, scale } = state;
             let contentWidth = width;
             let contentHeight = height;
-            if (video.videoWidth > 0 && video.videoHeight > 0 && getComputedStyle(video).objectFit === "contain") {
+            let alignX = 0.5;
+            let alignY = 0.5;
+            const style = video.videoWidth > 0 && video.videoHeight > 0 ? getComputedStyle(video) : null;
+            if (style?.objectFit === "contain") {
                 const fit = Math.min(width / video.videoWidth, height / video.videoHeight);
                 contentWidth = video.videoWidth * fit;
                 contentHeight = video.videoHeight * fit;
+                const position = style.objectPosition.match(/^([\d.]+)% ([\d.]+)%$/);
+                if (position) {
+                    alignX = Number(position[1]) / 100;
+                    alignY = Number(position[2]) / 100;
+                }
             }
-            const limit = (offset, size, content) => {
-                const margin = (size - content) / 2;
+            const limit = (offset, size, content, alignment) => {
+                const margin = (size - content) * alignment;
                 return content * scale <= size
-                    ? (size - size * scale) / 2
+                    ? (size - size * scale) * alignment
                     : clamp(offset, size - (margin + content) * scale, -margin * scale);
             };
-            state.x = limit(state.x, width, contentWidth);
-            state.y = limit(state.y, height, contentHeight);
+            state.x = limit(state.x, width, contentWidth, alignX);
+            state.y = limit(state.y, height, contentHeight, alignY);
         }
 
         function render() {
@@ -529,9 +539,13 @@
             updateControls();
         }
 
+        function refreshAlignment() {
+            if (current() && state.scale > 1 && bounds()) render();
+        }
+
         function onResize() {
             endInteractions();
-            if (current() && state.scale > 1 && bounds()) render();
+            refreshAlignment();
         }
 
         function onSourceChange() {
@@ -608,6 +622,7 @@
             },
             mounted: () => current() && (!state.toggle || state.toggle.isConnected) && panelIsMounted(),
             sync,
+            refreshAlignment,
             resetMode,
             snapshot,
             unmount,
@@ -748,6 +763,7 @@
 `
         );
         observer = createMutationObserverSync({
+            feature: "화면 확대",
             options: {
                 childList: true,
                 subtree: true,

@@ -103,7 +103,7 @@
     let discovery = null,
         routeCleanup = null,
         routeKey = "";
-    const schedule = createThrottledDomSync(sync, 160);
+    const schedule = createThrottledDomSync(sync, 160, "녹화");
 
     const enabled = () => options.videoRecorderEnabled === true;
     const currentFolder = () => settings.normalizeDownloadFolder(options.videoRecorderFolder, "");
@@ -190,6 +190,7 @@
                 ? `channels/${encodeURIComponent(id)}/live-detail`
                 : `videos/${encodeURIComponent(id)}`;
             const response = await fetchJson(`https://api.chzzk.naver.com/service/v3/${endpoint}`, {
+                monitorFeature: "녹화",
                 credentials: "omit",
                 signal: controller.signal,
                 timeoutMs: 3500,
@@ -1377,6 +1378,7 @@
         styles();
         routeKey = pathKey();
         discovery = createMutationObserverSync({
+            feature: "녹화",
             target: () => document.body,
             options: { childList: true, subtree: true },
             shouldSchedule: relevantMutations,

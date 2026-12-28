@@ -194,6 +194,7 @@
         const selector = getChatLogSelector();
         if (!selector) return;
         observer = createMutationObserverSync({
+            feature: "채팅 시각",
             target: selector,
             targetAttributeFilter: ["role", "id"],
             onTargetLost: clearTimestampMarkers,

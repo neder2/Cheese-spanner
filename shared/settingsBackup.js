@@ -51,6 +51,7 @@
         "chatKeywordFilterApplyMode",
         "chatKeywordFilterMatchMode",
         "chatKeywordFilterExactWords",
+        "chatToolsCollectionBadges",
     ]);
     // Turning these on can produce actions that cannot be undone (notifications, tabs, claims, reloads, records).
     const EFFECT_OPTION_KEYS = Object.freeze([

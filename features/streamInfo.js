@@ -342,7 +342,7 @@
         try {
             const json = await fetchJson(
                 `https://api.chzzk.naver.com/service/v3/channels/${encodeURIComponent(channel)}/live-detail`,
-                { signal: controller.signal }
+                { monitorFeature: "스트림 정보", signal: controller.signal }
             );
             if (stopIfContextLost() || controller.signal.aborted || request !== controller || !panel) return;
             if (video !== target || target.currentSrc !== source || location.pathname !== route || document.hidden) {
@@ -1072,6 +1072,7 @@
         removeRoute = startPageChangeDetection(routeChanged);
         document.addEventListener("visibilitychange", visibilityChanged);
         observer = createMutationObserverSync({
+            feature: "스트림 정보",
             onBodyReady: sync,
             onMutations(mutations) {
                 if (stopIfContextLost() || !isPlaybackRoute()) return;

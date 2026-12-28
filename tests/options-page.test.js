@@ -11,6 +11,29 @@ const {
     waitForCondition,
 } = require("./helpers/extension-page-fixture.js");
 
+test("editing another option preserves a badge selection and an explicitly empty selection from chat", async (t) => {
+    const chrome = createFakeChrome({ sync: { chatToolsCollectionBadges: "official,cheat12" } });
+    const dom = createDom("options.html", "options.html", chrome);
+    t.after(() => dom.window.close());
+    evalRepoScript(dom, "shared", "settings.js");
+    evalRepoScript(dom, "options.js");
+    const { document } = dom.window;
+    const selection = queryOption(document, "chatToolsCollectionBadges");
+    await waitForCondition(() => selection.value === "official,cheat12");
+    assert.match(document.getElementById("chatCollectionHelp").textContent, /톱니바퀴/);
+    const control = queryOption(document, "chatToolsModeratorBoxEnabled");
+    control.checked = true;
+    dispatch(dom, control, "change");
+    chrome.testState.sync.chatToolsCollectionBadges = "";
+    for (const listener of chrome.testState.storageChangeListeners)
+        listener({ chatToolsCollectionBadges: { oldValue: "official,cheat12", newValue: "" } }, "sync");
+    await waitForCondition(() => selection.value === "");
+    document.getElementById("save").click();
+    await waitForCondition(() => document.getElementById("message").textContent === "설정 저장 완료.");
+    assert.equal(chrome.testState.sync.chatToolsModeratorBoxEnabled, true);
+    assert.equal(chrome.testState.sync.chatToolsCollectionBadges, "");
+});
+
 test("nickname display saves independently and describes the verified streamer exception", async (t) => {
     const chrome = createFakeChrome({ sync: { chatDonationMessagesHidden: true } });
     const dom = createDom("options.html", "options.html", chrome);

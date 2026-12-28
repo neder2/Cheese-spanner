@@ -503,10 +503,12 @@ test("integrated split multiview follows the resized host while native chat, mod
         host.getBoundingClientRect().width > original.hostWidth,
         "shrinking chat returns usable space to the real multiview host"
     );
-    assert.ok(
-        Number(host.style.getPropertyValue("--bcmv-main-height")) > original.height,
-        "the real host ResizeObserver refits the video aspect ratio"
-    );
+    assert.equal(original.height, 1);
+    assert.equal(Number(host.style.getPropertyValue("--bcmv-main-height")), 1);
+    assert.equal(host.style.getPropertyValue("--bcmv-main-width"), "60%");
+    const secondary = doc.querySelector('.bcmv-cell:not([data-main="1"])');
+    assert.deepEqual([secondary.style.left, secondary.style.width, secondary.style.height], ["60%", "40%", "100%"]);
+    assert.equal(win.getComputedStyle(secondary.querySelector("video")).objectFit, "contain");
     assert.equal(
         win.sessionStorage.getItem("betterChzzkMultiviewSession"),
         multiview,

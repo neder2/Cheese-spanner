@@ -17,6 +17,7 @@
         MESSAGE_ID_ATTRS,
         getAttr,
         isBlindNoticeText,
+        hasNativeCollectionRole,
         getCacheMessageIdentity,
         getCacheRowReuseSignal,
     } = namespace.parser;
@@ -103,17 +104,6 @@
                 if (value) return `${attr}:${value}`;
             }
             return "";
-        }
-
-        function hasNativeCollectionRole(parsed) {
-            const message = parsed.pageSource?.message;
-            return (
-                parsed.nativeCoherent === true &&
-                ((message?.roleState === "known" &&
-                    (parsed.roomRole === "broadcaster" || parsed.roomRole === "manager")) ||
-                    (message?.verifiedState === "known" &&
-                        (parsed.verifiedMarkType === "PARTNER" || parsed.verifiedMarkType === "CHALLENGER")))
-            );
         }
 
         function isCoherentNormalMessage(parsed) {

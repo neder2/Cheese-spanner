@@ -126,7 +126,7 @@
         popupResizeObserver = null,
         routeCleanup = null;
     let popupNodes = new Set();
-    const schedule = createThrottledDomSync(sync, 160);
+    const schedule = createThrottledDomSync(sync, 160, "앰비언트 효과");
 
     function enabled() {
         return options.ambientEnabled === true;
@@ -250,11 +250,14 @@
 
     function draw() {
         if (!context || !shown() || video.readyState < HAVE_CURRENT_DATA) return;
+        const finish = CheeseSpanner.resourceMetrics?.task("앰비언트 효과");
         try {
             context.globalAlpha = hasFrame && blendable ? FRAME_BLEND : 1;
             context.drawImage(video, 0, 0, CANVAS_WIDTH, CANVAS_HEIGHT);
         } catch {
             return;
+        } finally {
+            finish?.();
         }
         blendable = !document.hidden;
         drawnAt = performance.now();
@@ -801,6 +804,7 @@
         resizeObserver = typeof ResizeObserver === "function" ? new ResizeObserver(scheduleLayout) : null;
         popupResizeObserver = typeof ResizeObserver === "function" ? new ResizeObserver(scheduleLayout) : null;
         discovery = createMutationObserverSync({
+            feature: "앰비언트 효과",
             target: () => document.body,
             options: {
                 childList: true,

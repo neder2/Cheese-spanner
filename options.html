@@ -563,6 +563,26 @@
                             <p id="playbackErrorReloadNote" class="setting-note">
                                 일시적 재생 오류 시 자동 새로고침(최대 3회). 녹화 중 보류.
                             </p>
+                            <label class="toggle-row" data-search-terms="넓은 화면 극장 모드 뷰모드 자동 전환">
+                                <span><strong>라이브 입장 시 자동 넓은 화면</strong></span>
+                                <input
+                                    type="checkbox"
+                                    data-option="liveAutoWideScreenEnabled"
+                                    aria-describedby="autoWideScreenNote"
+                                />
+                            </label>
+                            <label class="toggle-row" data-search-terms="넓은 화면 극장 모드 뷰모드 자동 전환">
+                                <span><strong>다시보기 입장 시 자동 넓은 화면</strong></span>
+                                <input
+                                    type="checkbox"
+                                    id="vodAutoWideScreenEnabled"
+                                    data-option="vodAutoWideScreenEnabled"
+                                    aria-describedby="autoWideScreenNote"
+                                />
+                            </label>
+                            <p id="autoWideScreenNote" class="setting-note">
+                                입장할 때 한 번 넓은 화면으로 전환. 시청 중 기본 화면으로 바꾸면 유지.
+                            </p>
                         </div>
                     </details>
 
@@ -1497,7 +1517,8 @@
                                 />
                             </label>
                             <p class="setting-note" id="chat-nickname-help">
-                                배지는 유지하고 닉네임만 숨김. 모아보기 대상(방송자·운영자·파트너·챌린저)의 이름은 표시.
+                                배지는 유지하고 닉네임만 숨김. 모아보기 대상(기본 방송자·운영자·파트너·챌린저)의 이름은
+                                표시.
                             </p>
                             <label class="toggle-row">
                                 <span><strong>채팅방 환영 메시지 제거</strong></span>
@@ -1535,7 +1556,10 @@
                                 />
                             </label>
                             <p class="setting-note" id="blindChatHelp">확인된 원문만 취소선으로 표시.</p>
-                            <label class="toggle-row" data-search-terms="방송자 운영자 파트너 챌린저">
+                            <label
+                                class="toggle-row"
+                                data-search-terms="방송자 운영자 파트너 챌린저 배지 뱃지 구독 후원"
+                            >
                                 <span><strong>채팅 모아보기</strong></span>
                                 <input
                                     type="checkbox"
@@ -1544,11 +1568,25 @@
                                 />
                             </label>
                             <p class="setting-note" id="chatCollectionHelp">
-                                방송자·운영자·파트너·챌린저 채팅을 모아 표시. 채팅창 오른쪽 위에서 열기.
+                                기본은 방송자·운영자·파트너·챌린저. 채팅창 오른쪽 위 모아보기 → 톱니바퀴에서 수집할 배지
+                                선택. 다시보기와 선택 공유.
+                                <input type="hidden" data-option="chatToolsCollectionBadges" data-allow-empty />
                             </p>
-                            <div class="number-grid" data-depends-on="chatToolsModeratorBoxEnabled">
-                                <label
-                                    ><span>모아보기 보관 개수</span
+                            <label class="toggle-row" data-search-terms="방송자 운영자 파트너 챌린저 되감기">
+                                <span><strong>다시보기 채팅 모아보기</strong></span>
+                                <input
+                                    type="checkbox"
+                                    data-option="vodChatCollectionEnabled"
+                                    aria-describedby="vodChatCollectionHelp"
+                                />
+                            </label>
+                            <p class="setting-note" id="vodChatCollectionHelp">
+                                채팅창에 나타난 선택 배지의 채팅을 시간순으로 표시. 시간을 누르면 해당 장면으로 이동.
+                                새로고침·영상 변경 시 초기화.
+                            </p>
+                            <div class="number-grid">
+                                <label data-depends-on="chatToolsModeratorBoxEnabled"
+                                    ><span>라이브 보관 개수</span
                                     ><input
                                         type="number"
                                         min="20"
@@ -1558,6 +1596,8 @@
                                     /><em>개</em></label
                                 >
                                 <label
+                                    data-depends-on="chatToolsModeratorBoxEnabled vodChatCollectionEnabled"
+                                    data-dependency-mode="any"
                                     ><span>모아보기 최대 높이</span
                                     ><input
                                         type="number"
@@ -1610,6 +1650,18 @@
                                 <span><strong>알림 버튼 숨기기</strong></span>
                                 <input type="checkbox" data-option="headerNotificationHidden" />
                             </label>
+                            <label class="toggle-row" data-search-terms="성능 트래픽 네트워크 사용량 요청량 FPS 진단">
+                                <span><strong>리소스 모니터 버튼 표시</strong></span>
+                                <input
+                                    type="checkbox"
+                                    data-option="resourceMonitorButtonEnabled"
+                                    aria-describedby="resourceMonitorHelp"
+                                />
+                            </label>
+                            <p class="setting-note" id="resourceMonitorHelp">
+                                치지직 상단에서 현재 탭의 확장 처리 시간·요청 수·화면 성능 확인. 미니 모드에서도
+                                측정하며 닫으면 기록 삭제.
+                            </p>
 
                             <h3 class="option-subheading">사이드바</h3>
                             <label class="toggle-row">
@@ -1862,6 +1914,17 @@
                             <p class="setting-note" id="vod-live-resume-help">
                                 로컬 라이브 시청 기록이 끊긴 지점을 다시보기 재생바에 핀으로 표시. 핀을 누르거나 그
                                 위치로 이동하면 제거. 생방 타임머신 되감기 위치는 구분하지 않음.
+                            </p>
+                            <label class="toggle-row" data-search-terms="공유하기 URL 타임스탬프 재생 시점">
+                                <span><strong>현재 시간 링크 복사</strong></span>
+                                <input
+                                    type="checkbox"
+                                    data-option="vodShareTimeEnabled"
+                                    aria-describedby="vod-share-time-help"
+                                />
+                            </label>
+                            <p class="setting-note" id="vod-share-time-help">
+                                다시보기 공유하기 창에 현재 장면부터 재생되는 링크를 복사하는 버튼 추가.
                             </p>
                             <label class="toggle-row">
                                 <span><strong>다시보기 채팅창 댓글 탭</strong></span>
@@ -2500,7 +2563,8 @@
                             <details class="live-start-details">
                                 <summary>자동 탭 열기와 5초 빠른 대기</summary>
                                 <p class="setting-note">
-                                    새 방송을 배경 탭으로 열기. 같은 방송이나 대기 탭이 열려 있으면 중복으로 열지 않음.
+                                    새 방송이 시작되면 방송 탭으로 전환하고 해당 창을 앞으로 가져옴. 같은 채널의
+                                    방송·대기 탭이 이미 열려 있으면 그 탭으로 이동.
                                 </p>
                                 <p class="setting-note">
                                     Chrome 153 이상에서는 치지직 상단 ‘방송 알림’에서 자동 탭 열기를 켠 채널 중 한 곳만

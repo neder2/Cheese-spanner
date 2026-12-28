@@ -123,7 +123,7 @@
     let startupSyncTimer = 0;
     const originalTextByNode = new WeakMap();
 
-    const scheduleSync = createThrottledDomSync(syncTimeMachineLagText, DOM_SYNC_THROTTLE_MS);
+    const scheduleSync = createThrottledDomSync(syncTimeMachineLagText, DOM_SYNC_THROTTLE_MS, "타임머신");
     const stopIfContextLost = createContextLossGuard(teardownRuntime);
 
     function isFeatureEnabled() {
@@ -727,6 +727,7 @@
         if (domObserver) return;
 
         domObserver = createMutationObserverSync({
+            feature: "타임머신",
             onMutations(mutations) {
                 handlePageChange();
                 if (!runtimeInstalled || !isFeatureEnabled() || !isLiveRoute()) return;

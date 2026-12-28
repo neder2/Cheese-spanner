@@ -21,6 +21,10 @@
     const previousDefineProperty = Object.defineProperty;
     const previousWeakMapSet = WeakMap.prototype.set;
     const previousWeakMapGet = WeakMap.prototype.get;
+    const enqueueMicrotask =
+        typeof queueMicrotask === "function"
+            ? queueMicrotask.bind(window)
+            : (callback) => Promise.resolve().then(callback);
     let active = false;
     let stopped = false;
     let changedParses = 0;
@@ -279,6 +283,37 @@
             return { ...entry, adSources: [] };
         });
         return removed ? { schedule: { ...schedule, adBreaks }, preRoll: removedPreRoll } : null;
+    }
+
+    function captureEmptiedSchedule(schedule) {
+        if (!isRecord(schedule)) return null;
+        const adBreaks = ownData(schedule, "adBreaks");
+        if (!Array.isArray(adBreaks) || adBreaks.length === 0) return null;
+        const entries = [];
+        for (let index = 0; index < adBreaks.length; index++) {
+            if (!Object.hasOwn(adBreaks, index)) return null;
+            const entry = ownData(adBreaks, index);
+            if (!isRecord(entry)) return null;
+            const sources = ownData(entry, "adSources");
+            if (!Array.isArray(sources) || sources.length !== 0) return null;
+            entries.push({ entry, sources });
+        }
+        return { schedule, adBreaks, entries };
+    }
+
+    function matchesEmptiedSchedule(captured) {
+        if (!captured) return false;
+        const adBreaks = ownData(captured.schedule, "adBreaks");
+        if (adBreaks !== captured.adBreaks || adBreaks.length !== captured.entries.length) return false;
+        for (let index = 0; index < captured.entries.length; index++) {
+            if (!Object.hasOwn(adBreaks, index)) return false;
+            const expected = captured.entries[index];
+            const entry = ownData(adBreaks, index);
+            if (entry !== expected.entry) return false;
+            const sources = ownData(entry, "adSources");
+            if (sources !== expected.sources || !Array.isArray(sources) || sources.length !== 0) return false;
+        }
+        return true;
     }
 
     function recordBlockedSchedule(preRoll) {
@@ -585,11 +620,175 @@
         return hasSharedDisplayOwner(owner, manager, info) && isCurrentScheduleOwner(owner);
     }
 
+    function captureScheduleSnapshot(owner, manager, info) {
+        const registration = scheduleManagers.get(owner.container);
+        if (!registration || getRegisteredScheduleManager(owner.container, registration) !== manager) return null;
+        const adVideoContainer = ownData(info, "adVideoContainer");
+        const contentVideo = ownData(info, "contentVideo");
+        const directDisplay = adVideoContainer === owner.container && contentVideo === owner.video;
+        const controller = ownData(owner.props, "player")?.adsController ?? null;
+        const viewSlot = directDisplay ? null : (controller?.viewSlot ?? null);
+        const sharedRegistration = viewSlot instanceof Element ? scheduleManagers.get(viewSlot) : null;
+        const sharedManager = sharedRegistration ? getRegisteredScheduleManager(viewSlot, sharedRegistration) : null;
+        if (!directDisplay && (!sharedManager || sharedManager === manager)) return null;
+        return {
+            container: owner.container,
+            video: owner.video,
+            route: owner.route,
+            channelId: owner.channelId,
+            liveId: owner.liveId,
+            player: owner.player,
+            pipController: owner.pip?.controller ?? null,
+            pipVideo: owner.pip?.video ?? null,
+            pipRoot: owner.pip?.root ?? null,
+            registration,
+            info,
+            adVideoContainer,
+            contentVideo,
+            directDisplay,
+            controller,
+            viewSlot,
+            sharedRegistration,
+            sharedManager,
+        };
+    }
+
+    function matchesScheduleSnapshot(snapshot, manager) {
+        if (!snapshot || !active || stopped) return false;
+        if (scheduleManagers.get(snapshot.container) !== snapshot.registration) return false;
+        if (getRegisteredScheduleManager(snapshot.container, snapshot.registration) !== manager) return false;
+        const owner = getScheduleOwner(snapshot.container);
+        if (!owner) return false;
+        if (
+            owner.container !== snapshot.container ||
+            owner.video !== snapshot.video ||
+            owner.route !== snapshot.route ||
+            owner.channelId !== snapshot.channelId ||
+            owner.liveId !== snapshot.liveId ||
+            (snapshot.player != null && owner.player !== snapshot.player) ||
+            (owner.pip?.controller ?? null) !== snapshot.pipController ||
+            (owner.pip?.video ?? null) !== snapshot.pipVideo ||
+            (owner.pip?.root ?? null) !== snapshot.pipRoot
+        )
+            return false;
+        const info = manager.getAdDisplayContainerInfo();
+        if (
+            info !== snapshot.info ||
+            ownData(info, "adVideoContainer") !== snapshot.adVideoContainer ||
+            ownData(info, "contentVideo") !== snapshot.contentVideo
+        )
+            return false;
+        if (!snapshot.directDisplay) {
+            if (
+                ownData(owner.props, "player")?.adsController !== snapshot.controller ||
+                snapshot.controller?.viewSlot !== snapshot.viewSlot ||
+                scheduleManagers.get(snapshot.viewSlot) !== snapshot.sharedRegistration ||
+                getRegisteredScheduleManager(snapshot.viewSlot, snapshot.sharedRegistration) !==
+                    snapshot.sharedManager ||
+                snapshot.sharedManager.getAdDisplayContainerInfo() !== info
+            )
+                return false;
+        }
+        return (
+            ownsScheduleDisplay(owner, manager, info) &&
+            manager.getAdDisplayContainerInfo() === info &&
+            ownsScheduleDisplay(owner, manager, info)
+        );
+    }
+
     function wrapLiveSchedule(container, manager) {
         const load = manager?.loadWithAdSchedule;
         if (typeof load !== "function" || load.__cheeseSpannerLiveAdSchedule || !hasScheduleApi(manager)) return;
+        const loadDescriptor = Object.getOwnPropertyDescriptor(manager, "loadWithAdSchedule");
+        if (
+            loadDescriptor &&
+            (!Object.hasOwn(loadDescriptor, "value") || !loadDescriptor.configurable || !loadDescriptor.writable)
+        )
+            return;
+        const start = manager.startAdSchedule;
+        const startDescriptor = Object.getOwnPropertyDescriptor(manager, "startAdSchedule");
+        const canWrapStart =
+            typeof start === "function" &&
+            !start.__cheeseSpannerLiveAdScheduleStart &&
+            (!startDescriptor ||
+                (Object.hasOwn(startDescriptor, "value") && startDescriptor.configurable && startDescriptor.writable));
+        const scheduleState = {
+            generation: 0,
+            callerStartedGeneration: 0,
+            autoStarted: null,
+        };
+        let wrappedStart = null;
+        // load 래퍼를 잃으면 같은 manager가 다음 일정을 받아도 세대가 바뀌지 않는다.
+        const hasScheduleWrappers = () =>
+            wrappedStart !== null &&
+            ownData(manager, "loadWithAdSchedule") === wrappedLoad &&
+            ownData(manager, "startAdSchedule") === wrappedStart;
+        const canUseAutoStart = (auto, expected = auto) => {
+            const isCurrent = () =>
+                active &&
+                !stopped &&
+                hasScheduleWrappers() &&
+                scheduleState.generation === auto.generation &&
+                scheduleState.callerStartedGeneration !== auto.generation &&
+                scheduleState.autoStarted === expected &&
+                matchesEmptiedSchedule(auto.schedule);
+            try {
+                // 표시 정보 조회 도중 SDK가 새 일정을 로드하거나 메서드를 교체할 수 있다.
+                return isCurrent() && matchesScheduleSnapshot(auto.snapshot, manager) && isCurrent();
+            } catch (_) {
+                return false;
+            }
+        };
+
+        const settleAutoStart = async (auto) => {
+            try {
+                return await auto.result;
+            } catch (error) {
+                // 대기 중 실제 호출이 들어온 경우에만 첫 호출의 인자로 한 번 넘긴다.
+                const retry = auto.callerArgs && canUseAutoStart(auto);
+                if (scheduleState.autoStarted === auto) scheduleState.autoStarted = null;
+                if (!retry) throw error;
+                scheduleState.callerStartedGeneration = auto.generation;
+                return Reflect.apply(start, manager, auto.callerArgs);
+            } finally {
+                auto.pending = null;
+                auto.callerArgs = null;
+            }
+        };
+
+        const runAutoStart = (generation, snapshot, emptied) => {
+            const auto = {
+                generation,
+                snapshot,
+                schedule: emptied,
+                result: undefined,
+                pending: null,
+                callerArgs: null,
+            };
+            if (!canUseAutoStart(auto, null)) return;
+            try {
+                auto.result = Reflect.apply(start, manager, []);
+                if (typeof auto.result?.then === "function") {
+                    auto.pending = settleAutoStart(auto);
+                    // 타이머가 반환값을 사용하지 않아도 거부를 처리한다. 호출자는 같은 Promise로 결과를 받는다.
+                    auto.pending.catch(() => {});
+                }
+                if (scheduleState.generation === generation && scheduleState.callerStartedGeneration !== generation) {
+                    scheduleState.autoStarted = auto;
+                }
+            } catch (_) {
+                // 상태 확인이나 조기 시작이 실패하면 원래 네이티브 호출에 맡긴다.
+            }
+        };
+
         const wrappedLoad = function (schedule, ...rest) {
             let filtered = schedule;
+            let snapshot = null;
+            let emptied = null;
+            const generation = this === manager ? ++scheduleState.generation : 0;
+            if (this === manager) {
+                scheduleState.autoStarted = null;
+            }
             try {
                 if (active && this === manager && Array.isArray(schedule?.adBreaks)) {
                     const owner = getScheduleOwner(container);
@@ -603,20 +802,82 @@
                     ) {
                         filtered = change.schedule;
                         recordBlockedSchedule(change.preRoll);
+                        if (hasScheduleWrappers()) {
+                            emptied = captureEmptiedSchedule(filtered);
+                            snapshot = emptied && captureScheduleSnapshot(owner, manager, info);
+                        }
                     }
                 }
             } catch (_) {
                 // SDK 소유 관계나 스케줄을 확인할 수 없으면 원래 입력을 전달한다.
                 filtered = schedule;
+                snapshot = null;
+                emptied = null;
             }
             // 빈 광고 항목의 완료 처리는 네이티브 스케줄러가 수행한다.
-            return Reflect.apply(load, this, [filtered, ...rest]);
+            const result = Reflect.apply(load, this, [filtered, ...rest]);
+            if (snapshot && emptied) {
+                try {
+                    if (
+                        active &&
+                        !stopped &&
+                        hasScheduleWrappers() &&
+                        scheduleState.generation === generation &&
+                        scheduleState.callerStartedGeneration !== generation &&
+                        matchesEmptiedSchedule(emptied)
+                    ) {
+                        // 중간 광고는 시작을 무작위 setTimeout으로 미루는 동안 1초 암전·카운트다운을 먼저 띄우므로,
+                        // 로드 완료 뒤 동기·즉시 시작이 없고 시작 래퍼·방송 정체성·빈 일정이 그대로일 때만 완료 흐름을 시작한다.
+                        const scheduleAutoStart = () =>
+                            enqueueMicrotask(() => runAutoStart(generation, snapshot, emptied));
+                        const then = result?.then;
+                        if (typeof then === "function") {
+                            Reflect.apply(then, result, [() => enqueueMicrotask(scheduleAutoStart), () => {}]);
+                        } else {
+                            scheduleAutoStart();
+                        }
+                    }
+                } catch (_) {
+                    // 비정상 thenable이나 예약 실패는 원래 로드 반환값에 영향을 주지 않는다.
+                }
+            }
+            return result;
         };
+        if (canWrapStart) {
+            wrappedStart = function (...args) {
+                if (this === manager) {
+                    const currentGeneration = scheduleState.generation;
+                    const auto = scheduleState.autoStarted;
+                    if (auto && auto.generation === currentGeneration) {
+                        if (canUseAutoStart(auto)) {
+                            if (auto.pending) {
+                                auto.callerArgs ??= args;
+                                return auto.pending;
+                            }
+                            return auto.result;
+                        }
+                        if (scheduleState.autoStarted === auto) {
+                            scheduleState.autoStarted = null;
+                        }
+                    }
+                    scheduleState.callerStartedGeneration = currentGeneration;
+                }
+                return Reflect.apply(start, this, args);
+            };
+            previousDefineProperty(wrappedStart, "__cheeseSpannerLiveAdScheduleStart", { value: true });
+            previousDefineProperty(manager, "startAdSchedule", {
+                value: wrappedStart,
+                configurable: true,
+                writable: true,
+                enumerable: startDescriptor?.enumerable ?? false,
+            });
+        }
         previousDefineProperty(wrappedLoad, "__cheeseSpannerLiveAdSchedule", { value: true });
         previousDefineProperty(manager, "loadWithAdSchedule", {
             value: wrappedLoad,
             configurable: true,
             writable: true,
+            enumerable: loadDescriptor?.enumerable ?? false,
         });
     }
 

@@ -707,6 +707,82 @@ test("verified chat frames follow the same welcome and filter notice option as t
     assert.equal(f.storeMessages.length, 0);
 });
 
+test("ready cells request only whole hidden rows and retire layout observers on replacement, navigation and OFF", async (t) => {
+    const f = fixture(t, { stored: layout([A, B]) });
+    for (const file of ["chatTools/parser", "chatTools/messageStore", "chatTools/panel", "chatTools"]) {
+        f.w.eval(read("features/" + file + ".js"));
+    }
+    await f.open();
+    const observed = new Map();
+    f.w.ResizeObserver = class {
+        constructor(callback) {
+            this.callback = callback;
+        }
+        observe(list) {
+            observed.set(list, this.callback);
+        }
+        disconnect() {
+            for (const [list, callback] of observed) if (callback === this.callback) observed.delete(list);
+        }
+    };
+    const prepare = (id, rows) => {
+        const native = f.attachFrame(id, { chat: false });
+        const frame = f.frame(id);
+        const counts = [];
+        frame.addEventListener("cheese-spanner:chat-list-layout-request", (event) => counts.push(event.detail));
+        native.load();
+        assert.equal(f.cell(id).dataset.state, "loading");
+        native.doc.body.innerHTML = `<aside id="aside-chatting"><div role="log"><div class="_wrapper_chat">
+            <div class="_list_bottom_chat"></div>${rows}
+            <div class="_item_chat" data-bcct-keyword-filtered="1"><span class="_nickname_chat"></span></div>
+            <div><div class="_item_chat"><div class="_welcome_chat"></div></div></div>
+        </div></div></aside>`;
+        return { native, frame, counts, list: native.doc.querySelector("._wrapper_chat") };
+    };
+    f.changeSync({
+        chatWelcomeMessageRemovalEnabled: true,
+        chatDonationMessagesHidden: true,
+        chatNicknameHidden: true,
+    });
+    const notice = '<div class="_item_chat"><div class="_welcome_chat"></div></div>';
+    const donation = '<div class="_item_chat"><div class="_container_17em1_test"></div></div>';
+    const both = '<div class="_item_chat"><div class="_container_17em1_test _filter_chat"></div></div>';
+    const a = prepare(A, notice + donation + both);
+    const b = prepare(B, notice);
+    await waitForCondition(() => a.counts.length && b.counts.length);
+    assert.deepEqual(a.counts, [3]);
+    assert.deepEqual(b.counts, [1]);
+    assert.equal(a.native.doc.querySelectorAll("style").length, 1);
+    assert.equal(a.native.doc.querySelector("script, [data-bcct-hidden-count]"), null);
+    observed.get(a.list)();
+    await waitForCondition(() => a.counts.length === 2);
+    assert.deepEqual(a.counts, [3, 3], "a height change reapplies the same hidden count");
+    a.list.querySelector("._welcome_chat").className = "_ordinary_chat";
+    await waitForCondition(() => a.counts.at(-1) === 2);
+    const replacement = b.list.cloneNode(true);
+    replacement.insertAdjacentHTML("beforeend", donation);
+    b.list.replaceWith(replacement);
+    await waitForCondition(() => b.counts.at(-1) === 2);
+    assert.equal(observed.has(b.list), false);
+    assert.equal(observed.has(replacement), true);
+    b.native.moveSilently("/live/" + A + "/chat");
+    observed.get(replacement)();
+    await waitForCondition(() => f.cell(B).dataset.state === "left");
+    assert.equal(observed.has(replacement), false);
+    assert.deepEqual(b.counts, [1, 2]);
+    f.changeSync({ chatDonationMessagesHidden: false });
+    await waitForCondition(() => a.counts.at(-1) === 1);
+    f.changeSync({ chatWelcomeMessageRemovalEnabled: false });
+    assert.equal(a.counts.at(-1), 0);
+    assert.equal(observed.size, 0);
+    f.changeSync({ chatDonationMessagesHidden: true });
+    await waitForCondition(() => a.counts.at(-1) === 2);
+    assert.equal(f.frame(A), a.frame);
+    f.panel().querySelector('[aria-label="채팅 멀티뷰 닫기"]').click();
+    assert.equal(observed.size, 0);
+    assert.equal(f.storeMessages.length, 0);
+});
+
 test("a frame load alone is not success: the verified chat path and the native chat log are both required", async (t) => {
     const f = fixture(t, { stored: layout([A, B, C]) });
     await f.open();

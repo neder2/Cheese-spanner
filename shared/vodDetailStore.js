@@ -51,6 +51,7 @@
         const key = String(videoNo || "").trim();
         if (!key) return Promise.resolve(null);
 
+        root.resourceMetrics?.cache(detailCache.has(key) || inFlightDetails.has(key), detailCache.has(key));
         if (detailCache.has(key)) {
             const cached = detailCache.get(key);
             touchMapEntry(detailCache, key, cached, MAX_DETAIL_CACHE_ENTRIES);
@@ -63,6 +64,7 @@
             entry = { controller, consumers: 0, settled: false, promise: null };
             const pending = entry;
             pending.promise = fetchJson(`${VIDEO_DETAIL_API_BASE}/${encodeURIComponent(key)}`, {
+                monitorFeature: "다시보기 상세 · 공용",
                 headers: { Accept: "application/json" },
                 signal: controller.signal,
                 timeoutMs,

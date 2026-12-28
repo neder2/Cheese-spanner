@@ -159,7 +159,7 @@
         fetchJson,
         channelPages: CheeseSpanner.utils.channelVideoPages,
     });
-    const scheduleThrottledMount = createThrottledDomSync(runScheduledMount, 160);
+    const scheduleThrottledMount = createThrottledDomSync(runScheduledMount, 160, "방송 시간 통계");
 
     function isFeatureEnabled() {
         return featureOptions.monthlyBroadcastTimeEnabled;
@@ -2038,6 +2038,7 @@ ${CALENDAR_LEVELS.map(
     function startObserver() {
         if (observer) return;
         observer = createMutationObserverSync({
+            feature: "방송 시간 통계",
             target: () => document.body || document.documentElement,
             options: {
                 childList: true,

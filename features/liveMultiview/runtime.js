@@ -77,21 +77,27 @@
         onSwap: swap,
         onLayerChange: () => {
             hideAddDropHint();
+            syncDisplayControls();
             settingsPanel.syncLayer();
             document.dispatchEvent(new CustomEvent("cheese-spanner:multiview-layer-change"));
         },
         onError: notice,
     });
+    function syncDisplayControls() {
+        const suspended = Boolean(host?.hasAttribute("data-bcmv-suspended"));
+        if (launcher) launcher.disabled = suspended;
+        if (chatButton) chatButton.disabled = suspended;
+    }
     // Theme colors, radii, shadow and focus come from shared/uiTheme.js (--bct-*, no feature fallbacks).
     // Video overlays inherit the player font. The floating settings panel uses the bundled font.
     // 2026-11-04 bundle: the scroll/ad mini player (.miniplayer, .pre_ad_mini/.mid_ad_mini, z-index 1000-1002) is
     // position:fixed inside the host. Isolating an idle host traps it under the later-painted chat aside, so only the
     // active split layout (which contains its own z-indexed cells) isolates; the variables stay on every host.
     const css = `
-[data-bcmv-host="active"],#${PANEL_ID}{isolation:isolate}
-[data-bcmv-host="active"]:not([data-bcmv-viewport]){background-color:var(--bct-viewer-bg)}
+[data-bcmv-host="active"]:not([data-bcmv-suspended]),#${PANEL_ID}{isolation:isolate}
+[data-bcmv-host="active"]:not([data-bcmv-viewport],[data-bcmv-suspended]){background-color:var(--bct-viewer-bg)}
 [data-bcmv-host],#${PANEL_ID}{--bcmv-surface:var(--bct-surface);--bcmv-content:var(--bct-text);--bcmv-border:var(--bct-border-strong);--bcmv-brand-hover:var(--bct-brand-hover)}
-[data-bcmv-host="active"] > [data-bcmv-native]{position:absolute!important;left:var(--bcmv-main-left,0)!important;top:var(--bcmv-main-top,0)!important;width:var(--bcmv-main-width)!important;height:calc(100% * var(--bcmv-main-height))!important;min-width:0!important;min-height:0!important}
+[data-bcmv-host="active"]:not([data-bcmv-suspended]) > [data-bcmv-native]{position:absolute!important;left:var(--bcmv-main-left,0)!important;top:var(--bcmv-main-top,0)!important;width:var(--bcmv-main-width)!important;height:calc(100% * var(--bcmv-main-height))!important;min-width:0!important;min-height:0!important}
 [data-bcmv-viewport][popover]{position:fixed!important;inset:0!important;margin:0!important;width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;padding:0!important;border:0!important;background:transparent!important;overflow:visible!important;pointer-events:none}
 [data-bcmv-viewport]::backdrop,.bcmv-panel[popover]::backdrop{background:transparent;pointer-events:none}
 [data-bcmv-viewport] > [data-bcmv-native]{pointer-events:auto}
@@ -101,8 +107,8 @@
 [data-bcmv-free] .bcmv-cell{box-shadow:var(--bct-shadow)}
 [data-bcmv-free] .bcmv-cell[data-main="1"]{box-shadow:none}
 [data-bcmv-free] :is(.bcmv-add-drop,.bcmv-banner,.bcmv-position-guide){z-index:30}
-[data-bcmv-host="active"] [data-bcmv-native] :is(.pzp-pc__video,.webplayer-internal-video){touch-action:none;-webkit-user-drag:none}
-[data-bcmv-host="active"] > [data-bcmv-native] .pzp-pc__mute-indicator{display:none!important}
+[data-bcmv-host="active"]:not([data-bcmv-suspended]) [data-bcmv-native] :is(.pzp-pc__video,.webplayer-internal-video){touch-action:none;-webkit-user-drag:none}
+[data-bcmv-host="active"]:not([data-bcmv-suspended]) > [data-bcmv-native] .pzp-pc__mute-indicator{display:none!important}
 #${ID}{position:absolute;inset:0;z-index:20;pointer-events:none;color:var(--bcmv-content);font-family:inherit;font-size:12px;line-height:1.4}
 :is(#${ID},#${PANEL_ID}) *{box-sizing:border-box}
 :is(#${ID},#${PANEL_ID}) :is(button,input,a){font:inherit;color:inherit}
@@ -118,35 +124,39 @@
 .bcmv-grid{position:absolute;inset:0;pointer-events:none}
 .bcmv-position-guide{position:absolute;pointer-events:none;border:2px dashed var(--bct-brand);background:color-mix(in srgb,var(--bct-brand) 6%,transparent);z-index:4;color:#fff;text-shadow:0 1px 3px #000;padding:6px}
 [data-bcmv-positioning] video{cursor:grabbing}
-.bcmv-cell{position:absolute;pointer-events:auto;min-width:0;min-height:0;overflow:hidden;background:#000;border:0;outline:1px solid var(--bcmv-border);outline-offset:-1px;container-type:inline-size}
-.bcmv-corner{position:absolute;width:16px;height:16px;z-index:4;opacity:0;pointer-events:none;touch-action:none}
-.bcmv-corner::after{content:"";position:absolute;inset:3px;border:2px solid #fff;filter:drop-shadow(0 0 1px #000)}
-.bcmv-corner[data-corner="nw"]{top:0;left:0;cursor:nwse-resize}.bcmv-corner[data-corner="nw"]::after{border-right:0;border-bottom:0}
-.bcmv-corner[data-corner="ne"]{top:0;right:0;cursor:nesw-resize}.bcmv-corner[data-corner="ne"]::after{border-left:0;border-bottom:0}
-.bcmv-corner[data-corner="sw"]{bottom:0;left:0;cursor:nesw-resize}.bcmv-corner[data-corner="sw"]::after{border-right:0;border-top:0}
-.bcmv-corner[data-corner="se"]{bottom:0;right:0;cursor:nwse-resize}.bcmv-corner[data-corner="se"]::after{border-left:0;border-top:0}
-.bcmv-cell:hover .bcmv-corner,.bcmv-cell:focus-within .bcmv-corner,[data-bcmv-host]:has([data-bcmv-native] .pzp-pc--controls) .bcmv-cell[data-main="1"] .bcmv-corner{opacity:1;pointer-events:auto}
+${root.multiviewView.tileCss({
+    motion: `[data-bcmv-motion] > [data-bcmv-native], [data-bcmv-motion] > #${ID} .bcmv-cell`,
+    corner: `#${ID} .bcmv-corner`,
+    edge: "data-corner",
+    preview: `#${ID} .bcmv-drop-preview`,
+    layer: 4,
+    grip: `#${ID} .bcmv-name`,
+    close: `#${ID} .bcmv-head [data-action="remove"]`,
+})}
+.bcmv-cell{position:absolute;pointer-events:auto;min-width:0;min-height:0;overflow:hidden;background:#000;border:0;container-type:inline-size}
+.bcmv-corner{position:absolute;z-index:4;color:#fff;opacity:0;pointer-events:none;touch-action:none}
+.bcmv-corner:is(:hover,:focus-visible,[data-dragging]),
+[data-bcmv-free] .bcmv-cell:is(:hover,:has(:focus-visible)) .bcmv-corner,
+[data-bcmv-free] > [data-bcmv-native]:is(:hover,:has(:focus-visible)) ~ #${ID} .bcmv-cell[data-main="1"] .bcmv-corner{opacity:1;pointer-events:auto}
+[data-bcmv-host]:not([data-bcmv-free]) .bcmv-corner{pointer-events:auto}
 #${ID}[data-dragging] .bcmv-separator,#${ID}[data-dragging] .bcmv-corner{pointer-events:none;opacity:0}
-.bcmv-cell[data-main="1"]{pointer-events:none;background:transparent;border:0;outline:0}
+.bcmv-cell[data-main="1"]{pointer-events:none;background:transparent}
 #${ID}[data-dragging] .bcmv-cell[data-main="1"]{pointer-events:auto}
 #${ID}[data-dragging] .bcmv-cell{cursor:grabbing}
 .bcmv-cell video[data-bcmv-video]{cursor:grab}
 .bcmv-cell video[data-bcmv-video],.bcmv-name{touch-action:none;user-select:none;-webkit-user-drag:none}
-#${ID}[data-dragging] .bcmv-cell{transition:left .14s ease,top .14s ease,width .14s ease,height .14s ease}
-#${ID}[data-dragging] .bcmv-cell[data-drag-source]{opacity:.22}
-.bcmv-drop-preview{position:absolute;z-index:4;pointer-events:none;border:2px solid var(--bct-brand);background:color-mix(in srgb,var(--bct-brand) 15%,transparent);display:flex;align-items:center;justify-content:center;color:#fff;text-shadow:0 1px 3px #000;font-weight:600;box-sizing:border-box}
-.bcmv-drop-preview span{padding:5px 10px;background:rgba(0,0,0,.7);border-radius:var(--bct-radius-full)}
-.bcmv-drop-preview[hidden]{display:none}
 .bcmv-add-drop{position:absolute;inset:0;z-index:7;pointer-events:none;display:flex;align-items:center;justify-content:center;border:2px solid var(--bct-brand);background:color-mix(in srgb,var(--bct-brand) 12%,transparent);color:#fff;font-size:14px;font-weight:600}
 .bcmv-add-drop[data-floating]{inset:auto;box-sizing:border-box;border-radius:var(--bct-radius-md);box-shadow:var(--bct-shadow)}
 .bcmv-add-drop span{max-width:90%;padding:8px 14px;border-radius:var(--bct-radius-full);background:rgba(0,0,0,.8);text-align:center}
 .bcmv-add-drop[data-invalid="1"]{border-color:#a6acb8;background:rgba(0,0,0,.18)}
 .bcmv-snap-guide{position:absolute;z-index:4;pointer-events:none;background:var(--bct-brand)}
-.bcmv-snap-guide[data-axis="columns"]{top:0;bottom:0;width:2px;transform:translateX(-1px)}
-.bcmv-snap-guide[data-axis="rows"]{left:0;right:0;height:2px;transform:translateY(-1px)}
-@media(prefers-reduced-motion:reduce){#${ID}[data-dragging] .bcmv-cell{transition:none}}
-.bcmv-head{position:absolute;inset:0 0 auto;display:flex;flex-wrap:wrap;align-items:center;gap:4px;padding:6px;background:linear-gradient(#000b,transparent);color:#fff;pointer-events:none;opacity:0;z-index:2;transition:opacity .2s}
-.bcmv-cell:hover .bcmv-head,.bcmv-cell:focus-within .bcmv-head,.bcmv-cell:hover .bcmv-controls,.bcmv-cell:focus-within .bcmv-controls{opacity:1;pointer-events:auto}
+.bcmv-snap-guide[data-axis="columns"]{width:2px;transform:translateX(-1px)}
+.bcmv-snap-guide[data-axis="rows"]{height:2px;transform:translateY(-1px)}
+.bcmv-head{display:contents}
+#${ID} .bcmv-head :is(.bcmv-name,[data-action="remove"]){position:absolute;z-index:3;border:0;color:#fff;opacity:0;pointer-events:none}
+#${ID} .bcmv-head .bcmv-name{max-inline-size:calc(100% - 82px)}
+#${ID} .bcmv-cell:is(:hover,:has(:focus-visible)) .bcmv-head :is(.bcmv-name,[data-action="remove"]),
+.bcmv-cell:hover .bcmv-controls,.bcmv-cell:focus-within .bcmv-controls{opacity:1;pointer-events:auto}
 /* Native player measurements, 2026-09-06: 36px controls, 2px track, 10px thumb. */
 .bcmv-controls{position:absolute;inset:auto 0 0;display:flex;align-items:center;gap:0;padding:0 8px 8px;color:#fff;opacity:0;pointer-events:none;z-index:2;transition:opacity .2s;font-family:inherit}
 .bcmv-controls::before{content:"";position:absolute;inset:auto 0 0;height:100px;background:linear-gradient(transparent,rgba(0,0,0,.6));pointer-events:none;z-index:-1}
@@ -167,14 +177,9 @@
 @container(max-width:260px){#${ID} .bcmv-controls{padding:0 6px 4px}#${ID} .bcmv-controls button{width:28px;height:28px}#${ID} .bcmv-controls svg{width:28px;height:28px}#${ID} .bcmv-controls [data-action="reset-delay"] svg{width:20px;height:20px}#${ID} .bcmv-controls :is([data-action="toggle-play"],[data-action="reset-delay"]){margin-right:1px}#${ID} .bcmv-controls [data-action="mute"]{margin-right:4px}#${ID} .bcmv-controls [data-action="delay"]{width:36px;font-size:11px}.bcmv-controls input[type="range"]{width:44px;flex-basis:44px;margin-right:4px}}
 @container(max-width:190px){.bcmv-controls input[type="range"]{display:none}}
 @container(max-width:170px){.bcmv-controls{flex-wrap:wrap;justify-content:center}#${ID} .bcmv-controls [data-delta="-0.1"]{margin-left:0}}
-#${ID} .bcmv-head .bcmv-name{background:transparent;border:0;color:#fff;text-align:left;padding:0;overflow:hidden;text-overflow:ellipsis}
-#${ID} .bcmv-head [data-action="remove"]{display:inline-flex;align-items:center;justify-content:center;flex:none;width:28px;height:28px;padding:0!important;border:0;border-radius:50%;background:transparent;color:#fff;filter:drop-shadow(0 1px 2px #000)}
-#${ID} .bcmv-head [data-action="remove"] svg{width:16px;height:16px}
-#${ID} .bcmv-head [data-action="remove"]:hover{background:rgba(255,255,255,.15)}
-.bcmv-head .bcmv-name{flex-basis:80px;text-shadow:0 1px 3px #000}
-.bcmv-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:grab}
-.bcmv-head button{padding:1px 3px!important}
 .bcmv-cell video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;background:#000}
+[data-bcmv-host="active"]:not([data-bcmv-free],[data-bcmv-suspended]) > [data-bcmv-native] video.webplayer-internal-video,
+[data-bcmv-host="active"]:not([data-bcmv-free],[data-bcmv-suspended]) .bcmv-cell > video[data-bcmv-video]{object-fit:contain;object-position:var(--bcmv-video-position)}
 .bcmv-empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center}
 .bcmv-error{position:absolute;inset:0;display:flex;overflow:auto;overscroll-behavior:contain;margin:0;padding:16px;color:#fff;background:#000;text-align:center}
 #${ID} .bcmv-error[hidden],#${ID} .bcmv-error [hidden]{display:none}
@@ -185,10 +190,7 @@
 #${ID} .bcmv-error button:hover{background:#4d4d4d}
 #${ID} .bcmv-error button:active{background:#1c1d1f}
 @container(max-width:260px){.bcmv-error{padding:12px}.bcmv-error-content{gap:8px}.bcmv-error p{font-size:12px}#${ID} .bcmv-error button{min-height:28px;padding:4px 12px}}
-.bcmv-separator{position:absolute;pointer-events:auto;touch-action:none;background:transparent;z-index:3}
-.bcmv-separator:hover,.bcmv-separator:focus-visible{background:var(--bct-brand)}
-.bcmv-separator[data-axis="columns"]{width:6px;transform:translateX(-3px);cursor:col-resize}
-.bcmv-separator[data-axis="rows"]{height:6px;transform:translateY(-3px);cursor:row-resize}
+${root.multiviewView.dividerCss(`#${ID} .bcmv-separator`, 3)}
 ${root.multiviewView.bottomGripCss(`#${ID} .bcmv-separator[data-path="bottom"]`)}
 .bcmv-panel{position:fixed;box-sizing:border-box;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:var(--bcmv-border) transparent;padding:14px;background:var(--bcmv-surface);color:var(--bcmv-content);border:1px solid var(--bcmv-line);border-radius:var(--bct-radius-lg);box-shadow:var(--bct-shadow);pointer-events:auto;z-index:var(--bct-z-player-panel);font:13px/1.5 var(--bct-font)}
 .bcmv-panel[hidden],.bcmv-panel [hidden]{display:none!important}
@@ -597,10 +599,10 @@ ${CHAT_ACTIONS} > ${MODERATOR_ACTIONS}{height:auto!important;margin-left:0!impor
             if (state.channels.length === 2) players.clearSolo();
             players.dispose(player);
             state.channels = state.channels.filter((entry) => entry.id !== player.id);
+            if (state.channels.length === 1) state.customLayout = false;
             state.dockTree = state.customLayout
                 ? model.removeTree(state.dockTree, player.id)
                 : model.defaultTree(state.channels);
-            if (state.channels.length === 1) state.dockTree = state.channels[0].id;
             settingsPanel.afterRemove(player.id);
             persistSession();
             render();
@@ -699,6 +701,7 @@ ${CHAT_ACTIONS} > ${MODERATOR_ACTIONS}{height:auto!important;margin-left:0!impor
         return addProblem(model.channelFromUrl(incomingDrag.href));
     }
     function acceptsAddDrop(event) {
+        if (host?.hasAttribute("data-bcmv-suspended")) return false;
         if (!enabled || !state.active || !overlay || layout.busy || !isLinkTransfer(event.dataTransfer)) return false;
         // 같은 window capture 단계의 다른 기능(팔로잉 폴더 등)이 이미 받은 놓기는 다시 받지 않아요.
         if (event.defaultPrevented) return false;
@@ -1017,6 +1020,7 @@ ${CHAT_ACTIONS} > ${MODERATOR_ACTIONS}{height:auto!important;margin-left:0!impor
         }
         syncLauncher();
         syncChatButton();
+        syncDisplayControls();
         if (state.active) players.syncNative(native);
         settingsPanel.setContext({ host, routeId, chatButton, chatHeader, launcher });
     }

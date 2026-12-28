@@ -106,6 +106,8 @@
         liveStartTimeEnabled: { kind: "bool", default: false, feature: true },
         offlineLiveReloadEnabled: { kind: "bool", default: true, feature: true },
         playbackErrorReloadEnabled: { kind: "bool", default: true, feature: true },
+        liveAutoWideScreenEnabled: { kind: "bool", default: false, feature: true },
+        vodAutoWideScreenEnabled: { kind: "bool", default: false, feature: true },
         audioCompressorEnabled: { kind: "bool", default: false, feature: true },
         audioCompressorThreshold: { kind: "number", default: -24, min: -60, max: 0, step: 1 },
         audioCompressorKnee: { kind: "number", default: 30, min: 0, max: 40, step: 1 },
@@ -122,12 +124,14 @@
         },
         vodBroadcastClockEnabled: { kind: "bool", default: true, feature: true },
         vodLiveResumeEnabled: { kind: "bool", default: true, feature: true },
+        vodShareTimeEnabled: { kind: "bool", default: true, feature: true },
         timeMachineLagLabelEnabled: { kind: "bool", default: true, feature: true },
         streamInfoEnabled: { kind: "bool", default: true, feature: true },
         adblockPopupEnabled: { kind: "bool", default: true, feature: true },
         headerStudioHidden: { kind: "bool", default: false, feature: true },
         headerCheeseHidden: { kind: "bool", default: false, feature: true },
         headerNotificationHidden: { kind: "bool", default: false, feature: true },
+        resourceMonitorButtonEnabled: { kind: "bool", default: true, feature: true },
         adVideoEnabled: { kind: "bool", default: true, feature: true },
         adBannerEnabled: { kind: "bool", default: false, feature: true },
         monthlyBroadcastTimeEnabled: { kind: "bool", default: true, feature: true },
@@ -175,6 +179,8 @@
         chatKeywordFilterExactWords: { kind: "chatKeywords", default: "" },
         chatToolsShowBlindEnabled: { kind: "bool", default: false, feature: true },
         chatToolsModeratorBoxEnabled: { kind: "bool", default: false, feature: true },
+        vodChatCollectionEnabled: { kind: "bool", default: false, feature: true },
+        chatToolsCollectionBadges: { kind: "chatBadges", default: "broadcaster,manager,partner,challenger" },
         chatToolsMaxModeratorMessages: {
             kind: "int",
             default: 100,
@@ -458,6 +464,56 @@
         return normalized.length <= 2000 ? normalized : null;
     }
 
+    const CHAT_BADGE_AUTO_GROUPS = Object.freeze({
+        "역할·인증": "auto-roles",
+        "후원 순위·피버타임": "auto-rank",
+        구독: "auto-sub",
+        "구독 · 1티어": "auto-tier1",
+        "구독 · 2티어": "auto-tier2",
+        "구독·선물": "auto-gift",
+        후원: "auto-donation",
+        치트키: "auto-cheat",
+        "연말 결산": "auto-recap",
+        "명예의 전당": "auto-hall",
+        팝업스토어: "auto-popup",
+        "스트리머 업적": "auto-awards",
+        "기타 배지": "auto-other",
+    });
+    const badgeAutoKeys = new Set(Object.values(CHAT_BADGE_AUTO_GROUPS));
+
+    function isDiscoveredBadgeId(id) {
+        return (
+            typeof id === "string" && /^img\.(?:badge|icon|image)\.[a-zA-Z0-9가-힣_-]{1,64}\.(?:png|webp|gif)$/.test(id)
+        );
+    }
+
+    // 동기화에는 선택한 종류만 보관한다. 구독은 채널별 이미지 대신 티어와 배지 개월 수를 쓴다.
+    function isChatBadgeId(id) {
+        return (
+            /^(?:broadcaster|manager|partner|challenger|operator|official|founder|feverDonation|feverSub|rank[123]|fan[123]|(?:hot|cheese)[1-4]|gift(?:1|10|50|100|250|500|1000)|cheat(?:1|2|3|6|9|12|18|24|30|36)|recap2[456]|hall(?:Gold|Silver)|popup(?:[1-9]|10|11))$/.test(
+                id
+            ) ||
+            /^sub[12](?:-(?:[1-9]|[1-9]\d|1[01]\d|120))?$/.test(id) ||
+            /^award-[a-zA-Z0-9_-]{1,80}$/.test(id) ||
+            isDiscoveredBadgeId(id)
+        );
+    }
+
+    function normalizeChatBadges(value) {
+        if (typeof value !== "string" || value.length > 7500) return null;
+        if (!value) return "";
+        const ids = value.split(",");
+        if (
+            ids.length > 400 ||
+            !ids.every((id) => badgeAutoKeys.has(id) || isChatBadgeId(id)) ||
+            new Set(ids).size !== ids.length
+        )
+            return null;
+        // 허용한 비 ASCII 문자는 UTF-8에서 3바이트인 한글 음절뿐이다.
+        if (value.length + 2 * (value.match(/[가-힣]/g)?.length || 0) > 7500) return null;
+        return value;
+    }
+
     function normalizeOptionValue(key, value) {
         const spec = OPTION_SCHEMA[key];
         const fallback = DEFAULT_OPTIONS[key];
@@ -473,6 +529,7 @@
         if (spec.kind === "shortcutCode") return normalizeShortcutCode(value, fallback);
         if (spec.kind === "downloadFolder") return normalizeDownloadFolder(value, fallback);
         if (spec.kind === "chatKeywords") return normalizeChatKeywordFilterWords(value) ?? fallback;
+        if (spec.kind === "chatBadges") return normalizeChatBadges(value) ?? fallback;
         return fallback;
     }
 
@@ -805,6 +862,10 @@
         normalizeSkipSeconds,
         normalizeDownloadFolder,
         normalizeChatKeywordFilterWords,
+        normalizeChatBadges,
+        isChatBadgeId,
+        isDiscoveredBadgeId,
+        CHAT_BADGE_AUTO_GROUPS,
         getChatKeywordFilterRules,
         isPlaybackSpeedShortcutCode,
         getPlaybackSpeedShortcutLabel,

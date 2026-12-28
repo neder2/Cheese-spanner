@@ -450,7 +450,7 @@
     let domObserver = null;
     let removePageChangeDetection = null;
     const auxiliaryViews = new Map();
-    const scheduleSync = createThrottledDomSync(syncState, 240);
+    const scheduleSync = createThrottledDomSync(syncState, 240, "볼륨 표시");
     const stopIfContextLost = createContextLossGuard(() => {
         stopPlayerWatch();
         endOutputHold(true);
@@ -1422,6 +1422,7 @@
         window.addEventListener("pagehide", handlePageHide, true);
         window.addEventListener("pageshow", handlePageShow, true);
         domObserver = createMutationObserverSync({
+            feature: "볼륨 표시",
             // childList만으로는 플레이어 지연 로드를 놓친다: 컨트롤이 DOM에 들어온 뒤
             // 상태 변화가 class 토글로만 일어나면 재동기화 기회가 없어 버튼이 영영 안 생긴다.
             options: {

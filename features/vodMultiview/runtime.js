@@ -191,7 +191,7 @@
 #bcvm-toolbar .bcvm-close svg { width:18px; height:18px; pointer-events:none; }
 #bcvm-toolbar button[type="submit"]:hover { background:var(--bct-brand-hover); }
 #bcvm-toolbar button[aria-pressed="true"] { background:var(--bct-brand-weak); color:var(--bct-text); border-color:var(--bct-brand-border); }
-#bcvm-toolbar :is(button, input, a):focus-visible, #${LAUNCHER_ID}:focus-visible, #${PANEL_ID} :is(.bcvm-divider, .bcvm-grip, .bcvm-corner, .bcvm-tile-close):focus-visible {
+#bcvm-toolbar :is(button, input, a):focus-visible, #${LAUNCHER_ID}:focus-visible, #${PANEL_ID} :is(.bcvm-grip, .bcvm-corner, .bcvm-tile-close):focus-visible {
     outline: 2px solid var(--bct-focus-ring);
     outline-offset: 1px;
 }
@@ -292,51 +292,29 @@
 #${PANEL_ID} .bcvm-screen { position:absolute; background:#000; pointer-events:auto; container-type:inline-size; }
 #${PANEL_ID} .bcvm-screen > .pzp-pc { width: 100%; height: 100%; }
 #${PANEL_ID} .bcvm-main-chrome { position:absolute; pointer-events:none; }
-@media (prefers-reduced-motion: no-preference) {
-    #player_layout[data-bcvm-motion] > .pzp-pc:not(:fullscreen),
-    #player_layout[data-bcvm-motion] > #${PANEL_ID} > :is(.bcvm-screen, .bcvm-main-chrome) {
-        transition:left .14s ease, top .14s ease, width .14s ease, max-width .14s ease, height .14s ease;
-    }
-}
+${layoutView.tileCss({
+    motion: `#player_layout[data-bcvm-motion] > .pzp-pc:not(:fullscreen), #player_layout[data-bcvm-motion] > #${PANEL_ID} > :is(.bcvm-screen, .bcvm-main-chrome)`,
+    corner: `#${PANEL_ID} .bcvm-corner`,
+    edge: "data-bcvm-corner",
+    preview: `#${PANEL_ID} .bcvm-drop-preview`,
+    layer: 48,
+    grip: `#${PANEL_ID} .bcvm-grip`,
+    close: `#${PANEL_ID} .bcvm-tile-close`,
+})}
 #player_layout[data-bcvm-viewport] #${PANEL_ID} .bcvm-screen { box-shadow:var(--bct-shadow); }
 #player_layout[data-bcvm-split] :is(.pzp-pc__video, .webplayer-internal-video) { touch-action:none; -webkit-user-drag:none; }
 #${PANEL_ID} :is(.bcvm-grip, .bcvm-corner, .bcvm-tile-close) {
     position:absolute; z-index:46; border:0; color:#fff; opacity:0; pointer-events:none; touch-action:none;
 }
-#${PANEL_ID} .bcvm-grip {
-    inset-block-start:6px; inset-inline-start:22px; max-inline-size:calc(100% - 44px); min-block-size:28px;
-    border-radius:var(--bct-radius-sm); padding:4px 8px; background:#000b; cursor:grab;
-    font:12px/1.4 var(--bct-font); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
-}
 #${PANEL_ID} a.bcvm-grip { box-sizing:border-box; text-decoration:none; }
 #${PANEL_ID} a.bcvm-grip:is(:hover, :focus-visible) { text-decoration:underline; text-underline-offset:3px; }
 #${PANEL_ID} .bcvm-screen > .bcvm-grip { max-inline-size:calc(100% - 82px); }
-#${PANEL_ID} .bcvm-tile-close { display:inline-flex; align-items:center; justify-content:center; inset-block-start:6px; inset-inline-end:22px; width:28px; height:28px; padding:4px; box-sizing:border-box; border-radius:var(--bct-radius-sm); background:#000b; cursor:pointer; }
-#${PANEL_ID} .bcvm-tile-close:hover { background:#000e; }
-#${PANEL_ID} .bcvm-tile-close svg { width:18px; height:18px; pointer-events:none; }
-#${PANEL_ID} .bcvm-corner { inline-size:20px; block-size:20px; padding:0; background:transparent; }
-#${PANEL_ID} .bcvm-corner::after {
-    content:""; position:absolute; inset:4px; border:2px solid currentColor; filter:drop-shadow(0 0 2px #000);
-}
-#${PANEL_ID} .bcvm-corner[data-bcvm-corner="nw"] { top:0; left:0; cursor:nwse-resize; }
-#${PANEL_ID} .bcvm-corner[data-bcvm-corner="ne"] { top:0; right:0; cursor:nesw-resize; }
-#${PANEL_ID} .bcvm-corner[data-bcvm-corner="sw"] { bottom:0; left:0; cursor:nesw-resize; }
-#${PANEL_ID} .bcvm-corner[data-bcvm-corner="se"] { bottom:0; right:0; cursor:nwse-resize; }
-#${PANEL_ID} .bcvm-corner[data-bcvm-corner^="n"]::after { border-bottom:0; }
-#${PANEL_ID} .bcvm-corner[data-bcvm-corner^="s"]::after { border-top:0; }
-#${PANEL_ID} .bcvm-corner[data-bcvm-corner$="w"]::after { border-right:0; }
-#${PANEL_ID} .bcvm-corner[data-bcvm-corner$="e"]::after { border-left:0; }
 #${PANEL_ID} [data-bcvm-tile]:is(:hover, :has(:focus-visible)) > :is(.bcvm-grip, .bcvm-corner, .bcvm-tile-close),
 #${PANEL_ID} :is(.bcvm-grip, .bcvm-corner)[data-dragging],
 #player_layout > .pzp-pc:is(:hover, :focus-visible, :has(:focus-visible)) ~ #${PANEL_ID} .bcvm-main-chrome > :is(.bcvm-grip, .bcvm-corner) {
     opacity:1; pointer-events:auto;
 }
 #${PANEL_ID} .bcvm-grip[data-dragging] { cursor:grabbing; }
-#${PANEL_ID} .bcvm-drop-preview {
-    position:absolute; z-index:48; display:grid; place-items:center; pointer-events:none; box-sizing:border-box;
-    border:2px solid var(--bct-brand); background:color-mix(in srgb, var(--bct-brand) 15%, transparent);
-    color:#fff; text-shadow:0 1px 3px #000; font:600 13px/1.4 var(--bct-font);
-}
 #${PANEL_ID} .bcvm-clock {
     display:inline-flex; align-items:center; flex:none; align-self:center; gap:4px; box-sizing:border-box;
     height:22px; margin-inline-start:auto; margin-inline-end:8px; padding:0 6px;
@@ -364,11 +342,7 @@
 #${PANEL_ID} .bcvm-screen[data-unavailable="1"] > .pzp-pc:not(:fullscreen) { visibility: hidden; }
 #${PANEL_ID} .bcvm-message { position:absolute; inset:0; display:grid; place-items:center; margin:0; padding:12px; color:#fff; text-align:center; font:13px/1.4 var(--bct-font); pointer-events:none; }
 #${PANEL_ID} .bcvm-screen:has(> .pzp-pc):not([data-unavailable="1"]) .bcvm-message { display:none; }
-#${PANEL_ID} .bcvm-divider { position:absolute; z-index:1; width:12px; padding:0; border:0; background:transparent; cursor:col-resize; transform:translateX(-50%); pointer-events:auto; touch-action:none; }
-#${PANEL_ID} .bcvm-divider::before { content:""; position:absolute; inset:0 5px; pointer-events:none; }
-#${PANEL_ID} .bcvm-divider:is(:hover, :focus-visible, [data-dragging])::before { background:var(--bct-brand); }
-#${PANEL_ID} .bcvm-divider[aria-orientation="horizontal"] { height:12px; transform:translateY(-50%); cursor:row-resize; }
-#${PANEL_ID} .bcvm-divider[aria-orientation="horizontal"]::before { inset:5px 0; }
+${layoutView.dividerCss(`#${PANEL_ID} .bcvm-divider`, 1)}
 ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom"]`)}
 #${PANEL_ID} .bcvm-screen:not([data-bcvm-sync="false"]) :is(.pzp-pc__progress-slider, .pzp-setting-intro-playbackrate, .pzp-pc__setting-playbackrate-pane) {
     display: none !important;
@@ -1707,42 +1681,29 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
         current.notice.textContent = "현재 화면에서 자유 배치 사용 불가";
     }
 
-    function fitWindow(rect, bounds, aspect) {
-        const [x, y, width, height] = rect;
-        const ratio = (aspect * bounds.height) / bounds.width;
-        const w = Math.min(width, height * ratio);
-        const h = Math.min(height, width / ratio);
-        return [x + (width - w) / 2, y + (height - h) / 2, w, h];
+    function tileVideo(current, id) {
+        const player = id === current.mainId ? current.root : tileFor(current, id)?.node;
+        return player?.querySelector("video.webplayer-internal-video");
     }
 
     function freeCells(current, tiled) {
         const bounds = current.host.getBoundingClientRect();
         if (!bounds.width || !bounds.height) return tiled;
-        for (const { id, rect } of tiled) {
-            if (!id || current.windows.has(id)) continue;
+        const aspect = (id) => layoutView.videoAspect(tileVideo(current, id));
+        if (tiled.some(({ id }) => id && !current.windows.has(id))) {
             const dock = dockBounds(current);
-            const player = id === current.mainId ? current.root : tileFor(current, id).node;
-            const video = player.querySelector("video.webplayer-internal-video");
-            const aspect =
-                video?.videoWidth > 0 && video.videoHeight > 0 ? video.videoWidth / video.videoHeight : 16 / 9;
-            current.windows.set(id, {
-                rect: model.toViewportWindow(fitWindow(rect, dock, aspect), dock, bounds),
-                aspect,
-            });
+            const place = (id, rect) => model.toViewportWindow(model.fitWindow(rect, dock, aspect(id)), dock, bounds);
+            const windows = model.placeWindows(tiled, [...current.windows.values()], place);
+            for (const cell of windows) current.windows.set(cell.id, cell);
         }
-        return [...current.windows].map(([id, placement]) => ({
+        // Fit the current track without shrinking the user's saved window on every size change.
+        return [...current.windows.values()].map(({ id, rect }) => ({
             id,
             rect:
                 current.drag?.tile?.id === id && current.drag.previewRect
                     ? current.drag.previewRect
-                    : fitWindow(placement.rect, bounds, placement.aspect),
+                    : model.fitWindow(rect, bounds, aspect(id)),
         }));
-    }
-
-    function positionRect(node, rect) {
-        dimensions.forEach((name, i) => {
-            node.style[name] = percent(rect[i]);
-        });
     }
 
     function syncPanelOrder(current) {
@@ -1814,7 +1775,7 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
             const tile = tileFor(current, id);
             if (!tile) return;
             const layer = index * 2 + 2;
-            positionRect(tile.node, rect);
+            layoutView.positionRect(tile.node, rect);
             tile.node.style.zIndex = viewport ? String(layer + Number(id === current.mainId)) : "";
             tile.grip.toggleAttribute("hidden", suspended);
             tile.close?.toggleAttribute("hidden", suspended);
@@ -1837,7 +1798,7 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
         const drop = current.drag?.drop;
         current.preview.hidden = !drop;
         if (drop) {
-            positionRect(current.preview, current.cells.find(({ id }) => id === current.drag.tile.id).rect);
+            layoutView.positionRect(current.preview, current.cells.find(({ id }) => id === current.drag.tile.id).rect);
             current.preview.textContent = drop.label;
         }
     }
@@ -1846,28 +1807,14 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
         const divider = key === "bottom" ? element("div") : button("");
         divider.className = "bcvm-divider";
         divider.dataset.bcvmDivider = key;
-        divider.setAttribute("role", "separator");
-        const getHandle = () => current.layout.handles.find((item) => item.key === key);
-        divider.addEventListener("dblclick", () => resizeDivider(current, getHandle(), 0.5));
+        layoutView.bindDividerControls(
+            divider,
+            key,
+            () => current.layout.handles.find((item) => item.key === key),
+            (handle, ratio) => resizeDivider(current, handle, ratio)
+        );
         current.dividers.set(key, divider);
         current.panel.append(divider);
-        if (key === "bottom") return divider;
-        divider.addEventListener("keydown", (event) => {
-            const handle = getHandle();
-            if (!handle || divider.hidden) return;
-            const keys = handle.axis === "columns" ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"];
-            const next =
-                event.key === keys[0]
-                    ? handle.value - 0.05
-                    : event.key === keys[1]
-                      ? handle.value + 0.05
-                      : event.key === "Home"
-                        ? 0.5
-                        : NaN;
-            if (!Number.isFinite(next)) return;
-            event.preventDefault();
-            resizeDivider(current, handle, Math.min(next, handle.upper));
-        });
         return divider;
     }
 
@@ -1897,23 +1844,9 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
             y
         );
         if (row) return { ...row, label: "하단에 배치" };
-        const px = (x - drag.bounds.left) / drag.bounds.width;
-        const py = (y - drag.bounds.top) / drag.bounds.height;
-        const cell = drag.cells.find(
-            ({ rect: [left, top, width, height] }) => px >= left && px < left + width && py >= top && py < top + height
-        );
-        if (!cell || cell.id === drag.tile.id) return null;
-        const [left, top, width, height] = cell.rect;
-        const rx = (px - left) / width;
-        const ry = (py - top) / height;
-        const edges = [
-            ["left", rx],
-            ["right", 1 - rx],
-            ["top", ry],
-            ["bottom", 1 - ry],
-        ];
-        const [edge, distance] = edges.reduce((near, next) => (next[1] < near[1] ? next : near));
-        const side = cell.id && distance < 0.25 ? edge : "center";
+        const target = model.splitDropAt(drag.cells, drag.bounds, x, y);
+        if (!target || target.cell.id === drag.tile.id) return null;
+        const { cell, side } = target;
         const labels = {
             left: "왼쪽에 배치",
             right: "오른쪽에 배치",
@@ -1974,7 +1907,7 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
         if (!bounds.width || !bounds.height) return;
         const gesture = { pointer: event.pointerId, x: event.clientX, y: event.clientY, tree: current.tree, bounds };
         if (handle) {
-            current.drag = { ...gesture, handle, control: target, locked: null, started: true };
+            current.drag = { ...gesture, handle, control: target, locked: null, started: false };
         } else {
             const corner = current.viewport && tile.handles.includes(target) ? target.dataset.bcvmCorner : null;
             const grip = target === tile.grip;
@@ -2009,18 +1942,14 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
         const started = drag.started;
         const dx = event.clientX - drag.x;
         const dy = event.clientY - drag.y;
-        if (!drag.started && Math.hypot(dx, dy) < 5) return;
+        // A stationary divider press must reach the double-click reset.
+        if (!drag.started && Math.hypot(dx, dy) < (drag.handle ? 1 : 5)) return;
         drag.started = true;
         event.preventDefault();
         event.stopPropagation();
         drag.control?.setAttribute("data-dragging", "");
         if (drag.handle) {
-            const vertical = drag.handle.axis === "columns";
-            const span = vertical
-                ? drag.bounds.width * drag.handle.region[2]
-                : drag.bounds.height * drag.handle.region[3];
-            const raw = drag.handle.value + (vertical ? dx : dy) / span;
-            const result = model.snapRatio(drag.handle, raw, span, drag.locked, drag.handle.value);
+            const result = model.dragSplitRatio(drag.handle, drag.bounds, dx, dy, drag.locked);
             drag.locked = result.locked;
             drag.previewTree = model.resizeSplit(drag.tree, drag.handle, result.value);
         } else if (drag.free) {
@@ -2068,11 +1997,11 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
             return;
         const tile = tileAt(current, event.target);
         if (!tile || (event.target !== tile.grip && !tile.handles.includes(event.target))) return;
-        const origin = current.cells.find(({ id }) => id === tile.id);
-        if (!origin) return;
         event.preventDefault();
         event.stopPropagation();
         if (current.viewport) {
+            const origin = current.cells.find(({ id }) => id === tile.id);
+            if (!origin) return;
             const [dx, dy] = direction.map((value) => value * (event.shiftKey ? 0.05 : 0.01));
             const corner = event.target.dataset.bcvmCorner;
             const bounds = current.host.getBoundingClientRect();
@@ -2080,17 +2009,7 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
                 ? model.resizeWindow(origin.rect, corner, dx, dy, bounds)
                 : model.moveWindow(origin.rect, dx, dy);
         } else {
-            const center = ([x, y, w, h]) => [x + w / 2, y + h / 2];
-            const [x, y] = center(origin.rect);
-            let nearest = null;
-            let distance = Infinity;
-            for (const cell of current.cells) {
-                const [cx, cy] = center(cell.rect);
-                const delta = Math.hypot(cx - x, cy - y);
-                if ((cx - x) * direction[0] + (cy - y) * direction[1] <= 0.0001 || delta >= distance) continue;
-                nearest = cell;
-                distance = delta;
-            }
+            const nearest = model.nearestCell(current.cells, tile.id, direction);
             if (!nearest) return;
             current.tree = dockTile(current, current.tree, tile.id, nearest.id, "center", nearest.path);
             current.customLayout = true;
@@ -2105,6 +2024,13 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
             listeners: { signal },
         } = current;
         const capture = { capture: true, signal };
+        const refitVideo = (event) => {
+            if (!current.viewport || current.drag || !(event.target instanceof HTMLVideoElement)) return;
+            const tile = tileAt(current, event.target);
+            if (tile && tileVideo(current, tile.id) === event.target) drawLayout(current);
+        };
+        host.addEventListener("loadedmetadata", refitVideo, capture);
+        host.addEventListener("resize", refitVideo, capture);
         const cancel = () => {
             if (!current.drag) return;
             endGesture(current, false);
@@ -2138,6 +2064,16 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
             capture
         );
         window.addEventListener("blur", cancel, { signal });
+        window.addEventListener(
+            "contextmenu",
+            (event) => {
+                if (!current.drag) return;
+                event.preventDefault();
+                event.stopPropagation();
+                cancel();
+            },
+            capture
+        );
         window.addEventListener(
             "keydown",
             (event) => {
@@ -2565,6 +2501,7 @@ ${layoutView.bottomGripCss(`#${PANEL_ID} .bcvm-divider[data-bcvm-divider="bottom
         }
         if (!observer) {
             observer = createMutationObserverSync({
+                feature: "다시보기 멀티뷰",
                 shouldSchedule: (mutations) =>
                     !view ||
                     !view.panel.isConnected ||

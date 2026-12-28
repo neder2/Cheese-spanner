@@ -157,6 +157,7 @@ function fixture(t, rows, { url = "/live/test-channel", options = {}, extra = ""
         "features/chatTools/panel.js",
         "features/chatTools/listLayoutPage.js",
         "features/chatTools.js",
+        "features/chatDonationMessages.js",
         "features/routeBridgePage.js",
     ]) {
         dom.window.eval(read(name));
@@ -406,6 +407,104 @@ test("chat bursts and recycled rows are filtered in the mutation turn before the
     }
 });
 
+test("welcome and filter notices replenish a live window even when no phrase matches", async (t) => {
+    const ordinary = Array.from({ length: 30 }, (_, i) => row("normal-" + i, "일반 채팅")).join("");
+    const welcome =
+        '<div class="_item_1li40_7" data-chat-id="welcome"><div class="_container_ik55w_1 _welcome_ik55w_18">입장</div></div>';
+    const notice =
+        '<div class="_item_1li40_7" data-chat-id="notice"><div class="_container_ik55w_1 _filter_ik55w_21">필터 안내</div></div>';
+    const f = fixture(t, welcome + notice + ordinary, {
+        nativeWindow: { updated: true },
+        options: { chatWelcomeMessageRemovalEnabled: true, chatNicknameHidden: true },
+    });
+    const { list, nodes } = f.native;
+    await waitForCondition(() => f.native.limit === 12);
+    assert.equal(list.querySelectorAll(`[${FILTERED}]`).length, 0);
+    assert.equal(list.getAttribute("data-bcct-hidden-count"), "2");
+    assert.equal(f.dom.window.getComputedStyle(nodes[0]).display, "none");
+    assert.equal(f.dom.window.getComputedStyle(nodes[1]).display, "none");
+    assert.equal(list.children.length, 13);
+    f.set({ chatWelcomeMessageRemovalEnabled: false });
+    await waitForCondition(() => f.native.limit === 10);
+    assert.equal(list.hasAttribute("data-bcct-hidden-count"), false);
+    assert.equal(list.scrollTop, 0);
+    assert.equal(f.writes.length, 0);
+});
+
+test("CSS-only hiding counts direct rows once, skips chat parsing and follows reuse and option changes", async (t) => {
+    const f = fixture(t, Array.from({ length: 40 }, (_, i) => row("css-" + i, "보이는 채팅")).join(""), {
+        nativeWindow: { updated: true },
+        options: {
+            chatKeywordFilterWords: "",
+            chatWelcomeMessageRemovalEnabled: true,
+            chatDonationMessagesHidden: true,
+        },
+    });
+    const { list, nodes } = f.native;
+    await waitForCondition(() => f.document.getElementById("cheese-spanner-chat-welcome-message-style"));
+    nodes[0].innerHTML = '<div class="_container_120bf_1"></div>';
+    nodes[1].innerHTML =
+        '<div class="_container_ik55w_1 _welcome_ik55w_18"></div><div class="_container_120bf_1"></div>';
+    nodes[2].innerHTML = '<div><div class="_container_120bf_1"></div></div>';
+    nodes[3].innerHTML = '<div class="_container_1oei1_2 _is_fixed_1oei1_150"></div>';
+    nodes[4].hidden = true;
+    await waitForCondition(() => f.native.limit === 12);
+    assert.equal(list.getAttribute("data-bcct-hidden-count"), "2");
+    f.set({ chatDonationMessagesHidden: false });
+    await waitForCondition(() => f.native.limit === 11);
+    nodes[1].firstElementChild.className = "_container_ik55w_1";
+    await waitForCondition(() => f.native.limit === 10);
+    f.set({ chatDonationMessagesHidden: true });
+    await waitForCondition(() => f.native.limit === 12);
+    f.set({ chatDonationMessagesHidden: false, chatWelcomeMessageRemovalEnabled: false });
+    await waitForCondition(() => f.native.limit === 10);
+    assert.equal(f.parseCount, 0);
+    assert.equal(f.writes.length, 0);
+    assert.equal(nodes[4].hidden, true);
+    assert.equal(list.hasAttribute("data-bcct-hidden-count"), false);
+});
+
+test("a keyword and a CSS notice on the same row only replace one slot, including while reading older chat", async (t) => {
+    const f = fixture(t, row("both", "금지") + Array.from({ length: 24 }, (_, i) => row("ok-" + i, "허용")).join(""), {
+        nativeWindow: true,
+        options: { chatWelcomeMessageRemovalEnabled: true },
+    });
+    const { list, nodes } = f.native;
+    await waitForCondition(() => hidden(nodes[0]) && f.native.limit === 11);
+    nodes[0].insertAdjacentHTML("beforeend", '<div class="_welcome_ik55w_18"></div>');
+    nodes[1].innerHTML = '<div class="_welcome_ik55w_18"></div>';
+    await waitForCondition(() => f.native.limit === 12);
+    assert.equal(list.getAttribute("data-bcct-hidden-count"), "2");
+    f.native.pause(true);
+    list.scrollTop = -88;
+    nodes[2].innerHTML = '<div class="_welcome_ik55w_18"></div>';
+    await waitForCondition(() => list.getAttribute("data-bcct-hidden-count") === "3");
+    assert.equal(f.native.limit, 12);
+    assert.equal(list.scrollTop, -88);
+    f.set({ chatKeywordFilterEnabled: false, chatWelcomeMessageRemovalEnabled: false });
+    await waitForCondition(() => f.native.limit === 10);
+    assert.equal(list.scrollTop, -88);
+});
+
+test("the donation count follows its own option in live popups and VOD, with the welcome option left on", async (t) => {
+    for (const url of ["/live/test-channel/chat", "/video/123"]) {
+        const donation = '<div class="_item_native_7" data-chat-id="d"><div class="_container_baf00_2"></div></div>';
+        const f = fixture(t, donation + Array.from({ length: 20 }, (_, i) => row("regular-" + i, "일반")).join(""), {
+            url,
+            nativeWindow: { updated: true },
+            options: {
+                chatKeywordFilterEnabled: false,
+                chatWelcomeMessageRemovalEnabled: true,
+                chatDonationMessagesHidden: true,
+            },
+        });
+        await waitForCondition(() => f.native.limit === 11);
+        f.set({ chatDonationMessagesHidden: false });
+        await waitForCondition(() => f.native.limit === 10 && !f.native.list.hasAttribute("data-bcct-hidden-count"));
+        assert.equal(f.parseCount, 0);
+    }
+});
+
 test("many hidden messages replenish native live, popup and VOD windows and OFF restores the native limit", async (t) => {
     for (const url of ["/live/test-channel", "/live/test-channel/chat", "/video/123"]) {
         await t.test(url, async (t) => {
@@ -585,6 +684,96 @@ test("native layout reads the current alternate and fractional content height wi
     n.request(null);
     await Promise.resolve();
     assert.equal(n.limit, 11);
+});
+
+test("a stationary VOD replenishes through the committed child when both alternates lead to the current root", async (t) => {
+    const f = fixture(t, Array.from({ length: 40 }, (_, i) => row(`vod-${i}`, i % 2 ? "금지" : "허용")).join(""), {
+        url: "/video/123",
+        nativeWindow: { updated: true },
+    });
+    const n = f.native;
+    const staleCalls = [];
+    const staleLimit = { ...n.hooks[0], queue: { dispatch: (value) => staleCalls.push(value) } };
+    const previous = { ...n.owner, memoizedState: staleLimit, alternate: n.owner };
+    const staleHost = { ...n.host, return: previous, alternate: n.host };
+    previous.child = staleHost;
+    n.host.alternate = staleHost;
+    n.owner.alternate = previous;
+    n.owner.child = n.host;
+    n.list.__reactFiber$test = staleHost;
+    n.root.child = { sibling: n.owner };
+    await waitForCondition(() => n.limit === 19, { timeoutMs: 4000 });
+    assert.equal(n.list.querySelectorAll(`[${FILTERED}]`).length, 9);
+    assert.deepEqual(staleCalls, []);
+    n.list.__reactFiber$test = n.host;
+    f.set({ chatKeywordFilterEnabled: false });
+    await waitForCondition(() => n.limit === 10);
+    assert.deepEqual(staleCalls, []);
+
+    n.owner.sibling = previous;
+    n.request(3);
+    n.owner.sibling = n.owner;
+    n.request(4);
+    n.root.child = {};
+    n.request(5);
+    assert.equal(n.calls.at(-1), 10, "ambiguous, cyclic and detached branches cannot set the count");
+    assert.deepEqual(staleCalls, []);
+});
+
+test("the top layout bridge only adjusts a ready multiview frame at the matching native chat address", async (t) => {
+    const id = "a".repeat(32);
+    const src = `https://chzzk.naver.com/live/${id}/chat`;
+    const dom = new JSDOM(
+        `<div id="cheese-spanner-chat-multiview-panel"><li class="bccmv-cell" data-channel-id="${id}" data-state="ready"><div class="bccmv-cell-body"><iframe class="bccmv-frame" sandbox="allow-scripts allow-same-origin" src="${src}"></iframe></div></li></div>`,
+        { url: "https://chzzk.naver.com/lives", runScripts: "outside-only" }
+    );
+    const { window } = dom;
+    t.after(() => window.close());
+    window.eval(read("features/chatTools/listLayoutPage.js"));
+    const frame = window.document.querySelector("iframe");
+    const cell = frame.closest("li");
+    const doc = frame.contentDocument;
+    doc.open();
+    doc.write(
+        `<aside id="aside-chatting"><div role="log">${Array.from({ length: 30 }, (_, i) => row(i, "일반")).join("")}</div></aside>`
+    );
+    doc.close();
+    const n = nativeListFixture({ window: frame.contentWindow });
+    const request = (detail) =>
+        frame.dispatchEvent(
+            new window.CustomEvent("cheese-spanner:chat-list-layout-request", { bubbles: true, detail })
+        );
+    request(2);
+    const style = doc.createElement("style");
+    style.id = "cheese-spanner-chat-multiview-frame-style";
+    doc.head.append(style);
+    cell.dataset.state = "loading";
+    request(2);
+    cell.dataset.state = "ready";
+    cell.dataset.channelId = "b".repeat(32);
+    request(2);
+    cell.dataset.channelId = id;
+    frame.contentWindow.history.replaceState({}, "", "/live/" + id);
+    request(2);
+    frame.contentWindow.history.replaceState({}, "", src);
+    const duplicate = n.list.cloneNode(true);
+    n.list.after(duplicate);
+    request(2);
+    duplicate.remove();
+    for (const invalid of ["2", -1, 1.5, 11, null, {}]) request(invalid);
+    assert.deepEqual(n.calls, []);
+    request(2);
+    await Promise.resolve();
+    assert.equal(n.limit, 12);
+    n.pause(true);
+    n.list.scrollTop = -80;
+    request(4);
+    request(0);
+    await Promise.resolve();
+    assert.deepEqual(n.calls, [12, 10]);
+    assert.equal(n.list.scrollTop, -80);
+    assert.equal(n.list.children.length, 31);
+    assert.equal(n.list.hasAttribute("data-bcct-hidden-count"), false);
 });
 
 test("native list layout provider is packaged in MAIN and the filter remains isolated", () => {

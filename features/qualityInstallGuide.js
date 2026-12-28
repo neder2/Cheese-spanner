@@ -371,7 +371,11 @@
         if (running) return;
         running = true;
         route = location.pathname;
-        observer = createMutationObserverSync({ onMutations, onObserved: (_observer, target) => discover(target) });
+        observer = createMutationObserverSync({
+            feature: "화질 안내",
+            onMutations,
+            onObserved: (_observer, target) => discover(target),
+        });
         publish();
     }
 
