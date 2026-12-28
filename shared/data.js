@@ -305,6 +305,7 @@
         const params = new URLSearchParams({ page: "0", size: maxFollowingChannels, sortType: "FOLLOW" });
         try {
             const response = await fetchJson(`https://api.chzzk.naver.com/service/v1/channels/followings?${params}`, {
+                monitorFeature: "팔로잉 목록",
                 signal,
             });
             if (response?.code === 401) return { status: "login-required" };
@@ -346,6 +347,7 @@
                 ? `service/v3/channels/${encodeURIComponent(id)}/live-detail`
                 : `service/v2/videos/${encodeURIComponent(id)}`;
             const json = await fetchJson(`https://api.chzzk.naver.com/${endpoint}`, {
+                monitorFeature: "미디어 파일명",
                 signal,
                 timeoutMs: 3500,
                 credentials,

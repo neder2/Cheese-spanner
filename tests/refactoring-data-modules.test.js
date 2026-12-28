@@ -87,7 +87,12 @@ test("refactored feature modules precede their consumers in the isolated world",
     const manifest = JSON.parse(read("manifest.json"));
     const scripts = manifest.content_scripts.find((entry) => entry.world !== "MAIN").js;
     for (const [folder, consumer, modules] of [
-        ["chatTools", "features/chatTools.js", ["parser", "messageStore", "panel"]],
+        [
+            "chatTools",
+            "features/chatTools.js",
+            ["badgeSettings", "badges", "parser", "messageStore", "vodCollection", "panel"],
+        ],
+        ["resourceMonitor", "features/resourceMonitor.js", ["model", "sampler", "view"]],
         [
             "categoryTools",
             "features/categoryTools.js",

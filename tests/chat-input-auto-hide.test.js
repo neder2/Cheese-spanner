@@ -35,6 +35,15 @@ const VOD_HTML = `<div id="layout-body">
   </aside>
 </div>`;
 
+// 2026-12-25, /live/{channelId} and /live/{channelId}/chat. Both siblings use the _area_ prefix.
+const FEVER_HTML = `<div class="_area_1sxa8_1 _is_open_1sxa8_7">
+  <div class="_container_1sxa8_12"><div class="flicking-viewport">
+    <div class="flicking-camera"><div class="_item_1sxa8_23">
+      <div data-fever-card><button type="button">피버타임</button></div>
+    </div></div>
+  </div></div>
+</div>`;
+
 function fixture(
     t,
     { sync = { chatInputAutoHideEnabled: true }, html = LIVE_HTML, path = "/live/test-channel", topFrame = true } = {}
@@ -154,6 +163,88 @@ test("chat input auto-hide stays off by default, skips VOD aside, and skips subf
     assert.equal(subframe.sensor(), null);
     assert.equal(subframe.doc.getElementById(STYLE_ID), null);
 });
+
+test("auto-hide leaves the fever card above the chat log visible and only toggles the input", async (t) => {
+    const f = fixture(t, { html: LIVE_HTML.replace('<div role="log"', FEVER_HTML + '<div role="log"') });
+    await waitForCondition(() => f.sensor());
+    const banner = f.doc.querySelector("[data-fever-card]").closest('[class^="_area_"]');
+    const input = f.inputArea();
+    assert.equal(banner.hasAttribute(INPUT_ATTR), false);
+    assert.equal(f.w.getComputedStyle(banner).opacity, "1");
+    assert.equal(input.getAttribute(INPUT_ATTR), "1");
+    assert.equal(f.w.getComputedStyle(input).opacity, "0");
+
+    f.sensor().dispatchEvent(new f.w.Event("pointerenter"));
+    assert.equal(f.w.getComputedStyle(input).opacity, "1");
+    assert.equal(banner.hasAttribute(INPUT_ATTR), false);
+    f.change({ chatInputAutoHideEnabled: false });
+    assert.equal(f.aside().querySelector(`[${INPUT_ATTR}]`), null);
+    assert.equal(f.sensor(), null);
+});
+
+test("a popup keeps its input and composition as the fever banner mounts and unmounts", async (t) => {
+    const f = fixture(t, { path: `/live/${"a".repeat(32)}/chat` });
+    await waitForCondition(() => f.sensor());
+    const input = f.inputArea();
+    const sensor = f.sensor();
+    f.textarea().dispatchEvent(new f.w.Event("compositionstart", { bubbles: true }));
+    const log = f.aside().querySelector('[role="log"]');
+    log.insertAdjacentHTML("beforebegin", FEVER_HTML);
+    const banner = log.previousElementSibling;
+    // Removing the sensor makes the next discovery pass observable without a fixed delay.
+    sensor.remove();
+    await waitForCondition(() => f.sensor());
+    assert.equal(f.sensor(), sensor);
+    assert.equal(input.getAttribute(INPUT_ATTR), "1");
+    assert.equal(banner.hasAttribute(INPUT_ATTR), false);
+    assert.equal(f.aside().getAttribute(OPEN_ATTR), "1");
+
+    banner.remove();
+    sensor.remove();
+    await waitForCondition(() => f.sensor());
+    assert.equal(f.sensor(), sensor);
+    assert.equal(f.aside().getAttribute(OPEN_ATTR), "1");
+    f.textarea().dispatchEvent(new f.w.Event("compositionend", { bubbles: true }));
+    await waitForCondition(() => !f.aside().hasAttribute(OPEN_ATTR), { timeoutMs: 2500 });
+});
+
+test("a fever card alone cannot take over auto-hide while the input is unmounted", async (t) => {
+    const f = fixture(t);
+    await waitForCondition(() => f.sensor());
+    const input = f.inputArea();
+    input.insertAdjacentHTML("beforebegin", FEVER_HTML);
+    const banner = input.previousElementSibling;
+    input.remove();
+    await waitForCondition(() => !input.hasAttribute(INPUT_ATTR));
+    assert.equal(banner.hasAttribute(INPUT_ATTR), false);
+    assert.equal(f.sensor(), null);
+    f.aside().append(input);
+    await waitForCondition(() => input.hasAttribute(INPUT_ATTR));
+    assert.equal(banner.hasAttribute(INPUT_ATTR), false);
+});
+
+test("a banner shell before the input cannot steal auto-hide while its fever card loads", async (t) => {
+    const html = LIVE_HTML.replace('<div role="log"', '<div class="_area_1sxa8_1"></div><div role="log"');
+    const f = fixture(t, { html });
+    await waitForCondition(() => f.sensor());
+    const banner = f.aside().querySelector("._area_1sxa8_1");
+    assert.equal(banner.hasAttribute(INPUT_ATTR), false);
+    assert.equal(f.inputArea().getAttribute(INPUT_ATTR), "1");
+});
+
+for (const change of ["subtree", "attribute"]) {
+    test(`a late fever card ${change} releases the banner before the input mounts`, async (t) => {
+        const f = fixture(t, {
+            html: '<aside id="aside-chatting"><div class="_area_1sxa8_1"><div></div></div></aside>',
+        });
+        await waitForCondition(() => f.doc.getElementById(STYLE_ID));
+        const banner = f.aside().firstElementChild;
+        if (change === "subtree") banner.innerHTML = "<div><div data-fever-card></div></div>";
+        else banner.firstElementChild.setAttribute("data-fever-card", "");
+        await waitForCondition(() => !banner.hasAttribute(INPUT_ATTR));
+        assert.equal(f.sensor(), null);
+    });
+}
 
 test("an id-only handoff between connected asides moves the input sensor and releases the first input", async (t) => {
     const f = fixture(t, { html: LIVE_HTML + LIVE_HTML.replace('id="aside-chatting"', 'id="next-chat"') });
@@ -689,4 +780,97 @@ test("opens manual watch reward notice when amount text is populated via charact
     // Clearing the text node back closes the input after delay.
     amountNode.data = "";
     await waitForCondition(() => !f.aside().hasAttribute(OPEN_ATTR), { timeoutMs: 2500 });
+});
+
+test("lifts the chat scroll-to-bottom floating bar with the expanded input and tracks dynamic input height", async (t) => {
+    const OFFSET_STYLE_ID = "cheese-spanner-chat-input-auto-hide-offset-style";
+    const FLOATING_HTML = LIVE_HTML.replace(
+        "<div>채팅 1</div></div>",
+        '<div>채팅 1</div><div class="_floating_1li40_67"><button type="button" class="_button_chatting_dlkim_19">새 채팅</button></div></div>'
+    );
+
+    const resizeCallbacks = [];
+    const f = fixture(t, { html: FLOATING_HTML });
+    f.w.ResizeObserver = class FakeResizeObserver {
+        constructor(callback) {
+            this.callback = callback;
+            this.targets = new Set();
+            this.disconnected = false;
+            resizeCallbacks.push(this);
+        }
+        observe(target) {
+            this.targets.add(target);
+        }
+        disconnect() {
+            this.disconnected = true;
+            this.targets.clear();
+        }
+    };
+
+    // Re-toggle so attachBinding picks up FakeResizeObserver and measured boxes.
+    f.change({ chatInputAutoHideEnabled: false });
+    let inputHeight = 105;
+    let logBottom = 884;
+    const asideBottom = 884;
+    f.aside().getBoundingClientRect = () => ({
+        top: 60,
+        bottom: asideBottom,
+        left: 0,
+        right: 353,
+        width: 353,
+        height: asideBottom - 60,
+    });
+    const log = f.aside().querySelector('[role="log"]');
+    log.getBoundingClientRect = () => ({
+        top: 104,
+        bottom: logBottom,
+        left: 0,
+        right: 353,
+        width: 353,
+        height: logBottom - 104,
+    });
+    f.inputArea().getBoundingClientRect = () => ({
+        top: asideBottom - inputHeight,
+        bottom: asideBottom,
+        left: 0,
+        right: 353,
+        width: 353,
+        height: inputHeight,
+    });
+
+    f.change({ chatInputAutoHideEnabled: true });
+    await waitForCondition(() => f.sensor());
+
+    const floating = log.querySelector("._floating_1li40_67");
+    const style = (node) => f.w.getComputedStyle(node);
+
+    // While collapsed, floating bar stays at bottom and sits above the hover sensor so button clicks are not intercepted.
+    assert.equal(Number(style(floating).zIndex) > Number(style(f.sensor()).zIndex), true);
+    assert.equal(style(floating).transform, "translateY(0)");
+    assert.match(f.doc.getElementById(OFFSET_STYLE_ID)?.textContent || "", /--bcia-input-offset:\s*105px/);
+    assert.equal(f.aside().getAttribute("style"), null, "must not mutate aside inline style watched by panelResize");
+
+    // Opening the input lifts the floating bar by the measured input overlap.
+    f.sensor().dispatchEvent(new f.w.Event("pointerenter"));
+    assert.equal(f.aside().getAttribute(OPEN_ATTR), "1");
+    assert.equal(style(floating).transform, "translateY(calc(-1 * var(--bcia-input-offset, 102px)))");
+
+    // Growing the input (e.g. multi-line draft or reward banner) and adding a bottom sibling gap updates the offset.
+    inputHeight = 148;
+    logBottom = 844; // 40px bottom banner between log and aside bottom -> 148 - 40 = 108px overlap
+    const activeObserver = resizeCallbacks.at(-1);
+    assert.ok(activeObserver && activeObserver.targets.has(f.inputArea()));
+    activeObserver.callback();
+    assert.match(f.doc.getElementById(OFFSET_STYLE_ID)?.textContent || "", /--bcia-input-offset:\s*108px/);
+
+    // Reduced-motion rule disables transition on floating bar without resetting its upward transform to none.
+    const mainCss = f.doc.getElementById(STYLE_ID)?.textContent || "";
+    const reducedBlock = mainCss.split("prefers-reduced-motion:reduce")[1] || "";
+    assert.match(reducedBlock, /_floating_[\s\S]*?transition:\s*none!important/);
+    assert.doesNotMatch(reducedBlock, /_floating_[^{]*\{[^}]*transform:\s*none/);
+
+    // Turning auto-hide off disconnects ResizeObserver and removes the dynamic offset stylesheet.
+    f.change({ chatInputAutoHideEnabled: false });
+    assert.equal(activeObserver.disconnected, true);
+    assert.equal(f.doc.getElementById(OFFSET_STYLE_ID), null);
 });

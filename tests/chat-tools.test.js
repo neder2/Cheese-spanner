@@ -419,6 +419,33 @@ test("a panel opened before the first collection starts with the oldest message 
     assert.equal(list.scrollTop, 0);
 });
 
+test("a short chat popup keeps author filters scrollable and does not acknowledge a sliver of a message", async (t) => {
+    const { dom } = createPageDom(activityChat("compact", "첫 운영자") + activityChat("next", "둘째 운영자"));
+    t.after(() => closeChatToolsDom(dom));
+    const { window } = dom;
+    const { document } = window;
+    window.history.replaceState(null, "", "/live/" + "a".repeat(32) + "/chat");
+    window.innerHeight = 240;
+    loadChatTools(dom);
+    await waitForCondition(() => moderatorRows(document).length === 2);
+    const box = document.querySelector(".bcct-moderator-box");
+    const list = box.querySelector(".bcct-moderator-box__list");
+    const first = moderatorRows(document)[0];
+    const rect = (top, height) => ({ top, bottom: top + height, height, left: 0, right: 260, width: 260 });
+    list.getBoundingClientRect = () => rect(229, 100);
+    first.getBoundingClientRect = () => rect(229, 61);
+    openModeratorPanel(document);
+    await new Promise((resolve) => window.requestAnimationFrame(resolve));
+    assert.equal(unreadCount(document), 2, "only 11px of the list is inside the window");
+    assert.equal(box.hasAttribute("data-bcct-compact"), true);
+    assert.equal(window.getComputedStyle(box.querySelector(".bcct-moderator-authors")).overflow, "auto");
+    window.innerHeight = 780;
+    window.dispatchEvent(new window.Event("resize"));
+    await waitForCondition(() => unreadCount(document) === 1);
+    assert.equal(box.hasAttribute("data-bcct-compact"), false);
+    assert.equal(first.dataset.unread, "0");
+});
+
 test("identified authors show unread counts and only visible filtered messages are acknowledged", async (t) => {
     const { dom } = createPageDom(
         activityChat("a1", "첫 운영자") +

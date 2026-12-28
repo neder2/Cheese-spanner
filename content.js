@@ -28,12 +28,17 @@
         "[data-bcfp-player-mount], .bcfp-player, [data-bcfp-tooltip], [data-bcmv-video]";
     const COMMENT_PHOTO_VIEWER_SELECTOR =
         "dialog.bcvc-photo-viewer[open], .yarl__portal[role='dialog'][aria-label='Lightbox']";
-    const PLAYER_SHORTCUT_PANEL_SELECTOR = "#cheese-spanner-stream-info, " + COMMENT_PHOTO_VIEWER_SELECTOR;
+    // Capture listeners may see either the shadow host or the control at the start of the composed path.
+    const MONITOR_SELECTOR = "#cheese-spanner-resource-monitor, [data-bcrm-panel]";
+    const PLAYER_SHORTCUT_PANEL_SELECTOR =
+        "#cheese-spanner-stream-info, " + MONITOR_SELECTOR + ", " + COMMENT_PHOTO_VIEWER_SELECTOR;
     const SPACE_CONSUMER_SELECTOR =
         "button, input, textarea, select, summary, a[href], [contenteditable]:not([contenteditable='false']), " +
         "[role='button'], [role='link'], [role='checkbox'], [role='menuitem'], [role='menuitemcheckbox'], [role='menuitemradio'], [role='option'], " +
         "[role='radio'], [role='slider'], [role='switch'], [role='tab'], [role='textbox'], " +
         "[role='combobox'], [role='searchbox'], [role='spinbutton'], [role='treeitem'], " +
+        MONITOR_SELECTOR +
+        ", " +
         COMMENT_PHOTO_VIEWER_SELECTOR;
     const ROUTE_CHECK_DELAYS_MS = [0, 80, 250, 800];
     const RECONNECT_CHECK_THROTTLE_MS = 160;
@@ -366,7 +371,7 @@
         return false;
     }
 
-    function createThrottledDomSync(run, throttleMs = 160) {
+    function createThrottledDomSync(run, throttleMs = 160, feature) {
         let scheduled = false;
         let lastRunAt = 0;
         let timer = 0;
@@ -388,7 +393,12 @@
                     frame = 0;
                     scheduled = false;
                     lastRunAt = performance.now();
-                    run();
+                    const finish = feature && root.resourceMetrics?.task(feature);
+                    try {
+                        run();
+                    } finally {
+                        finish?.();
+                    }
                 });
             };
 
@@ -536,6 +546,7 @@
     }
 
     function createMutationObserverSync({
+        feature,
         target = () => document.body,
         options = { childList: true, subtree: true },
         onMutations,
@@ -559,12 +570,17 @@
         const matchesTarget = () => observedNode?.isConnected && (!selector || observedNode.matches(selector));
         const observer = new MutationObserver((mutations) => {
             if (disconnectedAll || (selector && !matchesTarget())) return;
-            onMutations?.(mutations, observedNode);
-            // 기능 콜백이 확장 연결 해제를 감지해 같은 호출 안에서 감시를 종료할 수 있다.
-            if (disconnectedAll || !schedule) return;
-            if (shouldIgnoreMutations?.(mutations) || disconnectedAll) return;
-            if (shouldSchedule && !shouldSchedule(mutations)) return;
-            if (!disconnectedAll) schedule();
+            const finish = feature && root.resourceMetrics?.task(feature, mutations.length);
+            try {
+                onMutations?.(mutations, observedNode);
+                // 기능 콜백이 확장 연결 해제를 감지해 같은 호출 안에서 감시를 종료할 수 있다.
+                if (disconnectedAll || !schedule) return;
+                if (shouldIgnoreMutations?.(mutations) || disconnectedAll) return;
+                if (shouldSchedule && !shouldSchedule(mutations)) return;
+                if (!disconnectedAll) schedule();
+            } finally {
+                finish?.();
+            }
         });
         const disconnectObserver = observer.disconnect.bind(observer);
 

@@ -46,6 +46,7 @@
     });
     const PAGE_VERIFIED_MARK_TYPES = new Set(["PARTNER", "CHALLENGER", "OFFICIAL"]);
     const PAGE_MESSAGE_MAX_LENGTH = 32768;
+    const MAX_AUTHOR_BADGES = 9;
     const MESSAGE_CONTAINER_SELECTOR = "[class*='chatting_message'], [class*='chat-message']";
     const NATIVE_NICKNAME_BUTTON = 'button[class*="_nickname_"][aria-haspopup="true"]';
     const NATIVE_MESSAGE_BODY = 'span[class*="_text_"]';
@@ -633,10 +634,16 @@
         const badges = [];
         for (const img of authorEl.querySelectorAll("img")) {
             const src = root.utils.normalizeChzzkImageUrl(getAttr(img, "src"));
-            if (!src || src.length > 500 || img.closest(ROLE_POPUP_SELECTOR) || isHiddenWithin(img, row, context))
+            if (
+                !src ||
+                src.length > 500 ||
+                img.closest(ROLE_POPUP_SELECTOR) ||
+                img.closest(".blind") ||
+                isHiddenWithin(img, row, context)
+            )
                 continue;
             badges.push({ src, alt: normSpace(getAttr(img, "alt")).slice(0, 80) });
-            if (badges.length === 8) break;
+            if (badges.length === MAX_AUTHOR_BADGES) break;
         }
         return badges;
     }
@@ -885,6 +892,19 @@
     }
 
     function isValidPageMetadata(message) {
+        const badges = message.badges;
+        if (
+            badges !== undefined &&
+            (!Array.isArray(badges?.images) ||
+                badges.images.length > MAX_AUTHOR_BADGES ||
+                ![null, 1, 2].includes(badges.tier) ||
+                (badges.months !== null &&
+                    (!Number.isInteger(badges.months) || badges.months < 1 || badges.months > 1200)) ||
+                !badges.images.every((src) => typeof src === "string" && src.length <= 500 && getNativeEmojiUrl(src)) ||
+                (badges.award !== null &&
+                    (typeof badges.award !== "string" || !/^[a-zA-Z0-9_-]{1,80}$/.test(badges.award))))
+        )
+            return false;
         for (const field of ["roleState", "verifiedState"]) {
             if (message[field] !== undefined && !PAGE_METADATA_STATES.has(message[field])) return false;
         }
@@ -948,7 +968,9 @@
                 ? JSON.stringify(
                       verifyLiveChannel
                           ? [parsed.author, visibleText, false, true]
-                          : [parsed.author, visibleText, keepOriginal === true]
+                          : parsed.badgeKey || namespace.badgeTargets?.awards
+                            ? [parsed.author, visibleText, keepOriginal === true, false, true]
+                            : [parsed.author, visibleText, keepOriginal === true]
                   )
                 : null;
             // 임시 속성 정리도 DOM·스타일을 바꿀 수 있어, 정리가 끝난 뒤의 행으로 검증한다.
@@ -1000,6 +1022,7 @@
                 current.authorEl !== parsed.authorEl ||
                 current.roomRole !== roomRole ||
                 current.verifiedMarkType !== verifiedMarkType ||
+                current.badgeKey !== parsed.badgeKey ||
                 current.textKey !== parsed.textKey ||
                 getCacheMessageIdentity(row, textEl) !== identity ||
                 getCacheRowReuseSignal(row) !== reuseSignal ||
@@ -1078,10 +1101,28 @@
     }
 
     function collectionRole(roomRole, verifiedMarkType) {
-        if (roomRole === "broadcaster" || roomRole === "manager") return roomRole;
-        if (verifiedMarkType === "PARTNER") return "partner";
-        if (verifiedMarkType === "CHALLENGER") return "challenger";
+        const targets = namespace.badgeTargets;
+        if ((roomRole === "broadcaster" || roomRole === "manager") && (!targets || targets.has(roomRole)))
+            return roomRole;
+        if (roomRole === "operator" && targets?.has("operator")) return roomRole;
+        if (verifiedMarkType === "PARTNER" && (!targets || targets.has("partner"))) return "partner";
+        if (verifiedMarkType === "CHALLENGER" && (!targets || targets.has("challenger"))) return "challenger";
+        if (verifiedMarkType === "OFFICIAL" && targets?.has("official")) return "official";
         return "";
+    }
+
+    function hasNativeCollectionRole(parsed) {
+        const message = parsed.pageSource?.message;
+        return (
+            parsed.nativeCoherent === true &&
+            Boolean(
+                parsed.nativeBadge ||
+                collectionRole(
+                    message?.roleState === "known" ? parsed.roomRole : null,
+                    message?.verifiedState === "known" ? parsed.verifiedMarkType : null
+                )
+            )
+        );
     }
 
     function readNativeRoomRole(message) {
@@ -1201,7 +1242,7 @@
             domVerifiedMarkType,
             roomRole: domRoomRole,
             verifiedMarkType: domVerifiedMarkType,
-            role: collectionRole(domRoomRole, domVerifiedMarkType),
+            role: collectionRole(domRoomRole, domVerifiedMarkType) || (parsed.domBadge ? "badge" : ""),
             roleSource: "dom",
             nativeTextMatches: null,
             nativeCoherent: null,
@@ -1232,6 +1273,24 @@
                 if (nativeMark.state !== "missing") result.verifiedMarkType = nativeMark.type;
                 result.role = collectionRole(result.roomRole, result.verifiedMarkType);
                 result.roleSource = metadataMissing ? "dom" : "native";
+                const badges = message.badges;
+                if (result.nativeCoherent && badges && namespace.badgeTargets) {
+                    let matched = false;
+                    for (const src of badges.images) {
+                        const path = root.utils.normalizeChzzkImageUrl(src).split("?")[0];
+                        if (!parsed.badges.some((badge) => badge.src.split("?")[0] === path)) continue;
+                        if (namespace.badgeTargets.matches(path, badges)) matched = true;
+                        if (message.status === "NORMAL" && namespace.badgeTargets.shouldDiscover()) {
+                            const id = namespace.badges.assetId(path);
+                            if (id) (result.discoveredBadges ??= []).push(id);
+                        }
+                    }
+                    if (matched || namespace.badgeTargets.matchesAward(badges.award)) {
+                        result.nativeBadge = true;
+                        result.role ||= "badge";
+                        result.roleSource = "native";
+                    }
+                }
             }
         }
         if (!result.role) {
@@ -1270,6 +1329,9 @@
     }
 
     function roleLabel(role) {
+        if (role === "badge") return "선택 배지";
+        if (role === "official") return "공식 인증";
+        if (role === "operator") return "치지직 운영자";
         if (role === "partner") return "파트너 스트리머";
         if (role === "challenger") return "챌린저 스트리머";
         return role === "broadcaster" ? "방송자" : "채팅 운영자";
@@ -1308,16 +1370,41 @@
         const textKey = textTarget.text ? textTarget.textKey : text;
         const roomRole = detectDomRoomRole(roleElements, context);
         const verifiedMarkType = detectDomVerifiedMarkType(row, authorTarget.el, context);
+        const targets = namespace.badgeTargets;
+        // 기본 선택에서는 새로운 공통 이미지 후보가 있는 행만 배지 가시성과 네이티브 목록을 대조한다.
+        const inspect =
+            targets?.images ||
+            (targets?.shouldDiscover() &&
+                authorTarget.el &&
+                Array.prototype.some.call(authorTarget.el.getElementsByTagName("img"), (img) =>
+                    targets.candidate(img.src)
+                ));
+        const authorBadges = inspect ? getAuthorBadges(authorTarget.el, row, context) : null;
+        const badgeKey = authorBadges
+            ?.filter(
+                (badge) => targets.matches(badge.src) || targets.needsTier(badge.src) || targets.candidate(badge.src)
+            )
+            .map((badge) => badge.src)
+            .join("\n");
         if (context.identityOnly)
-            return { author, authorEl: authorTarget.el, textKey, textEl: textTarget.el, roomRole, verifiedMarkType };
+            return {
+                author,
+                authorEl: authorTarget.el,
+                textKey,
+                textEl: textTarget.el,
+                roomRole,
+                verifiedMarkType,
+                badgeKey,
+            };
         // 안내 문구나 블라인드 속성이 있어야 숨겨진 본문 후보를 사용할 수 있다.
         // 일반 행에서는 관계없는 하위 요소의 스타일을 읽거나 속성 JSON을 해석하지 않는다.
         const notice = isBlindNoticeText(text);
         const possibleBlind = notice || BLIND_SIGNAL_RE.test(treeAttrText);
         const hiddenText = possibleBlind ? pickHiddenOriginalText(row, text, author, context) : "";
         const isBlind = notice || Boolean(hiddenText);
-        const role = collectionRole(roomRole, verifiedMarkType);
-        let badges = role ? getAuthorBadges(authorTarget.el, row, context) : [];
+        const domBadge = Boolean(badgeKey && authorBadges.some((badge) => targets.matches(badge.src)));
+        const role = collectionRole(roomRole, verifiedMarkType) || (domBadge ? "badge" : "");
+        let badges = role || badgeKey ? (authorBadges ?? getAuthorBadges(authorTarget.el, row, context)) : [];
         if (role && !badges.length) {
             // 역할 뱃지가 닉네임 영역 밖에 있는 마크업 폴백.
             const roleBadgeSrc = getRoleBadgeSrc(roleElements);
@@ -1336,6 +1423,8 @@
             hasPendingBodyImage: Boolean(textTarget.text && textTarget.pendingImage),
             isBlind,
             hiddenText,
+            domBadge,
+            badgeKey,
             badges,
             authorColor,
             timestamp: getChatTimestamp(row, textTarget.el),
@@ -1346,6 +1435,7 @@
     }
 
     namespace.parser = Object.freeze({
+        MAX_AUTHOR_BADGES,
         BLIND_MASKED_ATTR,
         KEYWORD_FILTERED_ATTR,
         MODERATOR_COLLECTED_ATTR,
@@ -1372,6 +1462,7 @@
         readPageOriginalText,
         readPageMessage,
         enrichChatRole,
+        hasNativeCollectionRole,
         clearPageOriginalCache,
         getCacheMessageIdentity,
         getCacheRowReuseSignal,

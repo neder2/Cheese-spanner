@@ -519,6 +519,16 @@ test("placement, height and list controls save normalized choices with their dep
     assert.equal(sidebarPosition.value, "left");
     assert.equal(rows.value, "0");
     assert.equal(boxHeight.disabled, true, "the moderator height follows the moderator box option");
+    const vodCollection = queryOption(h.document, "vodChatCollectionEnabled");
+    const liveLimit = queryOption(h.document, "chatToolsMaxModeratorMessages");
+    assert.equal(vodCollection.checked, false);
+    vodCollection.checked = true;
+    dispatch(h.dom, vodCollection, "change");
+    assert.equal(boxHeight.disabled, false, "replay alone can adjust the shared panel height");
+    assert.equal(liveLimit.disabled, true, "the live limit never applies to a replay");
+    vodCollection.checked = false;
+    dispatch(h.dom, vodCollection, "change");
+    assert.equal(boxHeight.disabled, true);
     for (const control of [chatPosition, sidebarPosition, rows, boxHeight])
         assert.ok(
             h.document.getElementById(control.getAttribute("aria-describedby") || "") || control.closest("label")
@@ -533,6 +543,7 @@ test("placement, height and list controls save normalized choices with their dep
     const moderator = queryOption(h.document, "chatToolsModeratorBoxEnabled");
     moderator.checked = true;
     dispatch(h.dom, moderator, "change");
+    assert.equal(liveLimit.disabled, false);
     assert.equal(boxHeight.disabled, false);
     boxHeight.value = "100";
     dispatch(h.dom, boxHeight, "change");

@@ -1441,15 +1441,28 @@ test("folding the empty bottom replay row preserves the native frame and playbac
     const bounds = layout.host.getBoundingClientRect();
     const point = (y) => ({ clientX: bounds.left + 200, clientY: bounds.top + bounds.height * y });
     const sources = f.players.map((player) => player.srcObject);
+    assert.equal(f.w.getComputedStyle(rootDivider()).height, "12px");
     layout.pointer(rootDivider(), "pointerdown", point(2 / 3));
     layout.pointer(f.document.body, "pointermove", point(1));
     layout.pointer(f.document.body, "pointercancel", point(1));
     assert.equal(rootDivider().getAttribute("aria-valuenow"), "67");
     layout.drag(rootDivider(), point(2 / 3), point(1));
     assert.equal(rootDivider().getAttribute("aria-orientation"), "vertical");
+    assert.equal(f.w.getComputedStyle(rootDivider()).width, "12px");
+    assert.equal(f.w.getComputedStyle(f.document.querySelector('[data-bcvm-divider="bottom"]')).height, "8px");
     assert.equal(f.document.querySelectorAll(`${PANEL} .bcvm-divider:not([hidden])`).length, 2);
     assert.equal(layout.pane(1).style.height, "100%");
     assert.equal(layout.pane(2).style.height, "100%");
+    const divider = rootDivider();
+    const onLine = { clientX: bounds.left + (bounds.width * 2) / 3, clientY: bounds.top + 200 };
+    for (let i = 0; i < 2; ++i) {
+        layout.pointer(divider, "pointerdown", onLine);
+        layout.pointer(divider, "pointerup", onLine);
+        divider.dispatchEvent(new f.w.MouseEvent("click", { bubbles: true, detail: i + 1 }));
+    }
+    divider.dispatchEvent(new f.w.MouseEvent("dblclick", { bubbles: true, cancelable: true, detail: 2 }));
+    assert.equal(layout.pane(1).style.width, "50%");
+    assert.equal(layout.pane(2).style.width, "50%");
     assert.equal(layout.host.style.getPropertyValue("--bcmv-packed-aspect"), "");
     assert.deepEqual(
         f.players.map((player) => player.srcObject),
@@ -1802,6 +1815,109 @@ test("removes only the selected replay from its tile X while the controls are hi
     assert.ok(layout.pane(3));
 });
 
+test("adding a replay finds a vacated free slot and keeps intentional overlaps on mode changes", async (t) => {
+    const f = fixture(t);
+    const layout = layoutFixture(f);
+    layout.setDock(960, 540);
+    f.apply(true);
+    f.open();
+    f.add(2);
+    await flush();
+    const toggle = f.byText("자유 배치");
+    toggle.click();
+    const [main, original] = [layout.rect(1), layout.rect(2)];
+    const from = layout.center(2);
+    const moved = { ...from, clientY: from.clientY + original.height };
+    layout.drag(f.players[1].video, from, moved);
+    const second = layout.rect(2);
+    f.add(3);
+    await flush();
+    assert.deepEqual(layout.rect(3), original);
+    assert.deepEqual([layout.rect(1), layout.rect(2)], [main, second]);
+    layout.drag(f.players[2].video, layout.center(3), moved);
+    assert.deepEqual(layout.rect(3), second);
+    toggle.click();
+    toggle.click();
+    assert.deepEqual([layout.rect(2), layout.rect(3)], [second, second]);
+});
+
+test("a new replay can use the space below a full dock instead of covering the only free window", async (t) => {
+    const f = fixture(t);
+    const layout = layoutFixture(f);
+    layout.setDock(960, 540);
+    f.apply(true);
+    f.open();
+    f.byText("자유 배치").click();
+    const main = layout.rect(1);
+    f.add(2);
+    await flush();
+    const sub = layout.rect(2);
+    assert.deepEqual(layout.rect(1), main);
+    assert.ok(sub.y >= main.y + main.height && sub.y + sub.height <= 800);
+    assert.ok(sub.x >= 0 && sub.x + sub.width <= 1200);
+    assert.ok(Math.abs(sub.width - 320) < 1e-8 && Math.abs(sub.height - 180) < 1e-8);
+});
+
+test("free replay windows refit late metadata and intrinsic size changes without losing their positions", async (t) => {
+    const f = fixture(t);
+    const layout = layoutFixture(f);
+    layout.setDock(960, 540);
+    f.apply(true);
+    f.open();
+    f.add(2);
+    await flush();
+    const toggle = f.byText("자유 배치");
+    const split = [layout.rect(1), layout.rect(2)];
+    toggle.click();
+    const videos = f.players.map((player) => player.video);
+    const initial = [layout.rect(1), layout.rect(2)];
+    for (const [index, video] of videos.entries()) {
+        const id = index + 1;
+        const center = layout.center(id);
+        Object.defineProperties(video, {
+            videoWidth: { configurable: true, value: 720 },
+            videoHeight: { configurable: true, value: 1280 },
+        });
+        video.dispatchEvent(new f.w.Event(index ? "resize" : "loadedmetadata"));
+        const resized = layout.rect(id);
+        assert.ok(Math.abs(resized.width / resized.height - 9 / 16) < 1e-8);
+        assert.deepEqual(layout.center(id), center);
+    }
+    toggle.click();
+    assert.deepEqual([layout.rect(1), layout.rect(2)], split);
+    toggle.click();
+    for (const video of videos) {
+        Object.defineProperties(video, { videoWidth: { value: 1920 }, videoHeight: { value: 1080 } });
+        video.dispatchEvent(new f.w.Event("resize"));
+    }
+    assert.deepEqual([layout.rect(1), layout.rect(2)], initial);
+    assert.deepEqual(
+        f.players.map((player) => player.video),
+        videos
+    );
+});
+
+test("right click cancels a replay drag without committing its preview or swallowing ordinary menus", async (t) => {
+    const f = fixture(t);
+    const layout = layoutFixture(f);
+    f.apply(true);
+    f.open();
+    f.add(2);
+    await flush();
+    const video = f.players[1].video;
+    const menu = () => video.dispatchEvent(new f.w.MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    const before = [layout.rect(1), layout.rect(2)];
+    const target = layout.center(1);
+    layout.pointer(video, "pointerdown", layout.center(2));
+    layout.pointer(f.document.body, "pointermove", target);
+    assert.equal(f.document.querySelector(".bcvm-drop-preview").hidden, false);
+    assert.equal(menu(), false);
+    layout.pointer(f.document.body, "pointerup", target);
+    assert.equal(f.document.querySelector(".bcvm-drop-preview").hidden, true);
+    assert.deepEqual([layout.rect(1), layout.rect(2)], before);
+    assert.equal(menu(), true);
+});
+
 test("moves, resizes and restores free replay windows across mode changes", async (t) => {
     const f = fixture(t);
     const layout = layoutFixture(f);
@@ -1823,6 +1939,8 @@ test("moves, resizes and restores free replay windows across mode changes", asyn
     const before = layout.rect(2);
     const corner = layout.pane(2).querySelector('[data-bcvm-corner="se"]');
     assert.equal(corner.hidden, false);
+    const size = f.w.getComputedStyle(corner);
+    assert.deepEqual([size.inlineSize, size.blockSize], ["20px", "20px"]);
     const edge = { clientX: before.x + before.width, clientY: before.y + before.height };
     layout.drag(corner, edge, { clientX: edge.clientX + 180, clientY: edge.clientY + 102 });
     const grown = layout.rect(2);

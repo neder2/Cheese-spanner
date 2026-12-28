@@ -99,7 +99,13 @@
         }
 
         async function fetchPage(channelId, list, page, signal, shared) {
-            const json = await fetchChannelVideoPage(channelId, page, { request: fetchJson, ...list, signal, shared });
+            const json = await fetchChannelVideoPage(channelId, page, {
+                request: fetchJson,
+                monitorFeature: "영상 검색",
+                ...list,
+                signal,
+                shared,
+            });
             const content = json?.content ?? json;
             const rows = pickArray(content);
             // Without metadata, count rows before filtering unusable titles.

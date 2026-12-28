@@ -517,7 +517,7 @@
     const pendingRequests = new Map();
 
     async function fetchJson(url, { signal, timeoutMs = FETCH_TIMEOUT_MS, ...init } = {}) {
-        if (sharedFetchJson) return sharedFetchJson(url, { signal, timeoutMs, ...init });
+        if (sharedFetchJson) return sharedFetchJson(url, { monitorFeature: "미리보기", signal, timeoutMs, ...init });
 
         const controller = new AbortController();
         const onExternalAbort = () => controller.abort();
@@ -1445,6 +1445,11 @@
                 maxBufferLength: 12,
             }));
             const events = HlsCtor.Events || {};
+            if (events.FRAG_LOADED)
+                hls.on?.(events.FRAG_LOADED, (_event, data) => {
+                    if (isCurrent() && !signal.aborted && session.hls === hls)
+                        CheeseSpanner.resourceMetrics?.fragment("미리보기", data?.payload?.byteLength);
+                });
             hls.on?.(events.MANIFEST_PARSED || "hlsManifestParsed", playVideo);
             hls.on?.(events.ERROR || "hlsError", (_event, data) => {
                 if (data?.fatal) onFatal();

@@ -148,6 +148,7 @@ function fixture(t, cases, { url = `/live/${CHANNEL_A}`, options = {}, extra = "
         ...dataScripts,
         "content.js",
         "shared/uiTheme.js",
+        "features/chatTools/badges.js",
         "features/chatTools/parser.js",
         "features/chatTools/messageStore.js",
         "features/chatTools/panel.js",
@@ -191,6 +192,160 @@ function fixture(t, cases, { url = `/live/${CHANNEL_A}`, options = {}, extra = "
         },
     };
 }
+
+test("a selected ninth author badge reaches the live panel and display exceptions", async (t) => {
+    const item = { id: "ninth", role: "streaming_chat_manager" };
+    const f = fixture(t, [item], {
+        options: { chatToolsModeratorBoxEnabled: true, chatToolsCollectionBadges: "cheat12" },
+    });
+    const row = f.rows[0];
+    const src = "https://ssl.pstatic.net/static/nng/glive/";
+    const images = [
+        src + "icon/manager.png",
+        src + "icon/gold.png",
+        "https://nng-phinf.pstatic.net/glive/subscription/badge/" + CHANNEL_A + "/1/1.png",
+        src + "image/피버타임_후원리더_128px.png",
+        src + "image/피버타임_구독리더_128px.png",
+        src + "badge/fan_01.png",
+        src + "icon/1st.png",
+        src + "badge/recap_25.png",
+        src + "badge/cheatkey_12m.png",
+    ];
+    const message = nativeMessage(item);
+    const badge = (imageUrl) => ({ imageUrl });
+    message.profile.badge = badge(images[0]);
+    message.profile.streamingProperty = {
+        realTimeDonationRanking: { badge: badge(images[1]) },
+        subscription: { tier: 1, accumulativeMonth: 1, badge: badge(images[2]) },
+        fevertimeLeaderBadges: images.slice(3, 5).map(badge),
+    };
+    message.profile.viewerBadges = images.slice(5).map((imageUrl) => ({ badge: badge(imageUrl) }));
+    buttonOf(row).querySelector("img").parentElement.innerHTML = images
+        .map((url) => '<img alt="" src="' + url + '">')
+        .join("");
+    attachMessage(row, message);
+    await waitForCondition(() => f.published.at(-1)?.length === 1);
+    assert.equal(f.published.at(-1)[0].badges[8].src, images[8]);
+    assert.equal(hidden(row), false);
+    assert.equal(clipped(f.window, row), false);
+    assert.equal(row.hasAttribute("data-bcct-moderator-highlight"), true);
+    assert.equal(f.document.querySelectorAll(".bcct-moderator-row__badge").length, 9);
+});
+
+test("selected badges use the same live author for collection, highlighting, nickname and keyword exceptions", async (t) => {
+    const src = "https://ssl.pstatic.net/static/nng/glive/badge/cheatkey_12m.png";
+    const cases = [
+        { id: "selected" },
+        { id: "also-partner", grade: "PARTNER" },
+        { id: "stale" },
+        { id: "hidden" },
+        { id: "inactive" },
+        { id: "popup" },
+        { id: "body" },
+        { id: "operator", role: "manager" },
+        { id: "official", grade: "OFFICIAL" },
+        { id: "award" },
+        { id: "secondary-award" },
+        { id: "manager", role: "streaming_chat_manager" },
+    ];
+    const f = fixture(t, cases, {
+        options: {
+            chatToolsModeratorBoxEnabled: true,
+            chatToolsCollectionBadges: "partner,cheat12,operator,official,award-chraksil_dd_1_128",
+        },
+    });
+    f.rows.forEach((row, i) => {
+        const item = cases[i];
+        const source = nativeMessage(item, i);
+        const badge = row.querySelector("img");
+        badge.src = src;
+        badge.alt = "";
+        if (item.id === "hidden") badge.hidden = true;
+        if (item.id === "popup") badge.parentElement.setAttribute("role", "dialog");
+        if (item.id === "body") bodyOf(row).append(badge);
+        source.profile.viewerBadges =
+            item.id === "stale" || i >= 7 ? [] : [{ activatedV2: item.id !== "inactive", badge: { imageUrl: src } }];
+        if (item.id.endsWith("award"))
+            source.profile.streamingProperty = {
+                activatedAchievementBadgeIds:
+                    item.id === "award" ? ["chraksil_dd_1_128"] : ["none", "chraksil_dd_1_128"],
+            };
+        attachMessage(row, source);
+    });
+    await waitForCondition(() => f.published.at(-1)?.length === 5);
+    const messages = () => Array.from(f.published.at(-1), (entry) => entry.author);
+    assert.deepEqual(messages(), [
+        "작성자 selected",
+        "작성자 also-partner",
+        "작성자 operator",
+        "작성자 official",
+        "작성자 award",
+    ]);
+    const row = f.rows[0];
+    assert.equal(hidden(row), false);
+    assert.equal(clipped(f.window, row), false);
+    assert.ok(row.hasAttribute("data-bcct-moderator-highlight"));
+    assert.equal(f.published.at(-1)[0].badges[0].src, src);
+    assert.equal(hidden(f.rows[2]), true);
+    f.set({ chatToolsCollectionBadges: "manager" });
+    await waitForCondition(() => hidden(row) && f.published.at(-1)?.length === 6);
+    assert.equal(clipped(f.window, row), true);
+    assert.equal(row.hasAttribute("data-bcct-moderator-highlight"), false);
+    assert.equal(messages().at(-1), "작성자 manager");
+    f.set({ chatToolsCollectionBadges: "cheat12" });
+    await waitForCondition(() => row.hasAttribute("data-bcct-moderator-highlight") && !hidden(row));
+    assert.equal(messages().length, 6, "reselecting does not duplicate earlier records");
+});
+
+test("discovery requires the same active author image and coherent live message, and auto-selection applies immediately", async (t) => {
+    const cases = ["valid", "inactive", "popup", "stale", "wrong-body", "hidden", "ordinary", "known"].map((id) => ({
+        id,
+    }));
+    const f = fixture(t, cases, {
+        options: { chatToolsModeratorBoxEnabled: true, chatToolsCollectionBadges: "auto-cheat" },
+    });
+    const base = "https://ssl.pstatic.net/static/nng/glive/badge/";
+    const catalog = "cheese-spanner:chat-badge-catalog:v1";
+    f.window.navigator.locks = { request: (_key, _opts, fn) => fn() };
+    f.rows.forEach((row, i) => {
+        const id = cases[i].id;
+        const source = nativeMessage(cases[i], i);
+        const file = id === "valid" ? "cheatkey_42m" : id === "known" ? "fan_03" : "event_" + i;
+        const url = base + file + ".png";
+        const badge = row.querySelector("img");
+        badge.src = url + "?type=f40_40";
+        if (id === "popup") badge.parentElement.setAttribute("role", "dialog");
+        if (id === "hidden") badge.hidden = true;
+        if (id === "wrong-body") source.originalContent = "다른 본문";
+        source.profile.viewerBadges = [
+            { activatedV2: id !== "inactive", badge: { imageUrl: id === "stale" ? base + "different.png" : url } },
+        ];
+        attachMessage(row, source);
+    });
+    await waitForCondition(() => f.writes.length && f.published.at(-1)?.length);
+    assert.deepEqual(
+        f.writes.flatMap((entry) => Array.from(entry[catalog])),
+        ["img.badge.cheatkey_42m.png", "img.badge.event_6.png"]
+    );
+    assert.deepEqual(
+        Array.from(f.published.at(-1), (m) => m.author),
+        ["작성자 valid"]
+    );
+    assert.equal(hidden(f.rows[6]), true);
+    f.set({ chatToolsCollectionBadges: "img.badge.event_6.png" });
+    await waitForCondition(() => f.published.at(-1)?.length === 2);
+    assert.equal(hidden(f.rows[6]), false);
+    assert.equal(f.writes.length, 1, "no repeat writes on reparse");
+    f.set({ chatToolsModeratorBoxEnabled: false, chatToolsCollectionBadges: "" });
+    const last = f.rows.at(-1);
+    const src = base + "off.png";
+    last.querySelector("img").src = src;
+    const off = nativeMessage(cases.at(-1), 7);
+    off.profile.viewerBadges = [{ badge: { imageUrl: src } }];
+    attachMessage(last, off);
+    await waitForCondition(() => !f.document.querySelector(".bcct-moderator-trigger") && hidden(last));
+    assert.equal(f.writes.length, 1);
+});
 
 const roleCases = [
     { id: "streamer", role: "streamer", expected: "broadcaster" },

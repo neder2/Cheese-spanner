@@ -124,6 +124,28 @@ test("1.5.1 briefly announces following sort, video brightness, chat input auto-
     assert.doesNotMatch(guide.summary, /\./, "the summary separates items with commas only");
 });
 
+test("the current update notice uses short phrases without polite endings or sentence punctuation", () => {
+    const { version } = JSON.parse(fs.readFileSync(path.join(root, "manifest.json"), "utf8"));
+    const guide = catalog.getGuide(version);
+    for (const text of [guide.summary, ...guide.cards.flatMap((card) => [card.title, ...card.instructions])]) {
+        assert.doesNotMatch(text, /(?:[가-힣]니다|세요|십시오|해요|돼요|어요|아요)(?=[\s,.!?]|$)/);
+        assert.doesNotMatch(text, /(?<!\d)\.|\.(?!\d)|[!?。]/, "separate items with commas");
+    }
+});
+
+test("1.5.6 explains badge selection and the foreground behavior of automatic tab opening", () => {
+    const guide = catalog.getGuide("1.5.6");
+    assert.equal(guide.title, "업데이트 안내");
+    assert.match(guide.summary, /설정 → 채팅.*라이브·다시보기 모아보기 켜기, 톱니바퀴에서 수집 배지 선택/);
+    assert.match(
+        guide.summary,
+        /다시보기 공유 메뉴에 ‘현재 시간 링크 복사’ 추가, 입장 시 자동 넓은 화면, 상단 리소스 모니터/
+    );
+    assert.match(guide.summary, /, 자동 탭 열기 시 방송 창으로 전환$/);
+    assert.equal(guide.cards.length, 0);
+    assert.ok(Object.isFrozen(guide.cards));
+});
+
 test("1.5.5 summarizes the volume limit, history and monthly broadcast time in the release style", () => {
     const guide = catalog.getGuide("1.5.5");
     assert.equal(guide.title, "업데이트 안내");

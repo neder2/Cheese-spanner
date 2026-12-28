@@ -425,6 +425,7 @@
         document.addEventListener("click", handleClick, true);
         removeRouteListener = startPageChangeDetection(resetPage);
         observer = createMutationObserverSync({
+            feature: "팔로잉 목록",
             target: () => document.getElementById("sidebar"),
             options: {
                 childList: true,

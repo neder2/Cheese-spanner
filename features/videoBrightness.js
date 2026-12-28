@@ -70,7 +70,7 @@
     let discovery = null;
     let routeCleanup = null;
 
-    const schedule = createThrottledDomSync(sync, 120);
+    const schedule = createThrottledDomSync(sync, 120, "화면 밝기");
 
     function enabled() {
         return options.videoBrightnessEnabled === true;
@@ -411,6 +411,7 @@ video[${VIDEO_ATTR}="1"]{filter:brightness(var(${VIDEO_VAR}))!important}
         active = true;
         styles();
         discovery = createMutationObserverSync({
+            feature: "화면 밝기",
             target: () => document.body,
             options: { childList: true, subtree: true },
             shouldSchedule: relevantMutations,

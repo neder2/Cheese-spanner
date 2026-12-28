@@ -1,9 +1,9 @@
 /** 채팅 기능의 옵션·SPA·observer 수명주기와 dirty 행 처리를 연결한다.
- * isolated world: parser → messageStore → panel → chatTools.js 순서로 로드한다.
+ * isolated world: badgeSettings → badges → parser → messageStore → vodCollection → panel → chatTools.js 순서로 로드한다.
  * 원본 DOM 변경을 store에 전달하고, 패널에는 store의 불변 스냅샷만 넘긴다.
  * 외부 계약: CheeseSpanner.chatTools.parseChatMessage / renderModeratorBox / syncBlindReveal.
  * 옵션은 bindFeatureOptions, SPA는 startPageChangeDetection으로 동기화한다.
- * chrome.storage.local에는 제거된 모아보기 캐시의 정리 요청만 보낸다.
+ * 배지 종류 캐시는 badges.js가 관리하고 채팅 내용은 저장하지 않는다.
  */
 (() => {
     "use strict";
@@ -16,6 +16,7 @@
         createMutationObserverSync,
         createThrottledDomSync,
         getLiveChannelIdFromPath,
+        getVodVideoNoFromPath,
         injectStyleOnce,
         isLiveRoute,
         isVodRoute,
@@ -52,9 +53,9 @@
 
     const KEYWORD_FILTER_STYLE_ID = "cheese-spanner-chat-keyword-filter-style";
     const KEYWORD_LAYOUT_COUNT_ATTR = "data-bcct-hidden-count";
-    const KEYWORD_LAYOUT_REQUEST = "cheese-spanner:chat-list-layout-request";
-    const KEYWORD_LIST_SELECTOR =
-        'aside#aside-chatting [role="log"] > [class*="_wrapper_"], aside#vod-aside [role="log"] > [class*="_list_"]';
+    const LIST_LAYOUT_REQUEST = "cheese-spanner:chat-list-layout-request";
+    const LIVE_LIST_SELECTOR = 'aside#aside-chatting [role="log"] > [class*="_wrapper_"]';
+    const KEYWORD_LIST_SELECTOR = LIVE_LIST_SELECTOR + ', aside#vod-aside [role="log"] > [class*="_list_"]';
 
     const BLIND_PROCESSED_ATTR = "data-bcct-blind-processed";
     const OPEN_PROFILE_SELECTOR = "[aria-haspopup='true'][aria-expanded='true']";
@@ -72,6 +73,8 @@
     const CHAT_ROW_OPTIONS = [
         "chatToolsShowBlindEnabled",
         "chatToolsModeratorBoxEnabled",
+        "chatToolsCollectionBadges",
+        "vodChatCollectionEnabled",
         "chatNicknameHidden",
         "chatKeywordFilterEnabled",
         "chatKeywordFilterWords",
@@ -124,18 +127,16 @@
     const MAX_PENDING_MODERATOR_ROWS = 500;
     const MAX_PENDING_BLIND_ROWS = 500;
 
-    const WELCOME_MESSAGE_STYLE_TEXT = `
-aside#aside-chatting [class*="_item_"]:has(> [class*="_welcome_"]),
-aside[class*="live_chatting"] [class*="_item_"]:has(> [class*="_welcome_"]),
-aside#aside-chatting [class*="_item_"]:has(> [class*="_container_"][class*="_filter_"]),
-aside[class*="live_chatting"] [class*="_item_"]:has(> [class*="_container_"][class*="_filter_"]),
-aside#aside-chatting [class*="_welcome_"],
-aside[class*="live_chatting"] [class*="_welcome_"],
-aside#aside-chatting [class*="_item_"] > [class*="_container_"][class*="_filter_"],
-aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*="_filter_"]{
-  display:none!important;
-}
-`;
+    const WELCOME_ROWS = [
+        '[class*="_item_"]:has(> [class*="_welcome_"])',
+        '[class*="_item_"]:has(> [class*="_container_"][class*="_filter_"])',
+    ];
+    const welcomeSelectors = ["aside#aside-chatting", 'aside[class*="live_chatting"]'].flatMap((aside) => [
+        ...WELCOME_ROWS.map((row) => `${aside} ${row}`),
+        `${aside} [class*="_welcome_"]`,
+        `${aside} [class*="_item_"] > [class*="_container_"][class*="_filter_"]`,
+    ]);
+    const WELCOME_MESSAGE_STYLE_TEXT = `${welcomeSelectors.join(",\n")}{display:none!important;}`;
 
     let featureOptions = CheeseSpannerSettings.normalizeOptions();
     let optionsReady = false;
@@ -164,12 +165,17 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     let contextLost = false;
     let keywordPhrases = [];
 
-    const scheduleSync = createThrottledDomSync(syncChatTools, CHAT_SYNC_THROTTLE_MS);
+    const scheduleSync = createThrottledDomSync(syncChatTools, CHAT_SYNC_THROTTLE_MS, "채팅 도구");
+    let vodCollection = null;
     const panel = namespace.createPanel({
-        onRead: (ids) => store.markRead(ids),
+        onRead: (ids) => (vodCollection || store).markRead(ids),
         onRequestSync: scheduleSync,
     });
-    const store = namespace.createMessageStore({ onChange: panel.render });
+    const store = namespace.createMessageStore({
+        onChange: (messages) => {
+            if (!vodCollection) panel.render(messages);
+        },
+    });
     const {
         parseChatMessage,
         collect: collectModeratorMessage,
@@ -194,11 +200,22 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         document.getElementById(WELCOME_MESSAGE_STYLE_ID)?.remove();
     });
 
-    function isFeatureEnabled() {
+    function needsMessageProcessing() {
         return (
-            !contextLost &&
-            (isBlindRevealEnabled() || isModeratorBoxEnabled() || isKeywordFilterEnabled() || isNicknameHidden())
+            isBlindRevealEnabled() ||
+            isModeratorBoxEnabled() ||
+            isVodCollectionEnabled() ||
+            isKeywordFilterEnabled() ||
+            isNicknameHidden()
         );
+    }
+
+    function hasCssFilters() {
+        return featureOptions.chatDonationMessagesHidden || featureOptions.chatWelcomeMessageRemovalEnabled;
+    }
+
+    function isFeatureEnabled() {
+        return !contextLost && (needsMessageProcessing() || hasCssFilters() || featureOptions.vodChatCollectionEnabled);
     }
 
     function syncWelcomeMessageRemoval() {
@@ -217,6 +234,24 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         return Boolean(featureOptions.chatToolsModeratorBoxEnabled);
     }
 
+    function isVodCollectionEnabled() {
+        return featureOptions.vodChatCollectionEnabled && Boolean(getVodVideoNoFromPath());
+    }
+
+    function canDiscoverBadges() {
+        return (
+            !contextLost &&
+            !pageHidden &&
+            routePath === location.pathname &&
+            (isLiveRoute() ? isModeratorBoxEnabled() : isVodCollectionEnabled())
+        );
+    }
+
+    function currentVodCollection() {
+        if (!isVodCollectionEnabled() || routePath !== location.pathname || pageHidden) return null;
+        return (vodCollection ??= namespace.createVodCollection(getVodVideoNoFromPath(), panel.render));
+    }
+
     function isKeywordFilterEnabled() {
         return Boolean(featureOptions.chatKeywordFilterEnabled && keywordPhrases.length);
     }
@@ -226,7 +261,12 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     }
 
     function needsImmediateChatRead() {
-        return isKeywordFilterEnabled() || isNicknameHidden() || (isLiveRoute() && isModeratorBoxEnabled());
+        return (
+            isKeywordFilterEnabled() ||
+            isNicknameHidden() ||
+            isVodCollectionEnabled() ||
+            (isLiveRoute() && isModeratorBoxEnabled())
+        );
     }
 
     function matchesKeyword(text) {
@@ -237,30 +277,95 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         );
     }
 
-    function clearKeywordFilters(container = document) {
+    function clearKeywordMarkers(container) {
         if (container instanceof Element) container.removeAttribute(KEYWORD_FILTERED_ATTR);
         for (const row of container.querySelectorAll?.(`[${KEYWORD_FILTERED_ATTR}]`) || []) {
             row.removeAttribute(KEYWORD_FILTERED_ATTR);
         }
+    }
+
+    function clearKeywordFilters(container = document) {
+        clearKeywordMarkers(container);
         const lists = Array.from(container.querySelectorAll?.(`[${KEYWORD_LAYOUT_COUNT_ATTR}]`) || []);
         if (container instanceof Element && container.hasAttribute(KEYWORD_LAYOUT_COUNT_ATTR)) lists.push(container);
         for (const list of lists) {
             list.removeAttribute(KEYWORD_LAYOUT_COUNT_ATTR);
-            list.dispatchEvent(new Event(KEYWORD_LAYOUT_REQUEST, { bubbles: true }));
+            list.dispatchEvent(new Event(LIST_LAYOUT_REQUEST, { bubbles: true }));
         }
     }
 
-    function syncKeywordListLayout(rootEl) {
+    function hiddenRowSelector({ keyword, welcome, donations }) {
+        // Count only whole rows hidden by this extension. A row can match more than one rule.
+        const rows = [];
+        if (keyword) rows.push(`[${KEYWORD_FILTERED_ATTR}="1"]`);
+        if (welcome) rows.push(...WELCOME_ROWS);
+        if (donations) rows.push(...(root.chatDonationMessages?.ROW_SELECTORS || []));
+        return rows.map((row) => `:scope > ${row}`).join(",");
+    }
+
+    function syncHiddenRowLayout(rootEl) {
+        const selector = hiddenRowSelector({
+            keyword: isKeywordFilterEnabled(),
+            welcome: featureOptions.chatWelcomeMessageRemovalEnabled && isLiveRoute(),
+            donations: featureOptions.chatDonationMessagesHidden,
+        });
         for (const list of rootEl.querySelectorAll(KEYWORD_LIST_SELECTOR)) {
             if (!list.querySelector(':scope > [class*="_list_bottom_"]')) continue;
-            const hidden = Array.from(list.children).filter((row) => row.hasAttribute(KEYWORD_FILTERED_ATTR)).length;
+            const hidden = selector ? list.querySelectorAll(selector).length : 0;
             if (!hidden && !list.hasAttribute(KEYWORD_LAYOUT_COUNT_ATTR)) continue;
             if (hidden) {
                 if (list.getAttribute(KEYWORD_LAYOUT_COUNT_ATTR) !== String(hidden))
                     list.setAttribute(KEYWORD_LAYOUT_COUNT_ATTR, String(hidden));
             } else list.removeAttribute(KEYWORD_LAYOUT_COUNT_ATTR);
-            list.dispatchEvent(new Event(KEYWORD_LAYOUT_REQUEST, { bubbles: true }));
+            list.dispatchEvent(new Event(LIST_LAYOUT_REQUEST, { bubbles: true }));
         }
+    }
+
+    // Multiview owns frame navigation. Only send a count to the top document's layout bridge.
+    function watchFrameLayout(frame, doc, verify) {
+        let list = null;
+        let selector = "";
+        let previous = 0;
+        let stopped = false;
+        const request = (detail) =>
+            frame.dispatchEvent(new CustomEvent(LIST_LAYOUT_REQUEST, { bubbles: true, detail }));
+        const schedule = createThrottledDomSync(
+            () => {
+                if (stopped || !selector || !verify() || frame.contentDocument !== doc) return;
+                const lists = doc.querySelectorAll(LIVE_LIST_SELECTOR);
+                const next = lists.length === 1 ? lists[0] : null;
+                if (next !== list) {
+                    size?.disconnect();
+                    list = next;
+                    if (list) size?.observe(list);
+                }
+                if (!list?.querySelector(':scope > [class*="_list_bottom_"]')) return;
+                const hidden = list.querySelectorAll(selector).length;
+                if (hidden || previous) request(hidden);
+                previous = hidden;
+            },
+            CHAT_SYNC_THROTTLE_MS,
+            "채팅 멀티뷰"
+        );
+        const changes = new MutationObserver(schedule);
+        const size = typeof ResizeObserver === "function" ? new ResizeObserver(schedule) : null;
+        changes.observe(doc.body, { childList: true, subtree: true, attributeFilter: ["class", "role"] });
+        return {
+            doc,
+            update({ welcome, donations }) {
+                const next = hiddenRowSelector({ welcome, donations });
+                if (next === selector) return;
+                selector = next;
+                schedule();
+            },
+            stop({ restore = false } = {}) {
+                stopped = true;
+                changes.disconnect();
+                size?.disconnect();
+                schedule.cancel();
+                if (restore && previous && frame.contentDocument === doc) request(0);
+            },
+        };
     }
 
     function syncKeywordFilter(row, parsed) {
@@ -277,14 +382,21 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     }
 
     function readChatRow(row, parsed) {
+        root.resourceMetrics?.chatRow();
         const live = isLiveRoute();
         const keepOriginal = live && isBlindRevealEnabled();
         if (!parsed) {
             const filterOnly =
-                isKeywordFilterEnabled() && !isNicknameHidden() && !isModeratorBoxEnabled() && !isBlindRevealEnabled();
+                isKeywordFilterEnabled() &&
+                !isNicknameHidden() &&
+                !isModeratorBoxEnabled() &&
+                !isVodCollectionEnabled() &&
+                !isBlindRevealEnabled();
             parsed = parseChatMessage(row, keepOriginal, filterOnly ? matchesKeyword : null);
         }
+        if (parsed.discoveredBadges && canDiscoverBadges()) namespace.badges.remember(parsed.discoveredBadges);
         if (live && isModeratorBoxEnabled() && getLiveChannelIdFromPath() === routeChannelId) store.observe(parsed);
+        if (!live && (parsed.role || vodCollection?.hasProvisional())) currentVodCollection()?.collect(parsed);
         root.chatNicknameDisplay?.syncRole(parsed);
         if (live) {
             const source = keepOriginal
@@ -468,6 +580,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
                     ? getCacheMessageIdentity(row, current.textEl) !== candidate.cacheIdentity
                     : current.id !== parsed.id) ||
                 current.author !== parsed.author ||
+                current.badgeKey !== parsed.badgeKey ||
                 current.role !== (nativeSnapshot ? parsed.domRole : parsed.role) ||
                 current.textEl !== parsed.textEl ||
                 current.isBlind !== parsed.isBlind ||
@@ -640,7 +753,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
                 if (row.hasAttribute(KEYWORD_FILTERED_ATTR) !== wasFiltered) layoutChanged = true;
             }
         }
-        if (layoutChanged) syncKeywordListLayout(rootEl);
+        if (layoutChanged) syncHiddenRowLayout(rootEl);
         scheduleBlindSourceRecheck();
     }
 
@@ -881,6 +994,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         if (
             isKeywordFilterEnabled() ||
             isNicknameHidden() ||
+            isVodCollectionEnabled() ||
             isModeratorBoxEnabled() ||
             row?.hasAttribute(BLIND_PROCESSED_ATTR)
         )
@@ -895,6 +1009,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         if (
             isKeywordFilterEnabled() ||
             isNicknameHidden() ||
+            isVodCollectionEnabled() ||
             isModeratorBoxEnabled() ||
             row?.hasAttribute(BLIND_PROCESSED_ATTR)
         )
@@ -948,6 +1063,20 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         const rootEl = chatRoot;
 
         const mutationList = Array.from(mutations || []);
+        if (hasCssFilters()) {
+            chatMutationBatchShouldSchedule = mutationList.some(
+                (mutation) => mutation.type === "childList" || mutation.attributeName === "class"
+            );
+        }
+        if (!needsMessageProcessing()) {
+            for (const mutation of mutationList) {
+                for (const node of mutation.removedNodes || []) {
+                    if (node instanceof Element && node.hasAttribute(KEYWORD_LAYOUT_COUNT_ATTR))
+                        clearKeywordFilters(node);
+                }
+            }
+            return;
+        }
         const removedRoots = new Set();
         for (const mutation of mutationList) {
             if (mutation.type !== "childList") continue;
@@ -980,6 +1109,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
                 if (mutation.attributeName === CHAT_TIMESTAMP_ATTR && !(isModeratorBoxEnabled() && isLiveRoute()))
                     continue;
                 if (mutation.target === rootEl && mutation.attributeName === "aria-hidden" && isVodRoute()) {
+                    if (isVodCollectionEnabled() && rootEl.getAttribute("aria-hidden") === "true") removeModeratorBox();
                     // The comments tab hides the whole log. Rows received there have no readable body until it reopens.
                     if (rootEl.getAttribute("aria-hidden") !== "true") {
                         requestFullChatScan({ reparse: true });
@@ -1077,6 +1207,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     }
 
     function findChatRoot() {
+        if (!needsMessageProcessing() && !hasCssFilters()) return null;
         if (isLiveRoute()) {
             // The live URL can precede its DOM. Wait for the chat list while the previous channel's posts are mounted.
             const nativePanel = document.getElementById("aside-chatting");
@@ -1088,7 +1219,11 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
             if (!panel) return null;
             return panel.querySelector("[role='log']") || panel.querySelector(ROLELESS_LIVE_CHAT_LIST_SELECTOR);
         }
-        return (isKeywordFilterEnabled() || isNicknameHidden()) && isVodRoute()
+        return (isKeywordFilterEnabled() ||
+            isNicknameHidden() ||
+            isVodCollectionEnabled() ||
+            featureOptions.chatDonationMessagesHidden) &&
+            isVodRoute()
             ? document.querySelector("aside#vod-aside [role='log']")
             : null;
     }
@@ -1142,6 +1277,10 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
             return;
         }
 
+        if (!needsMessageProcessing()) {
+            syncHiddenRowLayout(rootEl);
+            return;
+        }
         panel.installStyles();
         ensureModeratorBox(rootEl);
 
@@ -1171,13 +1310,20 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
             }
         } finally {
             store.finishScan(processedChatRows);
-            syncKeywordListLayout(rootEl);
+            vodCollection?.publish();
+            syncHiddenRowLayout(rootEl);
         }
     }
 
     function startObserver() {
         if (observer) observer.disconnectAll?.();
+        // When replay collection alone is enabled, only the route listener is needed outside a replay.
+        if (!needsMessageProcessing() && !hasCssFilters()) {
+            observer = null;
+            return;
+        }
         observer = createMutationObserverSync({
+            feature: "채팅 도구",
             target: () => {
                 const node = findChatRoot();
                 if (!node && chatRoot) {
@@ -1238,7 +1384,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         // a message already confirmed by the current native chat client.
         let retiredRows = null;
         if (channelId !== routeChannelId) {
-            retiredRows = chatRoot?.isConnected ? findChatRows(chatRoot) : [];
+            retiredRows = needsMessageProcessing() && chatRoot?.isConnected ? findChatRows(chatRoot) : [];
             store.retirePageMessages();
             removeAllBlindReveals();
         }
@@ -1250,15 +1396,22 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         if (pageHidden || stopIfContextLost()) return;
         // 표시 전용 기능은 복귀 시 현재 목록부터 다시 판정한다. 사라지는 행도 필요한
         // 모아보기와 블라인드 원문 보관은 숨긴 탭에서도 계속 처리한다.
-        if (document.hidden && !isModeratorBoxEnabled() && !isBlindRevealEnabled()) {
+        if (
+            document.hidden &&
+            !isModeratorBoxEnabled() &&
+            !featureOptions.vodChatCollectionEnabled &&
+            !isBlindRevealEnabled()
+        ) {
             if (observer || removePageChangeDetection) uninstallRuntime();
             return;
         }
-        panel.installStyles();
+        if (needsMessageProcessing()) {
+            panel.installStyles();
+            // 제거된 「방송 중 모아보기 유지」 옵션이 storage.local 에 남긴 캐시를 한 번 지운다.
+            purgeLegacyModeratorCache();
+        }
         if (isKeywordFilterEnabled())
             injectStyleOnce(KEYWORD_FILTER_STYLE_ID, `[${KEYWORD_FILTERED_ATTR}="1"]{display:none!important;}`);
-        // 제거된 「방송 중 모아보기 유지」 옵션이 storage.local 에 남긴 캐시를 한 번 지운다.
-        purgeLegacyModeratorCache();
         if (!removePageChangeDetection) {
             routeChannelId = getLiveChannelIdFromPath();
             routePath = location.pathname;
@@ -1292,6 +1445,14 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         const previous = optionsReady ? featureOptions : null;
         featureOptions = options;
         optionsReady = true;
+        if (previous?.chatToolsCollectionBadges !== options.chatToolsCollectionBadges) {
+            namespace.badgeTargets = namespace.badges?.targets(options.chatToolsCollectionBadges, canDiscoverBadges);
+        }
+        if (vodCollection && !options.vodChatCollectionEnabled) {
+            removeModeratorBox();
+            vodCollection = null;
+            panel.reset();
+        }
         if (previous?.chatWelcomeMessageRemovalEnabled !== options.chatWelcomeMessageRemovalEnabled) {
             syncWelcomeMessageRemoval();
         }
@@ -1313,7 +1474,17 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
                 boxHeight: options.chatToolsModeratorBoxHeight,
             });
         }
-        if (previous && CHAT_ROW_OPTIONS.every((key) => previous[key] === options[key])) return;
+        if (previous && CHAT_ROW_OPTIONS.every((key) => previous[key] === options[key])) {
+            if (
+                previous.chatWelcomeMessageRemovalEnabled !== options.chatWelcomeMessageRemovalEnabled ||
+                previous.chatDonationMessagesHidden !== options.chatDonationMessagesHidden
+            ) {
+                if (!isFeatureEnabled()) uninstallRuntime();
+                else if (observer) scheduleSync();
+                else installRuntime();
+            }
+            return;
+        }
 
         keywordPhrases = globalThis.CheeseSpannerSettings.getChatKeywordFilterRules(options).map((rule) => ({
             ...rule,
@@ -1322,7 +1493,9 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         if (!isKeywordFilterEnabled()) {
             dirtyImmediateChatRows.clear();
             pendingChatParses = new WeakMap();
-            clearKeywordFilters();
+            // Other hidden rows still occupy native slots when just the keyword filter is switched off.
+            if (hasCssFilters()) clearKeywordMarkers(document);
+            else clearKeywordFilters();
             document.getElementById(KEYWORD_FILTER_STYLE_ID)?.remove();
         }
         if (!isFeatureEnabled()) {
@@ -1332,7 +1505,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
 
         requestFullChatScan({ reparse: true });
         installRuntime();
-        if (!isModeratorBoxEnabled()) {
+        if (!isModeratorBoxEnabled() && !isVodCollectionEnabled()) {
             removeModeratorBox();
         }
         if (!needsImmediateChatRead()) clearRoleRechecks();
@@ -1345,6 +1518,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     }
 
     function clearModeratorState() {
+        vodCollection = null;
         store.clear();
         panel.reset();
     }
@@ -1375,14 +1549,20 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     }
 
     function ensureModeratorBox(rootEl) {
-        if (!isLiveRoute() || !isModeratorBoxEnabled()) panel.remove();
-        else panel.mount(rootEl);
+        if (isLiveRoute() && isModeratorBoxEnabled()) panel.mount(rootEl);
+        else if (isVodCollectionEnabled() && rootEl.getAttribute("aria-hidden") !== "true")
+            panel.mount(rootEl, currentVodCollection());
+        else panel.remove();
     }
 
     const unbindOptions = bindFeatureOptions(applyOptions);
     function handleVisibilityChange() {
         if (pageHidden || stopIfContextLost() || !isFeatureEnabled()) return;
-        if (document.hidden && (isModeratorBoxEnabled() || isBlindRevealEnabled())) return;
+        if (
+            document.hidden &&
+            (isModeratorBoxEnabled() || featureOptions.vodChatCollectionEnabled || isBlindRevealEnabled())
+        )
+            return;
         if (document.hidden || !observer) installRuntime();
     }
     // A late MAIN bridge upgrades collection, keyword exceptions and nickname display together.
@@ -1393,11 +1573,12 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
         scheduleSync();
     }
     function handleListLayoutReady() {
-        if (!stopIfContextLost() && observer && isKeywordFilterEnabled()) scheduleSync();
+        if (isVodCollectionEnabled()) handlePageReady();
+        else if (!stopIfContextLost() && observer && (isKeywordFilterEnabled() || hasCssFilters())) scheduleSync();
     }
     function handlePageHide(event) {
         pageHidden = true;
-        uninstallRuntime({ preserveMessages: event.persisted === true });
+        uninstallRuntime({ preserveMessages: event.persisted === true && !vodCollection });
     }
     function handlePageShow() {
         pageHidden = false;
@@ -1415,6 +1596,7 @@ aside[class*="live_chatting"] [class*="_item_"] > [class*="_container_"][class*=
     });
     Object.assign(namespace, {
         WELCOME_MESSAGE_STYLE_TEXT,
+        watchFrameLayout,
         parseChatMessage,
         renderModeratorBox: ensureModeratorBox,
         syncBlindReveal,

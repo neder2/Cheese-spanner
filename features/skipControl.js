@@ -164,7 +164,7 @@
     let skipPillHandlersInstalled = false;
     let keyboardHandlerInstalled = false;
     let liveResumeHandlersInstalled = false;
-    const scheduleDomSync = createThrottledDomSync(syncPlaybackControls);
+    const scheduleDomSync = createThrottledDomSync(syncPlaybackControls, 160, "재생 조작");
     const stopIfContextLost = createContextLossGuard(() => {
         if (persistTimer) clearTimeout(persistTimer);
         persistTimer = null;
@@ -1757,6 +1757,7 @@
         if (domObserver) return;
 
         domObserver = createMutationObserverSync({
+            feature: "재생 조작",
             onMutations(mutations) {
                 handlePageChange();
                 if (!isSkipEnabled() || !isPlaybackRoute()) return;

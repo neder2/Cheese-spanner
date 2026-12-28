@@ -17,6 +17,7 @@
     } = root.utils;
 
     const STYLE_ID = "cheese-spanner-chat-input-auto-hide-style";
+    const OFFSET_STYLE_ID = "cheese-spanner-chat-input-auto-hide-offset-style";
     const SENSOR_ID = "cheese-spanner-chat-input-sensor";
     const ACTIVE_ATTR = "data-bcia-active";
     const OPEN_ATTR = "data-bcia-open";
@@ -25,6 +26,7 @@
     const ASIDE_SELECTOR = "aside#aside-chatting";
     const HIDDEN_ASIDE_SELECTOR = `${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"]:not([${OPEN_ATTR}="1"])`;
     const HIDDEN_INPUT_SELECTOR = `${HIDDEN_ASIDE_SELECTOR} > [${INPUT_ATTR}="1"]`;
+    const FLOATING_SELECTOR = '[role="log"] > :is([class^="_floating_"], [class*=" _floating_"])';
     const INPUT_AREA_SELECTOR = ':is([class^="_area_"], [class*=" _area_"])';
     const EDITABLE_SELECTOR = 'textarea, input[type="text"], [contenteditable]:not([contenteditable="false"])';
     const POPUP_SELECTOR =
@@ -50,9 +52,12 @@
 
     let discovery = null;
     let inputObserver = null;
+    let offsetObserver = null;
+    let observedOffsetNodes = new Set();
+    let lastOffsetCss = "";
     let routeCleanup = null;
 
-    const schedule = createThrottledDomSync(sync, 80);
+    const schedule = createThrottledDomSync(sync, 80, "채팅 입력창");
     const stopIfContextLost = createContextLossGuard(stop);
 
     function enabled() {
@@ -65,8 +70,16 @@
             STYLE_ID,
             `
 ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${RELATIVE_ATTR}="1"]{position:relative!important}
-#${SENSOR_ID}{position:absolute;left:0;right:0;bottom:0;height:24px;z-index:999;margin:0;padding:0;border:0;background:transparent;pointer-events:auto}
+#${SENSOR_ID}{position:absolute;left:0;right:0;bottom:0;height:24px;z-index:98;margin:0;padding:0;border:0;background:transparent;pointer-events:auto}
 ${ASIDE_SELECTOR}[${OPEN_ATTR}="1"] > #${SENSOR_ID}{pointer-events:none}
+${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"] ${FLOATING_SELECTOR}{
+  z-index:99;
+  transform:translateY(0);
+  transition:transform 180ms ease;
+}
+${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] ${FLOATING_SELECTOR}{
+  transform:translateY(calc(-1 * var(--bcia-input-offset, 102px)));
+}
 ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"] > [${INPUT_ATTR}="1"]{
   position:absolute!important;left:0!important;right:0!important;bottom:0!important;z-index:1000!important;
   background-color:var(--bct-bg)!important;
@@ -83,6 +96,7 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
   opacity:1!important;pointer-events:auto!important;
 }
 @media (prefers-reduced-motion:reduce){
+  ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"] ${FLOATING_SELECTOR}{transition:none!important}
   ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"] > [${INPUT_ATTR}="1"]{transition:none!important;transform:none!important}
 }
 `
@@ -92,6 +106,70 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
     function clearCloseTimer() {
         if (closeTimer) clearTimeout(closeTimer);
         closeTimer = 0;
+    }
+
+    function clearInputOffsetStyle() {
+        lastOffsetCss = "";
+        document.getElementById(OFFSET_STYLE_ID)?.remove();
+    }
+
+    function measureInputOffsetPx() {
+        if (!aside?.isConnected || !inputArea?.isConnected) return null;
+        const inputRect = inputArea.getBoundingClientRect();
+        const inputHeight = inputRect.height > 0 ? inputRect.height : inputArea.offsetHeight;
+        if (!(inputHeight > 0)) return null;
+        const log = aside.querySelector('[role="log"]');
+        let bottomGap = 0;
+        if (log) {
+            const asideRect = aside.getBoundingClientRect();
+            const logRect = log.getBoundingClientRect();
+            if (asideRect.height > 0 && logRect.height > 0) {
+                const borderBottom = parseFloat(getComputedStyle(aside).borderBottomWidth) || 0;
+                bottomGap = Math.max(0, asideRect.bottom - borderBottom - logRect.bottom);
+            }
+        }
+        return Math.round(Math.max(0, inputHeight - bottomGap) * 100) / 100;
+    }
+
+    function syncInputOffset() {
+        const offsetPx = measureInputOffsetPx();
+        if (offsetPx === null) return;
+        const nextCss = `${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"]{--bcia-input-offset:${offsetPx}px}`;
+        const existing = document.getElementById(OFFSET_STYLE_ID);
+        if (nextCss === lastOffsetCss && existing) return;
+        let style = existing;
+        if (!style) {
+            if (!document.documentElement) return;
+            style = document.createElement("style");
+            style.id = OFFSET_STYLE_ID;
+            document.documentElement.appendChild(style);
+        }
+        style.textContent = nextCss;
+        lastOffsetCss = nextCss;
+    }
+
+    function observeOffsetTargets() {
+        if (!offsetObserver || !aside?.isConnected || !inputArea?.isConnected) return;
+        const nextTargets = new Set([aside, inputArea, aside.querySelector('[role="log"]')].filter(Boolean));
+        if (
+            nextTargets.size === observedOffsetNodes.size &&
+            Array.from(nextTargets).every((node) => observedOffsetNodes.has(node))
+        ) {
+            return;
+        }
+        offsetObserver.disconnect();
+        observedOffsetNodes = nextTargets;
+        for (const node of nextTargets) offsetObserver.observe(node);
+    }
+
+    function containsFeverCard(node) {
+        if (!(node instanceof Element)) return false;
+        return node.hasAttribute("data-fever-card") || Boolean(node.querySelector("[data-fever-card]"));
+    }
+
+    function addedFeverCard(row) {
+        if (row.attributeName === "data-fever-card") return true;
+        return row.type === "childList" && Array.from(row.addedNodes).some(containsFeverCard);
     }
 
     function isExcludedChild(node) {
@@ -105,7 +183,8 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
             return true;
         if (
             node.matches('[role="log"], [role="alertdialog"], [role="dialog"], div:first-child:has(> h2)') ||
-            node.querySelector('[role="log"]')
+            node.querySelector('[role="log"]') ||
+            containsFeverCard(node)
         )
             return true;
         return false;
@@ -114,9 +193,11 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
     function findInputArea(container) {
         if (!(container instanceof Element)) return null;
         const children = Array.from(container.children).filter((child) => !isExcludedChild(child));
-        const byArea = children.find((child) => child.matches(INPUT_AREA_SELECTOR));
-        if (byArea) return byArea;
-        return children.find((child) => Boolean(child.querySelector(EDITABLE_SELECTOR))) || null;
+        // 피버타임과 입력창 모두 _area_를 쓴다. 후보가 여럿이면 실제 입력 요소로 구별한다.
+        const areas = children.filter((child) => child.matches(INPUT_AREA_SELECTOR));
+        if (areas.length === 1) return areas[0];
+        const candidates = areas.length ? areas : children;
+        return candidates.find((child) => child.querySelector(EDITABLE_SELECTOR)) || null;
     }
 
     function hasDraftText() {
@@ -315,6 +396,10 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
         clearCloseTimer();
         inputObserver?.disconnect();
         inputObserver = null;
+        offsetObserver?.disconnect();
+        offsetObserver = null;
+        observedOffsetNodes.clear();
+        clearInputOffsetStyle();
         if (sensor) {
             if (sensor.parentElement !== aside) aside.querySelector(`:scope > #${SENSOR_ID}`)?.remove();
             sensor.removeEventListener("pointerenter", onSensorEnter);
@@ -372,6 +457,7 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
                 "disabled",
                 "aria-disabled",
                 "inert",
+                "data-fever-card",
             ],
         });
         // 입력 영역 밖의 높이 핸들이 드래그를 끝내면 남아 있는 수동 수령 알림을 다시 확인한다.
@@ -413,13 +499,28 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
 
         if (typeof MutationObserver === "function") {
             inputObserver = new MutationObserver((rows) => {
+                // 빈 영역을 먼저 잡은 뒤 카드나 그 표식이 붙는 경우도 다시 판별한다.
+                if (rows.some(addedFeverCard)) {
+                    schedule();
+                    return;
+                }
                 if (rows.some((row) => row.attributeName === "role" && row.target.parentElement === aside)) {
                     observeInputState();
+                    observeOffsetTargets();
+                    syncInputOffset();
                 }
                 syncOpenState();
             });
             observeInputState();
         }
+        if (typeof ResizeObserver === "function") {
+            offsetObserver = new ResizeObserver(() => {
+                if (!active || stopIfContextLost()) return;
+                syncInputOffset();
+            });
+            observeOffsetTargets();
+        }
+        syncInputOffset();
         syncOpenState({ immediate: true });
     }
 
@@ -434,6 +535,8 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
         if (aside === nextAside && inputArea === nextInput) {
             attachSensor();
             observeInputState();
+            observeOffsetTargets();
+            syncInputOffset();
             syncOpenState();
             return;
         }
@@ -479,6 +582,7 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
         active = true;
         styles();
         discovery = createMutationObserverSync({
+            feature: "채팅 입력창",
             target: () => document.body,
             options: { childList: true, subtree: true, attributeFilter: ["id"] },
             shouldSchedule: relevantMutations,
@@ -498,6 +602,7 @@ ${ASIDE_SELECTOR}[${ACTIVE_ATTR}="1"][${OPEN_ATTR}="1"] > [${INPUT_ATTR}="1"]{
         routeCleanup?.();
         routeCleanup = null;
         detachBinding();
+        clearInputOffsetStyle();
         document.getElementById(STYLE_ID)?.remove();
     }
 

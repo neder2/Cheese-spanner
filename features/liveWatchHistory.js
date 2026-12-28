@@ -110,7 +110,7 @@
         );
     }
 
-    const scheduleDomSync = createThrottledDomSync(syncTrackingState, 250);
+    const scheduleDomSync = createThrottledDomSync(syncTrackingState, 250, "시청 기록");
 
     function isFeatureEnabled() {
         return !trackingStopped && Boolean(featureOptions?.liveWatchHistoryEnabled);
@@ -406,7 +406,7 @@
 
         try {
             const url = `${LIVE_DETAIL_API_BASE}/${encodeURIComponent(channelId)}/live-detail`;
-            const json = await fetchJson(url, { timeoutMs: FETCH_TIMEOUT_MS });
+            const json = await fetchJson(url, { monitorFeature: "시청 기록", timeoutMs: FETCH_TIMEOUT_MS });
             if (!isCurrentMetadataRequest(current, requestId, channelId)) return;
             // 절전 중에는 요청 제한 타이머도 멈출 수 있다. 복귀 직후 도착한 옛 응답으로
             // 방송을 전환하거나 마지막 확인 시각을 갱신하지 않는다.
@@ -1112,6 +1112,7 @@
     function startDomObserver() {
         if (domObserver) return;
         domObserver = createMutationObserverSync({
+            feature: "시청 기록",
             options: { childList: true, subtree: true },
             onMutations: handlePageChange,
             shouldSchedule: (mutations) =>

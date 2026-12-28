@@ -235,7 +235,7 @@
     let tooltipTimeEl = null;
     let tooltipMetaEl = null;
 
-    const scheduleSync = createThrottledDomSync(syncLiveResumePin, DOM_SYNC_THROTTLE_MS);
+    const scheduleSync = createThrottledDomSync(syncLiveResumePin, DOM_SYNC_THROTTLE_MS, "이어보기 핀");
 
     function isFeatureEnabled() {
         return featureOptions.vodLiveResumeEnabled === true;
@@ -866,6 +866,7 @@
         }
         if (!domObserver) {
             domObserver = createMutationObserverSync({
+                feature: "이어보기 핀",
                 onMutations(mutations) {
                     handlePageChange();
                     if (!isFeatureEnabled() || !isVodRoute()) return;

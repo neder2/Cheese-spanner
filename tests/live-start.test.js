@@ -54,6 +54,7 @@ function monitor(options = {}) {
     const notifications = [];
     const opened = [];
     const focused = [];
+    const focusedWindows = [];
     const reloaded = [];
     const requests = [];
     const alarms = new Map(options.alarms);
@@ -128,12 +129,22 @@ function monitor(options = {}) {
             query: async () => clone(tabs),
             create: async (info) => {
                 opened.push(clone(info));
-                tabs.push({ id: opened.length, windowId: 1, ...info });
+                const tab = { id: opened.length, windowId: 1, ...info };
+                tabs.push(tab);
+                return clone(tab);
             },
-            update: async (id, info) => focused.push({ id, ...info }),
+            update: async (id, info) => {
+                focused.push({ id, ...info });
+                const tab = tabs.find((item) => item.id === id);
+                Object.assign(tab, info);
+                return clone(tab);
+            },
             reload: async (id) => reloaded.push(id),
         },
-        windows: { update: async () => {} },
+        windows: {
+            get: async (id) => ({ id, state: options.windowState ?? "normal" }),
+            update: async (id, info) => focusedWindows.push({ id, ...info }),
+        },
     };
     const notificationApi = chrome.notifications;
     if (options.notificationsUnavailable) delete chrome.notifications;
@@ -186,6 +197,7 @@ function monitor(options = {}) {
         notifications,
         opened,
         focused,
+        focusedWindows,
         reloaded,
         requests,
         advance: (ms) => {
@@ -260,16 +272,19 @@ test("channel input and API status require verified channel identity and live ID
     assert.equal(m.requests.length, 0);
 });
 
-test("first observation is silent; each new broadcast notifies and opens a background tab once", async () => {
+test("first observation is silent; each new broadcast notifies and activates a new tab once", async () => {
     const m = monitor();
     m.setResponse(snapshot(10, true));
     await flush();
     assert.equal(m.notifications.length, 0);
+    assert.deepEqual(m.opened, []);
+    assert.deepEqual(m.focusedWindows, []);
     assert.equal(m.alarms.get(ALARM).periodInMinutes, 1);
     m.setResponse(snapshot(11, true));
     await m.tick();
     assert.equal(m.notifications.length, 1);
-    assert.deepEqual(m.opened, [{ url: `https://chzzk.naver.com/live/${CHANNEL}`, active: false }]);
+    assert.deepEqual(m.opened, [{ url: `https://chzzk.naver.com/live/${CHANNEL}`, active: true }]);
+    assert.deepEqual(m.focusedWindows, [{ id: 1, focused: true }]);
     m.setTabs([]);
     await m.tick();
     m.setResponse(snapshot(11, false));
@@ -278,14 +293,16 @@ test("first observation is silent; each new broadcast notifies and opens a backg
     await m.tick();
     assert.equal(m.notifications.length, 1);
     assert.equal(m.opened.length, 1, "closing a tab does not reopen the same broadcast");
+    assert.equal(m.focusedWindows.length, 1);
     const restart = monitor({ local: m.local });
     restart.setResponse(snapshot(11, true));
     await flush();
     await restart.tick();
     assert.equal(restart.notifications.length, 0, "worker restart preserves deduplication");
+    assert.deepEqual(restart.opened, []);
 });
 
-test("offline to online detection, title changes and existing waiting tabs", async () => {
+test("auto-entry focuses the waiting tab once; only a notification click focuses it again", async () => {
     const m = monitor({
         tabs: [{ id: 7, windowId: 1, url: `https://chzzk.naver.com/live/${CHANNEL}?from=following` }],
     });
@@ -294,18 +311,24 @@ test("offline to online detection, title changes and existing waiting tabs", asy
     await m.tick();
     assert.equal(m.notifications.length, 1);
     assert.equal(m.opened.length, 0);
-    assert.equal(m.focused.length, 0);
+    assert.deepEqual(m.focused, [{ id: 7, active: true }]);
+    assert.deepEqual(m.focusedWindows, [{ id: 1, focused: true }]);
+    assert.deepEqual(m.reloaded, []);
     const changedTitle = snapshot(11, true);
     changedTitle.content.liveTitle = "변경한 제목";
     m.setResponse(changedTitle);
     await m.tick();
     assert.equal(m.notifications.length, 1);
+    assert.equal(m.focused.length, 1);
+    assert.equal(m.focusedWindows.length, 1);
     m.chrome.notifications.onClicked.emit(m.notifications[0].id);
     await flush();
-    assert.deepEqual(m.focused, [{ id: 7, active: true }]);
+    assert.deepEqual(m.focused[1], { id: 7, active: true });
+    assert.deepEqual(m.focusedWindows[1], { id: 1, focused: true });
     m.chrome.notifications.onClicked.emit("unrelated");
     await flush();
-    assert.equal(m.focused.length, 1);
+    assert.equal(m.focused.length, 2);
+    assert.equal(m.focusedWindows.length, 2);
 });
 
 test("one fast wait shares live IDs, preserves the minute clock and ends on the first live observation", async () => {
@@ -335,7 +358,8 @@ test("one fast wait shares live IDs, preserves the minute clock and ends on the 
     assert.equal(m.local[FAST_WAIT], null);
     assert.equal(m.alarms.has(FAST_ALARM), false);
     assert.equal(m.notifications.length, 1);
-    assert.equal(m.opened.length, 1);
+    assert.deepEqual(m.opened, [{ url: `https://chzzk.naver.com/live/${CHANNEL}`, active: true }]);
+    assert.deepEqual(m.focusedWindows, [{ id: 1, focused: true }]);
     await m.tick();
     assert.deepEqual(
         m.notifications.map((n) => n.id),
@@ -526,7 +550,7 @@ test("fast wait on an already processed broadcast ends quietly", async () => {
     assert.equal(m.notifications.length, 0);
 });
 
-test("a discarded waiting tab is loaded again for a new broadcast instead of consuming it silently", async () => {
+test("activating a discarded waiting tab lets Chrome restore it without a second reload", async () => {
     const m = monitor({
         tabs: [{ id: 7, windowId: 1, url: `https://chzzk.naver.com/live/${CHANNEL}`, discarded: true }],
     });
@@ -534,8 +558,9 @@ test("a discarded waiting tab is loaded again for a new broadcast instead of con
     m.setResponse(snapshot(11, true));
     await m.tick();
     assert.equal(m.opened.length, 0, "no duplicate tab");
-    assert.deepEqual(m.reloaded, [7]);
-    assert.equal(m.focused.length, 0, "background auto-entry does not take focus");
+    assert.deepEqual(m.focused, [{ id: 7, active: true }]);
+    assert.deepEqual(m.focusedWindows, [{ id: 1, focused: true }]);
+    assert.deepEqual(m.reloaded, []);
 });
 
 test("automatic entry and notification clicks reuse the simple player but not a chat-only tab", async () => {
@@ -550,11 +575,84 @@ test("automatic entry and notification clicks reuse the simple player but not a 
     m.setResponse(snapshot(11, true));
     await m.tick();
     assert.deepEqual(m.opened, []);
+    assert.deepEqual(m.focused, [{ id: 7, active: true }]);
+    assert.deepEqual(m.focusedWindows, [{ id: 2, focused: true }]);
+    m.chrome.notifications.onClicked.emit(m.notifications[0].id);
+    await flush();
+    assert.equal(m.focused.length, 2);
+    assert.deepEqual(m.focused[1], { id: 7, active: true });
+    assert.deepEqual(m.focusedWindows[1], { id: 2, focused: true });
+    assert.deepEqual(m.opened, []);
+});
+
+test("auto-entry without notification permission follows the pending channel of a navigating tab", async () => {
+    const url = `https://chzzk.naver.com/live/${CHANNEL}`;
+    const other = `https://chzzk.naver.com/live/${SECOND}`;
+    const m = monitor({
+        granted: false,
+        tabs: [
+            { id: 6, windowId: 1, url, pendingUrl: other },
+            { id: 7, windowId: 2, url: other, pendingUrl: url },
+        ],
+    });
+    await flush();
+    m.setResponse(snapshot(11, true));
+    await m.tick();
+    assert.deepEqual(m.notifications, []);
+    assert.deepEqual(m.opened, []);
+    assert.deepEqual(m.focused, [{ id: 7, active: true }]);
+    assert.deepEqual(m.focusedWindows, [{ id: 2, focused: true }]);
+});
+
+test("auto-entry restores a minimized window without resizing maximized or fullscreen windows", async () => {
+    for (const windowState of ["minimized", "maximized", "fullscreen"]) {
+        const m = monitor({
+            windowState,
+            tabs: [{ id: 7, windowId: 2, url: `https://chzzk.naver.com/live/${CHANNEL}` }],
+        });
+        await flush();
+        m.setResponse(snapshot(11, true));
+        await m.tick();
+        const expected =
+            windowState === "minimized" ? { id: 2, focused: true, state: "normal" } : { id: 2, focused: true };
+        assert.deepEqual(m.focusedWindows, [expected], windowState);
+    }
+});
+
+test("disabling auto-entry during tab activation cancels the pending window focus", async () => {
+    const m = monitor({ tabs: [{ id: 7, windowId: 2, url: `https://chzzk.naver.com/live/${CHANNEL}` }] });
+    await flush();
+    const update = m.chrome.tabs.update;
+    const activation = Promise.withResolvers();
+    m.chrome.tabs.update = async (...args) => {
+        const tab = await update(...args);
+        await activation.promise;
+        return tab;
+    };
+    m.setResponse(snapshot(11, true));
+    await m.tick();
+    assert.deepEqual(m.focused, [{ id: 7, active: true }]);
+    await m.options({ liveStartAutoOpenEnabled: false });
+    activation.resolve();
+    await flush();
+    assert.deepEqual(m.focusedWindows, []);
+});
+
+test("notifications alone leave the waiting tab in the background until clicked", async () => {
+    const m = monitor({
+        sync: { liveStartAutoOpenEnabled: false },
+        tabs: [{ id: 7, windowId: 2, url: `https://chzzk.naver.com/live/${CHANNEL}` }],
+    });
+    await flush();
+    m.setResponse(snapshot(11, true));
+    await m.tick();
+    assert.deepEqual(m.opened, []);
     assert.deepEqual(m.focused, []);
+    assert.deepEqual(m.focusedWindows, []);
     m.chrome.notifications.onClicked.emit(m.notifications[0].id);
     await flush();
     assert.deepEqual(m.focused, [{ id: 7, active: true }]);
-    assert.deepEqual(m.opened, []);
+    assert.deepEqual(m.focusedWindows, [{ id: 2, focused: true }]);
 });
 
 test("a check that takes longer than five seconds does not make the next one-minute alarm skip", async () => {
@@ -772,7 +870,7 @@ test("an unrelated registration after a live ID is saved still runs that broadca
     await m.tick();
     assert.ok(m.local[STATE].channels[CHANNEL].notify.includes("11"));
     assert.equal(m.notifications.length, 1);
-    assert.deepEqual(m.opened, [{ url: `https://chzzk.naver.com/live/${CHANNEL}`, active: false }]);
+    assert.deepEqual(m.opened, [{ url: `https://chzzk.naver.com/live/${CHANNEL}`, active: true }]);
     await m.tick();
     assert.equal(m.notifications.length, 1, "the committed live ID is not notified again");
     assert.equal(m.opened.length, 1);
@@ -830,7 +928,7 @@ test("another channel's rule change during a commit keeps committed effects and 
         m.notifications.map((row) => row.id),
         [`betterchzzk:live-start:${CHANNEL}:11`]
     );
-    assert.deepEqual(m.opened, [{ url: `https://chzzk.naver.com/live/${CHANNEL}`, active: false }]);
+    assert.deepEqual(m.opened, [{ url: `https://chzzk.naver.com/live/${CHANNEL}`, active: true }]);
     assert.deepEqual(m.local[STATE].channels[SECOND].notify, ["11"], "the added channel starts from a baseline");
     await m.tick();
     assert.equal(m.notifications.length, 1);

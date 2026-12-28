@@ -272,7 +272,7 @@
             isFeatureEnabled() && isAutoLoadActive() && routeKey(getMetadataRoute()) === routeKey(route),
         hasScrollRoom: hasPendingScrollRoom,
     });
-    const scheduleThrottledApply = createThrottledDomSync(runScheduledApply, 160);
+    const scheduleThrottledApply = createThrottledDomSync(runScheduledApply, 160, "방송 목록");
     const stopIfContextLost = createContextLossGuard(() => handleDocumentEnd({ persisted: false }));
 
     function isFeatureEnabled() {
@@ -4763,6 +4763,7 @@
         });
         themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["class", "data-theme"] });
         observer = createMutationObserverSync({
+            feature: "방송 목록",
             target: () => document.body || document.documentElement,
             options: {
                 childList: true,

@@ -256,6 +256,7 @@
                 target.profileAttempts.add(id);
                 try {
                     const json = await fetchJson("https://api.chzzk.naver.com/service/v1/channels/" + id, {
+                        monitorFeature: "방송 알림 관리",
                         signal: controller.signal,
                         timeoutMs: 8000,
                     });
@@ -393,6 +394,7 @@
             currentChannelId() === id;
         try {
             const json = await fetchJson("https://api.chzzk.naver.com/service/v1/channels/" + id, {
+                monitorFeature: "방송 알림 관리",
                 signal: controller.signal,
                 timeoutMs: 8000,
             });
@@ -575,6 +577,7 @@
         try {
             const params = new URLSearchParams({ keyword, offset: "0", size: "5", withFirstChannelContent: "false" });
             const response = await fetchJson("https://api.chzzk.naver.com/service/v1/search/channels?" + params, {
+                monitorFeature: "방송 알림 관리",
                 signal: controller.signal,
                 timeoutMs: 8000,
             });
@@ -853,6 +856,7 @@
         ready = false;
         loadError = "";
         observer = createMutationObserverSync({
+            feature: "방송 알림 관리",
             target: () => document.getElementById("header"),
             options: { childList: true, subtree: true, attributes: true, attributeFilter: ["class", "id"] },
             shouldSchedule,

@@ -47,6 +47,8 @@
     const MAX_ORIGINAL_LENGTH = 2000;
     const MAX_SOURCE_LENGTH = 32768;
     const MAX_NORMAL_EMOJIS = 64;
+    // 치지직 닉네임 렌더러의 채팅 배지 표시 상한. isolated 파서와 맞춘다.
+    const MAX_AUTHOR_BADGES = 9;
     const MAX_EMOJI_URL_LENGTH = 2048;
     const MESSAGE_ROLE_CODES = new Set([
         "streamer",
@@ -194,7 +196,54 @@
         return result;
     }
 
-    function readBlindMessage(message) {
+    // 닉네임 렌더러의 표시 대상만 대조한다. 프로필 전체나 비활성 배지는 전달하지 않는다.
+    function readBadgeMetadata(profile) {
+        const images = [];
+        const add = (badge) => {
+            const url = ownValue(badge, "imageUrl");
+            if (
+                typeof url === "string" &&
+                url.length <= 500 &&
+                images.length < MAX_AUTHOR_BADGES &&
+                (url.startsWith("https://ssl.pstatic.net/static/nng/glive/") ||
+                    url.startsWith("https://nng-phinf.pstatic.net/glive/subscription/badge/"))
+            )
+                images.push(url);
+        };
+        const each = (list, visit) => {
+            if (!Array.isArray(list) || list.length > 64) return;
+            for (let i = 0; i < list.length; i++) visit(ownValue(list, i));
+        };
+        const props = ownValue(profile, "streamingProperty");
+        add(ownValue(ownValue(props, "realTimeDonationRanking"), "badge"));
+        const subscription = ownValue(props, "subscription");
+        const tier = ownValue(subscription, "tier");
+        const months = ownValue(subscription, "accumulativeMonth");
+        add(ownValue(subscription, "badge"));
+        each(ownValue(props, "fevertimeLeaderBadges"), add);
+        const viewer = ownValue(profile, "viewerBadges");
+        if (Array.isArray(viewer)) {
+            const first = ownValue(viewer, 0);
+            const hasActivation = first && Object.hasOwn(first, "activatedV2");
+            each(viewer, (entry) => {
+                if (!hasActivation || ownValue(entry, "activatedV2") === true) add(ownValue(entry, "badge"));
+            });
+        } else if (viewer == null) {
+            each(ownValue(profile, "activityBadges"), (entry) => {
+                if (ownValue(entry, "activated") === true) add(entry);
+            });
+        }
+        const awards = ownValue(props, "activatedAchievementBadgeIds");
+        const first = Array.isArray(awards) && ownValue(awards, 0);
+        return {
+            images,
+            tier: tier === 1 || tier === 2 ? tier : null,
+            months: Number.isInteger(months) && months > 0 && months <= 1200 ? months : null,
+            award: typeof first === "string" && first !== "none" && /^[a-zA-Z0-9_-]{1,80}$/.test(first) ? first : null,
+        };
+    }
+
+    function readBlindMessage(message, includeBadges) {
         const key = ownValue(message, "key");
         const user = normalizeUserHash(ownValue(message, "user"));
         const time = normalizeMessageTime(ownValue(message, "time"));
@@ -231,6 +280,7 @@
             nickname,
             original: normalizedOriginal,
             ...readRoleMetadata(profile),
+            badges: includeBadges ? readBadgeMetadata(profile) : undefined,
             normalText,
             normalEmojis,
             originalEmojis: normalText !== null ? normalEmojis : readNormalEmojis(message, normalizedOriginal),
@@ -250,7 +300,8 @@
             return Array.isArray(value) &&
                 (value.length === 2 ||
                     (value.length === 3 && typeof value[2] === "boolean") ||
-                    (value.length === 4 && value[2] === false && value[3] === true)) &&
+                    (value.length === 4 && value[2] === false && value[3] === true) ||
+                    (value.length === 5 && typeof value[2] === "boolean" && value[3] === false && value[4] === true)) &&
                 typeof value[0] === "string" &&
                 value[0].length <= 200 &&
                 typeof value[1] === "string"
@@ -469,7 +520,8 @@
         const visible = readVisibleChat(event.detail);
         const channelId = isLive && visible ? path.split("/")[2] : "";
         const message = findNearestMessage(messageContainer, chatLog);
-        const row = readBlindMessage(message);
+        const includeBadges = visible?.[4] === true;
+        const row = readBlindMessage(message, includeBadges);
         let latest = null;
         let snapshot = row;
         if (
@@ -480,20 +532,20 @@
         ) {
             // On a post-display blind, React can update the notice while the host props still say NORMAL.
             latest = findLatestLiveMessage(chatLog, channelId, row);
-            if (latest) snapshot = readBlindMessage(latest.message);
+            if (latest) snapshot = readBlindMessage(latest.message, includeBadges);
         }
         if (
             (event.detail != null && !visible) ||
             (row && visible && !matchesVisibleAuthor(row, visible)) ||
             findNearestMessage(messageContainer, chatLog) !== message ||
-            JSON.stringify(readBlindMessage(message)) !== JSON.stringify(row) ||
+            JSON.stringify(readBlindMessage(message, includeBadges)) !== JSON.stringify(row) ||
             (latest &&
                 (!snapshot ||
                     !matchesMessageIdentity(snapshot, row) ||
                     !matchesVisibleAuthor(snapshot, visible) ||
                     getLiveMessageList(chatLog, channelId) !== latest.list ||
                     ownValue(latest.list, latest.index) !== latest.message ||
-                    JSON.stringify(readBlindMessage(latest.message)) !== JSON.stringify(snapshot))) ||
+                    JSON.stringify(readBlindMessage(latest.message, includeBadges)) !== JSON.stringify(snapshot))) ||
             !messageContainer.isConnected ||
             getRequestChatLog(messageContainer, true) !== chatLog ||
             location.pathname !== path
@@ -514,11 +566,13 @@
             verifiedMarkType: snapshot.verifiedMarkType,
             verifiedMark: snapshot.verifiedMark,
             verifiedState: snapshot.verifiedState,
+            badges: snapshot.badges,
             normalText: compareBody ? snapshot.normalText : null,
             normalEmojis: compareBody ? snapshot.normalEmojis : null,
         };
         if (identity && reply?.emojis) identity.originalEmojis = reply.emojis;
         if (identity && latest && visible?.[3] === true) identity.liveChannelId = channelId;
+        if (identity?.badges && JSON.stringify(identity).length > MAX_SOURCE_LENGTH) delete identity.badges;
         if (identity && JSON.stringify(identity).length > MAX_SOURCE_LENGTH) {
             identity.normalText = null;
             identity.normalEmojis = null;

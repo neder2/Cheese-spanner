@@ -112,6 +112,7 @@
         if (!enabled || !isVodRoute()) return;
         try {
             const json = await fetchJson(USER_URL, {
+                monitorFeature: "내 채팅 강조",
                 credentials: "include",
                 signal: controller.signal,
                 timeoutMs: 8000,
@@ -146,6 +147,7 @@
         stopRoute();
         if (!enabled || !isVodRoute()) return;
         observer = createMutationObserverSync({
+            feature: "내 채팅 강조",
             target: VOD_CHAT_LOG_SELECTOR,
             targetAttributeFilter: ["role", "id"],
             onTargetLost: clearMarkers,

@@ -77,6 +77,7 @@
                 (requestSignal) =>
                     fetchChannelVideoPage(channelId, page, {
                         request: fetchJson,
+                        monitorFeature: "방송 시간 통계",
                         signal: requestSignal,
                         shared: cache.shared,
                         // 통계와 달력이 같은 페이지에 합류한 시점부터 각각 시간을 센다.
@@ -93,6 +94,7 @@
                 videoNo,
                 (requestSignal) =>
                     fetchJson(`${VIDEO_DETAIL_API_BASE}/${encodeURIComponent(videoNo)}`, {
+                        monitorFeature: "방송 시간 통계",
                         headers: { Accept: "application/json" },
                         signal: requestSignal,
                         timeoutMs: null,

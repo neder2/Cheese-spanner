@@ -647,7 +647,7 @@
             try {
                 const response = await fetchJson(
                     `https://api.chzzk.naver.com/service/v3/channels/${player.id}/live-detail`,
-                    { signal: player.abort.signal, timeoutMs: 10000 }
+                    { monitorFeature: "라이브 멀티뷰", signal: player.abort.signal, timeoutMs: 10000 }
                 );
                 if (!current(player)) return;
                 const content = response?.content;
@@ -674,6 +674,13 @@
                     });
                     player.hls = hls;
                     const events = Hls.Events;
+                    if (events.FRAG_LOADED)
+                        hls.on(events.FRAG_LOADED, (_event, data) => {
+                            const metrics = root.resourceMetrics;
+                            if (!metrics || !current(player) || player.hls !== hls) return;
+                            const slot = state.channels.findIndex((entry) => entry.id === player.id);
+                            if (slot > 0 && slot <= 5) metrics.fragment("보조 " + slot, data?.payload?.byteLength);
+                        });
                     hls.on(events.MANIFEST_PARSED, () => {
                         if (current(player)) {
                             applyQuality(player);

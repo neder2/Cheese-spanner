@@ -19,12 +19,11 @@
         'aside#aside-chatting [role="log"] > [class*="_wrapper_"]',
         'aside#vod-aside [role="log"] > [class*="_list_"]',
     ];
-    const selectors = lists.flatMap((list) =>
-        contents.map((content) => `${list} > [class*="_item_"]:has(> ${content})`)
-    );
+    const ROW_SELECTORS = Object.freeze(contents.map((content) => `[class*="_item_"]:has(> ${content})`));
+    const selectors = lists.flatMap((list) => ROW_SELECTORS.map((row) => `${list} > ${row}`));
     const STYLE_TEXT = `${selectors.join(",\n")}{display:none!important;}`;
     // Chat multiview applies this same rule inside its verified native chat documents.
-    root.chatDonationMessages = Object.freeze({ STYLE_TEXT });
+    root.chatDonationMessages = Object.freeze({ STYLE_TEXT, ROW_SELECTORS });
     bindFeatureOptions((options) => {
         if (options.chatDonationMessagesHidden) injectStyleOnce(STYLE_ID, STYLE_TEXT);
         else document.getElementById(STYLE_ID)?.remove();

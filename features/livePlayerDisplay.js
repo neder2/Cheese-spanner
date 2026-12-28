@@ -100,6 +100,7 @@
     function observeClock() {
         if (observer) return;
         observer = createMutationObserverSync({
+            feature: "방송 시각",
             target: () => document.getElementById("layout-body"),
             options: {
                 childList: true,
@@ -141,7 +142,7 @@
         try {
             const json = await fetchJson(
                 `https://api.chzzk.naver.com/service/v3/channels/${encodeURIComponent(id)}/live-detail`,
-                { signal: controller.signal }
+                { monitorFeature: "방송 시각", signal: controller.signal }
             );
             if (controller.signal.aborted || request !== controller || getChannelId() !== id) return;
             const content = json?.content;

@@ -104,7 +104,11 @@
     async function loadVideo(videoNo, { signal, needsKey = false }) {
         if (!videoNoPattern.test(videoNo)) return { status: "lookup-error" };
         try {
-            return readVideo(await fetchJson(detailUrl + videoNo, { signal }), videoNo, needsKey);
+            return readVideo(
+                await fetchJson(detailUrl + videoNo, { monitorFeature: "다시보기 멀티뷰", signal }),
+                videoNo,
+                needsKey
+            );
         } catch (error) {
             if (signal?.aborted) throw error;
             return { status: /^HTTP (401|403)$/.test(error?.message) ? "restricted" : "lookup-error" };
@@ -113,7 +117,10 @@
 
     async function searchChannels(keyword, { signal }) {
         const params = new URLSearchParams({ keyword, offset: "0", size: "5", withFirstChannelContent: "false" });
-        const response = await fetchJson(`${api}/v1/search/channels?${params}`, { signal });
+        const response = await fetchJson(`${api}/v1/search/channels?${params}`, {
+            monitorFeature: "다시보기 멀티뷰",
+            signal,
+        });
         if (response?.code !== 200 || !Array.isArray(response.content?.data)) throw new Error("Invalid channel search");
         return readChzzkChannelList(response.content.data.slice(0, 5));
     }
@@ -141,7 +148,10 @@
                 size: pageSize,
                 videoType: "REPLAY",
             });
-            const response = await fetchJson(`${api}/v1/channels/${channelId}/videos?${params}`, { signal });
+            const response = await fetchJson(`${api}/v1/channels/${channelId}/videos?${params}`, {
+                monitorFeature: "다시보기 멀티뷰",
+                signal,
+            });
             const content = response?.content;
             if (
                 response?.code !== 200 ||

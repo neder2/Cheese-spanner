@@ -319,6 +319,7 @@
     function observePlayer() {
         if (observer) return;
         observer = createMutationObserverSync({
+            feature: "재생 오류 복구",
             target: () => document.body,
             options: {
                 childList: true,

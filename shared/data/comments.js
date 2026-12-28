@@ -153,6 +153,7 @@
                 normalizedObjectId
             )}/comments?${params.toString()}`;
             const json = await fetchJson(url, {
+                monitorFeature: "댓글 조회 · 공용",
                 headers: {
                     Accept: "application/json",
                     "Cache-Control": "no-cache",

@@ -9,6 +9,7 @@
     const namespace = (root.chatTools = root.chatTools || {});
     const { normSpace, injectStyleOnce } = root.utils;
     const {
+        MAX_AUTHOR_BADGES,
         MODERATOR_HIGHLIGHT_ATTR,
         MODERATOR_HIGHLIGHT_COLOR,
         MODERATOR_BOX_ATTR,
@@ -116,6 +117,7 @@
 .bcct-moderator-box[data-bcct-popup="1"]{
   left:8px;
   right:auto;
+  max-height:min(var(--bcct-box-height,420px), calc(100vh - 50px));
 }
 .bcct-moderator-trigger__count{
   position:absolute;
@@ -184,6 +186,39 @@
 .bcct-moderator-box[data-open="0"]{
   display:none;
 }
+.bcct-moderator-box[data-bcct-vod]{
+  width:min(344px, calc(100% - 16px));
+  max-height:min(var(--bcct-box-height,420px), calc(100% - 50px));
+}
+.bcct-moderator-box[data-bcct-vod] .bcct-moderator-unread-divider{
+  padding-block:4px;
+  font-variant-numeric:tabular-nums;
+  color:var(--bct-brand-text);
+}
+.bcct-moderator-box[data-bcct-vod] .bcct-moderator-unread-divider ~ .bcct-moderator-row:not(:hover,:focus-within){
+  opacity:.75;
+}
+.bcct-moderator-box button.bcct-moderator-row__time{
+  color:var(--bct-brand-text);
+  background:var(--bct-brand-weak);
+  border:0;
+  border-radius:var(--bct-radius-sm);
+  padding:1px 4px;
+  font-weight:600;
+  cursor:pointer;
+}
+.bcct-moderator-box button.bcct-moderator-row__time:hover{
+  text-decoration:underline;
+}
+.bcct-moderator-pages:not([hidden]){
+  display:flex;
+  align-items:center;
+  gap:6px;
+}
+.bcct-moderator-pages button:disabled{
+  opacity:.5;
+  cursor:default;
+}
 .bcct-moderator-box__header{
   flex:none;
   display:flex;
@@ -203,6 +238,7 @@
   align-items:center;
   gap:5px;
   min-width:0;
+  margin-right:auto;
 }
 .bcct-moderator-box__title{
   overflow:hidden;
@@ -225,6 +261,7 @@
   line-height:1;
   box-sizing:border-box;
 }
+.bcct-moderator-box__settings,
 .bcct-moderator-box__close{
   display:inline-flex;
   align-items:center;
@@ -243,9 +280,382 @@
   padding:0;
   transition:background-color .12s ease,color .12s ease;
 }
+.bcct-moderator-box__settings:hover,
 .bcct-moderator-box__close:hover{
   background:var(--bct-hover);
   color:var(--bct-text);
+}
+.bcct-moderator-box[data-bcct-editing]{
+  container:bcct-editor / size;
+  height:var(--bcct-box-height,420px);
+  max-height:calc(100% - 50px);
+  overflow:clip;
+}
+@media (max-height:200px){
+  .bcct-moderator-box[data-bcct-popup]{
+    top:4px;
+    max-height:calc(100vh - 8px);
+  }
+}
+.bcct-moderator-box[data-bcct-editing] .bcct-moderator-box__header{
+  padding:9px 10px 7px;
+  gap:4px;
+  border-bottom:0;
+}
+.bcct-moderator-box__settings[aria-expanded="true"]{
+  order:-1;
+  color:var(--bct-text);
+}
+.bcct-moderator-box__settings[aria-expanded="true"] svg{
+  display:none;
+}
+.bcct-moderator-box__settings[aria-expanded="true"]::before{
+  content:"";
+  width:9px;
+  height:9px;
+  border-left:2px solid;
+  border-bottom:2px solid;
+  transform:translateX(2px) rotate(45deg);
+}
+.bcct-moderator-box[data-bcct-editing] > :is(.bcct-moderator-authors,.bcct-moderator-summary,.bcct-moderator-box__list),
+.bcct-moderator-box[data-bcct-editing] .bcct-moderator-box__count,
+.bcct-badges [hidden],.bcct-badges__status:empty{
+  display:none;
+}
+.bcct-badges{
+  display:flex;
+  flex:1;
+  flex-direction:column;
+  min-height:0;
+  overflow:auto;
+  overscroll-behavior:contain;
+  color-scheme:var(--bct-scheme);
+  font:500 13px/1.4 var(--bct-font);
+  letter-spacing:-.015em;
+}
+.bcct-badges__toolbar,.bcct-badges__footer{
+  display:flex;
+  flex:none;
+  align-items:center;
+  gap:8px;
+  padding:2px 16px 8px;
+}
+.bcct-badges__footer{
+  border-top:1px solid var(--bct-border-alpha-weaker);
+  padding-block:9px;
+}
+.bcct-badges button{
+  display:inline-flex;
+  flex:none;
+  align-items:center;
+  justify-content:center;
+  gap:5px;
+  height:34px;
+  padding:0 12px;
+  border:0;
+  border-radius:var(--bct-radius-md);
+  color:var(--bct-text-body);
+  background:transparent;
+  font:inherit;
+  font-weight:600;
+  cursor:pointer;
+}
+.bcct-badges button:disabled{
+  opacity:.6;
+  cursor:default;
+}
+.bcct-badges button:not(:disabled):hover{
+  background:var(--bct-hover);
+  color:var(--bct-text);
+}
+.bcct-badges__field{
+  display:flex;
+  align-items:center;
+  gap:7px;
+  flex:1;
+  min-width:0;
+  padding:0 10px;
+  height:34px;
+  border-radius:var(--bct-radius-md);
+  background:color-mix(in srgb,var(--bct-text) 6%,var(--bct-surface));
+  color:var(--bct-text-muted);
+  cursor:text;
+}
+.bcct-badges__field svg{flex:none}
+.bcct-badges__field:focus-within{
+  box-shadow:inset 0 0 0 1px var(--bct-brand-border);
+}
+.bcct-badges__field .bcct-badges__search{
+  width:100%;
+  min-width:0;
+  height:100%;
+  padding:0;
+  border:0;
+  background:transparent;
+  color:var(--bct-text);
+  font:inherit;
+  outline:none;
+}
+.bcct-badges__search::placeholder{color:var(--bct-text-muted)}
+.bcct-badges button.bcct-badges__chosen{
+  padding-inline:10px;
+  background:color-mix(in srgb,var(--bct-text) 6%,var(--bct-surface));
+}
+.bcct-badges__total{
+  display:inline-grid;
+  place-items:center;
+  min-width:18px;
+  height:18px;
+  padding:0 4px;
+  border-radius:var(--bct-radius-full);
+  background:var(--bct-surface);
+  color:var(--bct-text);
+  font-size:12px;
+  font-variant-numeric:tabular-nums;
+  font-weight:700;
+  box-sizing:border-box;
+}
+.bcct-badges button.bcct-badges__chosen[aria-pressed="true"]{
+  background:var(--bct-brand-weak);
+  color:var(--bct-text);
+  box-shadow:inset 0 0 0 1px var(--bct-brand-border);
+}
+.bcct-badges__chosen[aria-pressed="true"] .bcct-badges__total{
+  color:var(--bct-on-brand);
+  background:var(--bct-brand);
+}
+.bcct-badges button.bcct-badges__reset{
+  color:var(--bct-text-muted);
+  margin-right:auto;
+  margin-left:-6px;
+  padding-inline:6px;
+  font-weight:500;
+}
+.bcct-badges button.bcct-badges__save{
+  color:var(--bct-on-brand);
+  background:var(--bct-brand);
+  min-width:76px;
+  font-weight:700;
+}
+.bcct-badges button.bcct-badges__save:not(:disabled):hover{
+  background:var(--bct-brand-hover);
+  color:var(--bct-on-brand);
+}
+.bcct-badges__list{
+  min-height:0;
+  flex:1;
+  overflow:auto;
+  overscroll-behavior:contain;
+  scrollbar-width:thin;
+  scrollbar-color:var(--bct-border-strong) transparent;
+  padding:0 16px 12px;
+}
+.bcct-badges__group:not([hidden]) ~ .bcct-badges__group{
+  border-top:1px solid var(--bct-border-alpha-weaker);
+}
+.bcct-badges__group-head{
+  display:flex;
+  flex-wrap:wrap;
+  align-items:center;
+  column-gap:2px;
+  padding:2px 0;
+}
+.bcct-badges__actions{
+  display:flex;
+  margin-left:auto;
+  gap:2px;
+}
+.bcct-badges__group h3{
+  flex:1 0 max-content;
+  max-width:100%;
+  font:inherit;
+  margin:0;
+}
+.bcct-badges button.bcct-badges__toggle{
+  width:100%;
+  justify-content:flex-start;
+  gap:6px;
+  padding:0 4px;
+  min-height:30px;
+  height:auto;
+  font-weight:700;
+  color:var(--bct-text);
+  text-align:left;
+  word-break:keep-all;
+}
+.bcct-badges__toggle::before{
+  content:"";
+  flex:none;
+  width:6px;
+  height:6px;
+  margin-right:2px;
+  border-right:1.5px solid var(--bct-text-muted);
+  border-bottom:1.5px solid var(--bct-text-muted);
+  transform:translateX(-2px) rotate(-45deg);
+}
+.bcct-badges__toggle[aria-expanded="true"]::before{
+  transform:translateY(-2px) rotate(45deg);
+}
+.bcct-badges__count{
+  display:inline-grid;
+  place-items:center;
+  min-width:18px;
+  height:18px;
+  padding:0 4px;
+  box-sizing:border-box;
+  border-radius:var(--bct-radius-full);
+  background:var(--bct-brand-weaker);
+  font-size:12px;
+  font-weight:600;
+  color:var(--bct-text-body);
+  font-variant-numeric:tabular-nums;
+}
+.bcct-badges__count-unit{
+  position:absolute;
+  width:1px;
+  height:1px;
+  overflow:hidden;
+  clip-path:inset(50%);
+}
+.bcct-badges__group-head button:is(.bcct-badges__select,.bcct-badges__clear){
+  height:26px;
+  padding:0 5px;
+  border-radius:var(--bct-radius-sm);
+  font-size:12px;
+  font-weight:500;
+  color:var(--bct-text-muted);
+}
+.bcct-badges__group-head button:disabled{opacity:.45}
+.bcct-badges__items:not([hidden]){
+  display:grid;
+  grid-template-columns:repeat(auto-fit,minmax(min(100%,128px),1fr));
+  gap:3px 6px;
+  padding-bottom:8px;
+}
+.bcct-badges__items--list:not([hidden]){grid-template-columns:1fr}
+.bcct-badges__items p{grid-column:1/-1}
+.bcct-badges button.bcct-badges__auto:not([hidden]){
+  grid-column:1/-1;
+  gap:7px;
+  height:28px;
+  padding:0 7px;
+  font-size:12px;
+  font-weight:500;
+}
+.bcct-badges__auto::after{
+  content:"";
+  margin-left:auto;
+  width:26px;
+  height:15px;
+  border-radius:var(--bct-radius-full);
+  background:radial-gradient(circle at 7.5px center,var(--bct-text) 5px,transparent 5.5px),var(--bct-border-strong);
+}
+.bcct-badges__auto[aria-pressed="true"]::after{
+  background:radial-gradient(circle at 18.5px center,var(--bct-on-brand) 5px,transparent 5.5px),var(--bct-brand);
+}
+.bcct-badges__row{
+  display:flex;
+  align-items:center;
+  gap:6px;
+  padding:6px 7px;
+  min-height:30px;
+  min-width:0;
+  box-sizing:border-box;
+  border-radius:var(--bct-radius-sm);
+  cursor:pointer;
+  color:var(--bct-text-body);
+  font-size:12px;
+  line-height:16px;
+  text-align:left;
+  word-break:keep-all;
+  overflow-wrap:anywhere;
+  user-select:none;
+}
+.bcct-badges__row:hover{background:var(--bct-hover)}
+.bcct-badges__row:has(:checked){
+  background:var(--bct-brand-weaker);
+  color:var(--bct-text);
+}
+.bcct-badges__row:has(:checked):hover{background:var(--bct-brand-weak)}
+.bcct-badges__row img{
+  width:17px;
+  height:17px;
+  flex:none;
+  object-fit:contain;
+}
+.bcct-badges__row input{
+  display:grid;
+  place-items:center;
+  appearance:none;
+  flex:none;
+  order:1;
+  width:13px;
+  height:13px;
+  margin:0 0 0 auto;
+  padding:0;
+  box-sizing:border-box;
+  border-radius:3px;
+  border:1px solid var(--bct-border-strong);
+  background:transparent;
+  cursor:pointer;
+}
+.bcct-badges__row:hover input{border-color:var(--bct-text-muted)}
+.bcct-badges__row input:checked{
+  background:var(--bct-brand);
+  border-color:transparent;
+}
+.bcct-badges__row input:checked::before{
+  content:"";
+  width:6px;
+  height:3px;
+  box-sizing:content-box;
+  border:solid var(--bct-on-brand);
+  border-width:0 0 2px 2px;
+  transform:translateY(-1px) rotate(-45deg);
+}
+.bcct-moderator-box__settings:focus-visible,.bcct-badges button:focus-visible,
+.bcct-badges__row:has(input:focus-visible){
+  outline:2px solid var(--bct-focus-ring);
+  outline-offset:1px;
+}
+.bcct-badges__row input:focus-visible{outline:none}
+@media (forced-colors:active){
+  .bcct-badges__row input{appearance:auto}
+  .bcct-badges__row input:checked::before{content:none}
+}
+.bcct-badges__hint,.bcct-badges__empty,.bcct-badges__status{
+  font-size:12px;
+  color:var(--bct-text-muted);
+  margin:0;
+}
+.bcct-badges__empty{padding:36px 0;text-align:center}
+.bcct-badges__status{color:var(--bct-danger);padding:6px 16px;word-break:keep-all}
+.bcct-badges__preview{color:var(--bct-text-muted)}
+@container bcct-editor (max-width:294px){
+  .bcct-badges__toolbar,.bcct-badges__list,.bcct-badges__footer,.bcct-badges__status{
+    padding-inline:10px;
+  }
+  .bcct-badges__toolbar,.bcct-badges__footer{gap:4px}
+  .bcct-badges__footer button,.bcct-badges button.bcct-badges__chosen{padding-inline:7px}
+  .bcct-badges button.bcct-badges__save{min-width:60px}
+  .bcct-badges button.bcct-badges__toggle{gap:4px;padding-inline:3px;font-size:12px}
+  .bcct-badges__group-head button:is(.bcct-badges__select,.bcct-badges__clear){padding-inline:3px}
+}
+@container bcct-editor (max-height:240px){
+  .bcct-moderator-box[data-bcct-editing] .bcct-moderator-box__header{padding:3px 6px}
+  .bcct-badges__toolbar{padding-block:0 5px}
+  .bcct-badges__field,.bcct-badges button.bcct-badges__chosen,.bcct-badges__footer button{height:28px}
+  .bcct-badges__footer{padding-block:4px}
+  .bcct-badges__status{padding-block:3px}
+  .bcct-badges__empty{padding-block:8px}
+}
+/* 아주 낮은 패널에서는 뒤로 가기와 닫기 사이에 검색을 배치한다. */
+@container bcct-editor (max-height:190px){
+  .bcct-moderator-box__title{clip-path:inset(50%)}
+  .bcct-badges__toolbar{position:absolute;inset:3px 38px auto;padding:0;font-size:12px}
+  .bcct-badges__field{padding-inline:5px}
+  .bcct-badges__field svg{display:none}
+  .bcct-badges button.bcct-badges__chosen{gap:3px;padding-inline:5px}
 }
 .bcct-moderator-box__list{
   display:flex;
@@ -344,6 +754,37 @@
   font-size:12px;
   min-height:28px;
 }
+/* 작성자가 늘어나도 한 줄 높이 안에서 필터를 스크롤하고 메시지 공간은 남긴다. */
+.bcct-moderator-box[data-bcct-compact]:not([data-bcct-editing]) .bcct-moderator-box__header{
+  padding:3px 6px;
+  gap:4px;
+  font-size:14px;
+}
+[data-bcct-compact] .bcct-moderator-authors{
+  box-sizing:border-box;
+  max-height:35px;
+  padding:4px 8px;
+  gap:6px 4px;
+  overscroll-behavior:contain;
+  scrollbar-width:thin;
+}
+[data-bcct-compact] .bcct-moderator-author{
+  box-sizing:border-box;
+  height:26px;
+  padding-block:2px;
+}
+[data-bcct-compact] .bcct-moderator-summary{
+  padding:2px 6px;
+  gap:4px;
+  min-height:32px;
+  line-height:15px;
+  word-break:keep-all;
+}
+[data-bcct-compact] .bcct-moderator-pages:not([hidden]){
+  gap:3px;
+  white-space:nowrap;
+}
+[data-bcct-compact] .bcct-moderator-row{padding:6px 9px}
 .bcct-moderator-bottom[hidden],
 .bcct-moderator-row[hidden],
 .bcct-moderator-author__unread[hidden]{
@@ -373,6 +814,7 @@
   box-shadow:inset 3px 0 var(--bct-brand-text);
 }
 .bcct-moderator-box__close:focus-visible,
+.bcct-moderator-row__time:focus-visible,
 .bcct-moderator-author:focus-visible,
 .bcct-moderator-bottom:focus-visible{
   outline:2px solid var(--bct-focus-ring);
@@ -437,7 +879,23 @@
 }
 `;
 
+    const VOD_PAGE_SIZE = 200;
+    const VOD_EVENTS = ["timeupdate", "seeking", "seeked", "loadedmetadata", "emptied"];
+    const MIN_READABLE_HEIGHT = 24;
+
+    function vodTime(ms) {
+        const seconds = Math.floor(ms / 1000);
+        return [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+            .map((value) => String(value).padStart(2, "0"))
+            .join(":");
+    }
+
     namespace.createPanel = function createPanel({ onRead, onRequestSync }) {
+        let vod = null;
+        let vodPage = 0;
+        let vodPages = null;
+        let vodFull = false;
+        let vodRows = [];
         let moderatorMessages = [];
         let showChatTimestamp = false;
         let moderatorBox = null;
@@ -464,6 +922,7 @@
         let moderatorBoxHeight = DEFAULT_MODERATOR_BOX_HEIGHT;
         let moderatorAnchorDirty = false;
         let moderatorPanelOpen = false;
+        let closeBadgeSettings = null;
 
         function getModeratorBodyKey(message) {
             const bodyPartsKey = (Array.isArray(message.bodyParts) ? message.bodyParts : [])
@@ -502,7 +961,7 @@
                 Boolean(root.utils.normalizeChzzkImageUrl(badge?.src))
             );
             if (badges.length) {
-                for (const badge of badges.slice(0, 8)) {
+                for (const badge of badges.slice(0, MAX_AUTHOR_BADGES)) {
                     const icon = document.createElement("img");
                     icon.className = "bcct-moderator-row__badge";
                     icon.referrerPolicy = "no-referrer";
@@ -524,7 +983,27 @@
             text.className = "bcct-moderator-row__text";
             if (includeBody) renderBodyParts(text, message.text, message.bodyParts, "bcct-moderator-row__emoticon");
 
-            if (isChatTimestampEnabled() && CHAT_TIMESTAMP_VALUE_RE.test(message.timestamp || "")) {
+            if (vod) {
+                const time = document.createElement("button");
+                time.type = "button";
+                time.className = "bcct-moderator-row__time";
+                time.textContent = vodTime(message.position);
+                time.setAttribute("aria-label", time.textContent + " 장면으로 이동");
+                time.addEventListener("click", (event) => {
+                    const current = moderatorRenderedRows.get(message.id);
+                    if (
+                        !event.isTrusted ||
+                        !moderatorPanelOpen ||
+                        current?.row !== row ||
+                        row.hidden ||
+                        !moderatorList?.isConnected ||
+                        !moderatorList.contains(time)
+                    )
+                        return;
+                    vod?.seek(current.message);
+                });
+                row.appendChild(time);
+            } else if (isChatTimestampEnabled() && CHAT_TIMESTAMP_VALUE_RE.test(message.timestamp || "")) {
                 const timestamp = document.createElement("span");
                 timestamp.className = "bcct-moderator-row__time";
                 timestamp.textContent = message.timestamp;
@@ -575,6 +1054,8 @@
             if (!moderatorAuthors || !moderatorToggle) return;
             const renderKey = JSON.stringify([
                 moderatorAuthorFilter,
+                vodFull,
+                vodPage,
                 moderatorMessages.map((message) => [message.id, message.author, message.role, message.unread]),
             ]);
             if (moderatorActivityRenderKey === renderKey) return;
@@ -621,7 +1102,10 @@
                 if (button.title !== label) button.title = label;
             }
             const visibleUnread = entries.get(moderatorAuthorFilter).unread;
-            syncModeratorText(moderatorSummary, visibleUnread ? `미확인 채팅 ${visibleUnread}개` : "새 채팅 없음");
+            syncModeratorText(
+                moderatorSummary,
+                vodFull ? "보관 한도 도달" : visibleUnread ? `미확인 채팅 ${visibleUnread}개` : "새 채팅 없음"
+            );
             for (const { row, message } of moderatorRenderedRows.values()) {
                 const value = message.unread ? "1" : "0";
                 if (row.dataset.unread !== value) row.dataset.unread = value;
@@ -630,8 +1114,18 @@
         }
 
         function scheduleModeratorReadCheck() {
-            if (!moderatorPanelOpen || !moderatorList || moderatorReadFrame !== null) return;
+            if (!moderatorPanelOpen || closeBadgeSettings || !moderatorList || moderatorReadFrame !== null) return;
             moderatorReadFrame = requestAnimationFrame(markVisibleModeratorMessagesRead);
+        }
+
+        function syncModeratorLayout() {
+            if (!moderatorPanelOpen || !moderatorBox) return;
+            // 목록 자체의 높이는 작성자 수와 접힘 상태에 따라 바뀌므로 바깥쪽 한도로 판단한다.
+            const available = vod
+                ? moderatorPanelHost.clientHeight - 50
+                : window.innerHeight - (moderatorBox.hasAttribute("data-bcct-popup") ? 50 : 120);
+            moderatorBox.toggleAttribute("data-bcct-compact", Math.min(moderatorBoxHeight, available) < 264);
+            scheduleModeratorReadCheck();
         }
 
         function onModeratorAncestorScroll(event) {
@@ -644,22 +1138,31 @@
 
         function markVisibleModeratorMessagesRead() {
             moderatorReadFrame = null;
-            if (!moderatorPanelOpen || !moderatorList?.isConnected || document.visibilityState === "hidden") return;
+            if (
+                !moderatorPanelOpen ||
+                closeBadgeSettings ||
+                !moderatorList?.isConnected ||
+                document.visibilityState === "hidden"
+            )
+                return;
             syncModeratorBottomButton();
             const bounds = moderatorList.getBoundingClientRect();
             const top = Math.max(0, bounds.top);
             const bottom = Math.min(window.innerHeight, bounds.bottom);
             const left = Math.max(0, bounds.left);
             const right = Math.min(window.innerWidth, bounds.right);
-            if (bottom <= top || right <= left) return;
+            // 화면 가장자리에 걸려도 목록 원래 높이가 기준이다. 긴 행은 최소 40px을 보여야 한다.
+            if (bottom - top < MIN_READABLE_HEIGHT || right <= left) return;
+            const longRowThreshold = Math.max(40, bounds.height / 2);
             const readIds = [];
             for (const { row, message } of moderatorRenderedRows.values()) {
                 if (!message.unread || row.hidden) continue;
                 const rect = row.getBoundingClientRect();
                 if (rect.height <= 0 || rect.right <= left || rect.left >= right) continue;
                 const visibleHeight = Math.min(bottom, rect.bottom) - Math.max(top, rect.top);
-                // 긴 메시지는 목록 높이를 기준으로, 그 외에는 행의 절반 이상이 보여야 확인 처리한다.
-                if (visibleHeight < Math.min(rect.height, bottom - top) / 2) continue;
+                // 짧은 행도 위아래 여백만 걸친 상태로 읽히지 않게 한다.
+                const requiredHeight = Math.max(MIN_READABLE_HEIGHT, Math.min(rect.height / 2, longRowThreshold));
+                if (visibleHeight < requiredHeight) continue;
                 if (document.elementFromPoint) {
                     const visibleLeft = Math.max(left, rect.left);
                     const visibleRight = Math.min(right, rect.right);
@@ -713,8 +1216,85 @@
             else time?.remove();
         }
 
+        function updateVodPosition(event) {
+            if (!vod || !moderatorPanelOpen || !moderatorList?.isConnected) return;
+            if (event && !event.target.closest?.(".pzp-pc--vod")) return;
+            const video = vod.currentVideo();
+            if (event && video && event.target !== video) return;
+            if (!video || !Number.isFinite(video.currentTime) || !vodRows.length) {
+                moderatorUnreadDivider.remove();
+                return;
+            }
+            const position = Math.round(video.currentTime * 1000);
+            syncModeratorText(moderatorUnreadDivider, "현재 위치 " + vodTime(position));
+            const after = vodRows.find((message) => message.position > position);
+            const next = after ? moderatorRenderedRows.get(after.id)?.row : null;
+            if (
+                moderatorUnreadDivider.parentElement !== moderatorList ||
+                moderatorUnreadDivider.nextElementSibling !== next
+            ) {
+                moderatorList.insertBefore(moderatorUnreadDivider, next);
+                scheduleModeratorReadCheck();
+            }
+        }
+
+        function watchVodPosition(active) {
+            for (const type of VOD_EVENTS) {
+                if (active) document.addEventListener(type, updateVodPosition, true);
+                else document.removeEventListener(type, updateVodPosition, true);
+            }
+        }
+
+        function createVodPages() {
+            const pages = document.createElement("span");
+            pages.className = "bcct-moderator-pages";
+            function pageButton(label, direction) {
+                const button = document.createElement("button");
+                button.type = "button";
+                button.className = "bcct-moderator-bottom";
+                button.textContent = label;
+                button.addEventListener("click", () => {
+                    vodPage += direction;
+                    renderModeratorList();
+                    moderatorList.scrollTop = 0;
+                });
+                return button;
+            }
+            pages.append(pageButton("이전", -1), document.createElement("span"), pageButton("다음", 1));
+            return pages;
+        }
+
+        function selectVodPage(startReading, stickToBottom) {
+            const filtered = moderatorMessages.filter(matchesModeratorAuthorFilter);
+            const pages = Math.max(1, Math.ceil(filtered.length / VOD_PAGE_SIZE));
+            if (startReading) {
+                const position = vod.currentVideo()?.currentTime * 1000;
+                const index = filtered.findIndex((message) => message.position >= position);
+                vodPage = index < 0 ? pages - 1 : Math.floor(index / VOD_PAGE_SIZE);
+            } else if (stickToBottom && vodRows.length === VOD_PAGE_SIZE && vodRows.at(-1) === filtered.at(-2)) {
+                vodPage = pages - 1;
+            }
+            vodPage = Math.max(0, Math.min(vodPage, pages - 1));
+            vodPages.hidden = pages === 1;
+            moderatorBottomButton.title = pages > 1 ? "이 페이지 맨 아래로" : "맨 아래로";
+            moderatorBottomButton.setAttribute("aria-label", moderatorBottomButton.title);
+            vodPages.firstElementChild.disabled = vodPage === 0;
+            vodPages.lastElementChild.disabled = vodPage === pages - 1;
+            syncModeratorText(vodPages.children[1], `${vodPage + 1}/${pages}`);
+            vodRows = filtered.slice(vodPage * VOD_PAGE_SIZE, (vodPage + 1) * VOD_PAGE_SIZE);
+            return vodRows;
+        }
+
         function renderModeratorList({ startReading = false } = {}) {
             if (!moderatorList || !moderatorCount || !moderatorTriggerCount) return;
+            if (closeBadgeSettings || (vod && !moderatorPanelOpen)) {
+                const unread = moderatorMessages.filter((message) => message.unread).length;
+                syncModeratorText(moderatorTriggerCount, String(unread));
+                moderatorTriggerCount.dataset.empty = unread ? "0" : "1";
+                moderatorToggle.dataset.unread = unread ? "1" : "0";
+                syncModeratorPanelToggle();
+                return;
+            }
             const actors = getModeratorActors();
             const filterExpired = moderatorAuthorFilter && !actors.has(moderatorAuthorFilter);
             if (filterExpired) moderatorAuthorFilter = "";
@@ -726,7 +1306,9 @@
                 !hasModeratorTextSelection() &&
                 isModeratorListNearBottom(unreadStartRecordId === null ? 40 : 2);
             // 읽음 통지가 다시 렌더해도 이번에 읽기 시작한 경계는 같은 수집 기록에 둔다.
-            if (
+            if (vod) {
+                moderatorUnreadDivider.remove();
+            } else if (
                 moveToReadStart ||
                 (unreadStartRecordId !== null &&
                     !moderatorMessages.some(
@@ -741,7 +1323,8 @@
             }
             // 같은 네이티브 ID로 다시 만들어진 수집 기록도 별도 행이다. 외형 백필은
             // 같은 기록에서만 반영해 본문 선택을 보존하고, 교체된 기록은 새 DOM을 만든다.
-            const nextMessages = new Set(moderatorMessages.map((message) => message.recordId));
+            const displayed = vod ? selectVodPage(moveToReadStart, stickToBottom) : moderatorMessages;
+            const nextMessages = new Set(displayed.map((message) => message.recordId));
             for (const [id, entry] of moderatorRenderedRows) {
                 if (nextMessages.has(entry.message.recordId)) continue;
                 entry.row.remove();
@@ -756,7 +1339,7 @@
                 }
                 nextNode = node.nextElementSibling;
             }
-            for (const message of moderatorMessages) {
+            for (const message of displayed) {
                 const bodyKey = getModeratorBodyKey(message);
                 const key = getModeratorRenderKey(message, bodyKey);
                 let entry = moderatorRenderedRows.get(message.id);
@@ -781,13 +1364,16 @@
             if (!moderatorMessages.length && !empty) {
                 empty = document.createElement("div");
                 empty.className = "bcct-moderator-box__empty";
-                empty.textContent = "수집된 메시지 없음";
+                empty.textContent = vod ? "시청 중 채팅창에서 모은 메시지 없음" : "수집된 메시지 없음";
                 moderatorList.appendChild(empty);
             } else if (moderatorMessages.length) empty?.remove();
             renderModeratorActivity(actors);
-            if (moveToReadStart && unreadStartRecordId !== null) {
+            if (vod) updateVodPosition();
+            if (moveToReadStart && (unreadStartRecordId !== null || (vod && moderatorUnreadDivider.isConnected))) {
                 moderatorList.scrollTop +=
-                    moderatorUnreadDivider.getBoundingClientRect().top - moderatorList.getBoundingClientRect().top;
+                    moderatorUnreadDivider.getBoundingClientRect().top -
+                    moderatorList.getBoundingClientRect().top -
+                    (vod ? moderatorList.clientHeight / 2 : 0);
                 syncModeratorBottomButton();
             } else if (moveToReadStart || (changed && stickToBottom)) scrollModeratorListToBottom();
             scheduleModeratorReadCheck();
@@ -822,9 +1408,13 @@
 
         function setModeratorPanelOpen(open) {
             moderatorPanelOpen = open;
+            if (!open) closeBadgeSettings?.(false);
+            if (vod) watchVodPosition(open);
             syncModeratorPanelToggle();
-            if (open) renderModeratorList({ startReading: true });
-            else {
+            if (open) {
+                syncModeratorLayout();
+                renderModeratorList({ startReading: true });
+            } else {
                 unreadStartRecordId = null;
                 moderatorUnreadDivider?.remove();
                 if (moderatorReadFrame !== null) cancelAnimationFrame(moderatorReadFrame);
@@ -858,6 +1448,11 @@
         }
 
         function removeModeratorBox() {
+            closeBadgeSettings?.(false);
+            if (vod) watchVodPosition(false);
+            vod = null;
+            vodRows = [];
+            vodPages = null;
             if (!moderatorBox && !moderatorToggle) return;
             detachModeratorAnchor();
             if (moderatorReadFrame !== null) cancelAnimationFrame(moderatorReadFrame);
@@ -867,7 +1462,7 @@
             document.removeEventListener("scroll", onModeratorAncestorScroll, true);
             document.removeEventListener("visibilitychange", scheduleModeratorReadCheck);
             document.removeEventListener("cheese-spanner:keyword-settings-closed", scheduleModeratorReadCheck);
-            window.removeEventListener("resize", scheduleModeratorReadCheck);
+            window.removeEventListener("resize", syncModeratorLayout);
             document.removeEventListener("keydown", onModeratorDocumentKeydown, true);
             if (moderatorBox) {
                 moderatorBox.remove();
@@ -887,6 +1482,7 @@
 
         function onModeratorDocumentKeydown(event) {
             if (event.key === "Escape" && moderatorPanelOpen) {
+                if (closeBadgeSettings) return closeBadgeSettings();
                 setModeratorPanelOpen(false);
             }
         }
@@ -941,6 +1537,7 @@
         }
 
         function findChatPanelRoot(rootEl) {
+            if (vod) return rootEl.parentElement;
             const nativePanel = rootEl.closest("aside#aside-chatting");
             if (nativePanel) return nativePanel;
             let current = rootEl.parentElement || rootEl;
@@ -995,6 +1592,7 @@
 
         function findChatHeader(rootEl) {
             const panelRoot = findChatPanelRoot(rootEl);
+            if (vod) return panelRoot.querySelector(':scope > [class*="_header_"], :scope > header');
             const candidates = [
                 ...Array.from(
                     panelRoot.querySelectorAll(
@@ -1029,6 +1627,7 @@
         }
 
         function findMenuButton(header, rootEl) {
+            if (vod) return header?.querySelector('button[class*="_menu_button_"]');
             const buttons = Array.from(header?.querySelectorAll?.("button") || []).filter(
                 (button) =>
                     !rootEl.contains(button) &&
@@ -1162,6 +1761,11 @@
 
             const popup = isChatPopup();
             if (moderatorToggle.hasAttribute("data-bcct-popup") !== popup) return false;
+            if (vod && moderatorMenuButton)
+                return (
+                    moderatorHeader.contains(moderatorMenuButton) &&
+                    moderatorToggle.nextElementSibling === moderatorMenuButton
+                );
             if (popup || !moderatorMenuButton) {
                 return (
                     moderatorToggle.parentElement === moderatorHeader &&
@@ -1177,13 +1781,13 @@
             );
         }
 
-        function ensureModeratorBox(rootEl) {
+        function ensureModeratorBox(rootEl, collection = null) {
             if (!(rootEl instanceof Element)) {
                 removeModeratorBox();
                 return;
             }
 
-            const keepPanel = isModeratorBoxMountedForRoot(rootEl);
+            const keepPanel = collection === vod && isModeratorBoxMountedForRoot(rootEl);
             if (
                 keepPanel &&
                 isModeratorTriggerMounted() &&
@@ -1194,15 +1798,20 @@
             }
             if (keepPanel) detachModeratorAnchor();
             else removeModeratorBox();
+            vod = collection;
 
             const host = keepPanel ? moderatorPanelHost : findChatPanelRoot(rootEl);
+            const header = findChatHeader(rootEl);
+            if (!header) {
+                removeModeratorBox();
+                return;
+            }
             if (!keepPanel) {
                 // 네이티브 패널의 복제본에는 리스너가 없는 이전 확장 UI가 남을 수 있다.
                 removeModeratorTrigger(host.querySelector(`[${MODERATOR_TRIGGER_ATTR}]`));
                 host.querySelector(`:scope > [${MODERATOR_BOX_ATTR}]`)?.remove();
                 host.setAttribute(MODERATOR_PANEL_HOST_ATTR, "1");
             }
-            const header = findChatHeader(rootEl);
             const menuButton = findMenuButton(header, rootEl);
             moderatorMenuButtonConfirmed = Boolean(menuButton && isMenuButton(menuButton));
 
@@ -1230,7 +1839,11 @@
 
             const popup = isChatPopup();
             if (popup) moderatorToggle.setAttribute("data-bcct-popup", "1");
-            const actionGroup = popup ? null : ensureModeratorActionGroup(menuButton, header);
+            const actionGroup = popup
+                ? null
+                : vod
+                  ? menuButton?.parentElement
+                  : ensureModeratorActionGroup(menuButton, header);
             if (actionGroup && moderatorToggle.nextElementSibling !== menuButton) {
                 actionGroup.insertBefore(moderatorToggle, menuButton);
             } else if (!moderatorToggle.isConnected) {
@@ -1248,6 +1861,7 @@
 
             const box = document.createElement("section");
             box.className = "bcct-moderator-box";
+            if (vod) box.setAttribute("data-bcct-vod", "1");
             if (popup) box.setAttribute("data-bcct-popup", "1");
             box.setAttribute(MODERATOR_BOX_ATTR, "1");
             box.setAttribute("aria-label", MODERATOR_TITLE);
@@ -1274,7 +1888,46 @@
             close.innerHTML = CheeseSpanner.utils.panelCloseIcon;
             close.addEventListener("click", () => setModeratorPanelOpen(false));
 
-            headerRow.append(titleWrap, close);
+            headerRow.append(titleWrap);
+            if (namespace.badgeSettings) {
+                const settingsTitle = "수집 배지 설정";
+                const gear = document.createElement("button");
+                gear.type = "button";
+                gear.className = "bcct-moderator-box__settings";
+                gear.title = settingsTitle;
+                gear.setAttribute("aria-label", gear.title);
+                gear.setAttribute("aria-expanded", "false");
+                gear.innerHTML =
+                    '<svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true"><path d="M9.8 2h4.4l.6 2.6 1.8 1 2.5-.8 2.2 3.8-2 1.9v3l2 1.9-2.2 3.8-2.5-.8-1.8 1-.6 2.6H9.8l-.6-2.6-1.8-1-2.5.8-2.2-3.8 2-1.9v-3l-2-1.9 2.2-3.8 2.5.8 1.8-1Z"/><circle cx="12" cy="12" r="3.4"/></svg>';
+                gear.addEventListener("click", (event) => {
+                    if (!event.isTrusted || moderatorBox !== box || !moderatorPanelOpen) return;
+                    if (closeBadgeSettings) return closeBadgeSettings();
+                    if (vod) watchVodPosition(false);
+                    box.setAttribute("data-bcct-editing", "1");
+                    gear.setAttribute("aria-expanded", "true");
+                    title.textContent = settingsTitle;
+                    title.title = "라이브와 다시보기에서 선택한 배지 중 하나라도 있는 작성자의 채팅 수집";
+                    gear.title = "모아보기로 돌아가기";
+                    gear.setAttribute("aria-label", gear.title);
+                    const dispose = namespace.badgeSettings.open(box, () => closeBadgeSettings?.());
+                    closeBadgeSettings = (resume = true) => {
+                        closeBadgeSettings = null;
+                        dispose();
+                        box.removeAttribute("data-bcct-editing");
+                        gear.setAttribute("aria-expanded", "false");
+                        gear.title = settingsTitle;
+                        gear.setAttribute("aria-label", gear.title);
+                        title.textContent = MODERATOR_TITLE;
+                        title.removeAttribute("title");
+                        if (!resume) return;
+                        if (vod) watchVodPosition(true);
+                        renderModeratorList({ startReading: true });
+                        gear.focus({ preventScroll: true });
+                    };
+                });
+                headerRow.append(gear);
+            }
+            headerRow.append(close);
 
             const list = document.createElement("div");
             list.className = "bcct-moderator-box__list";
@@ -1285,6 +1938,7 @@
             moderatorUnreadDivider.setAttribute("role", "separator");
             moderatorUnreadDivider.textContent = "새 메시지";
             moderatorUnreadDivider.setAttribute("aria-label", moderatorUnreadDivider.textContent);
+            if (vod) moderatorUnreadDivider.setAttribute("aria-label", "현재 재생 위치");
 
             const authors = document.createElement("div");
             authors.className = "bcct-moderator-authors";
@@ -1314,6 +1968,11 @@
             bottomButton.hidden = true;
             bottomButton.addEventListener("click", scrollModeratorListToBottom);
             summaryRow.append(summary, bottomButton);
+            if (vod) {
+                vodPages = createVodPages();
+                summaryRow.insertBefore(vodPages, bottomButton);
+                if (moderatorPanelOpen) watchVodPosition(true);
+            }
 
             box.append(headerRow, authors, summaryRow, list);
             host.appendChild(box);
@@ -1329,16 +1988,18 @@
             document.addEventListener("visibilitychange", scheduleModeratorReadCheck);
             document.addEventListener("cheese-spanner:keyword-settings-closed", scheduleModeratorReadCheck);
             document.addEventListener("scroll", onModeratorAncestorScroll, { capture: true, passive: true });
-            window.addEventListener("resize", scheduleModeratorReadCheck);
+            window.addEventListener("resize", syncModeratorLayout);
             if (typeof ResizeObserver === "function") {
-                moderatorResizeObserver = new ResizeObserver(scheduleModeratorReadCheck);
+                moderatorResizeObserver = new ResizeObserver(syncModeratorLayout);
                 moderatorResizeObserver.observe(list);
+                if (vod) moderatorResizeObserver.observe(host);
             }
             renderModeratorList({ startReading: moderatorPanelOpen });
         }
 
-        function render(messages) {
+        function render(messages, full = false) {
             moderatorMessages = messages;
+            vodFull = full;
             renderModeratorList();
         }
 
@@ -1348,6 +2009,7 @@
             if (moderatorBoxHeight === DEFAULT_MODERATOR_BOX_HEIGHT)
                 moderatorBox.style.removeProperty("--bcct-box-height");
             else moderatorBox.style.setProperty("--bcct-box-height", `${moderatorBoxHeight}px`);
+            syncModeratorLayout();
         }
 
         function configure({ showTimestamp, boxHeight }) {
@@ -1361,6 +2023,8 @@
         }
 
         function reset() {
+            moderatorPanelOpen = false;
+            vodPage = 0;
             moderatorAuthorFilter = "";
             render([]);
         }

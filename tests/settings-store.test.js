@@ -304,7 +304,7 @@ test("expected values compare inside the lock and reject a stale caller with the
     assert.deepEqual(again.current, { [catalog.CHAT_MULTIVIEW_KEY]: { value: { version: 1, channels: [] } } });
 });
 
-test("chat menu writes permit only the two chat options and retain strict value and sender validation", async () => {
+test("chat menu writes permit only catalog options and retain strict value and sender validation", async () => {
     const h = harness();
     assert.deepEqual(catalog.CONTENT_SYNC_OPTION_KEYS, [
         "skipSeconds",
@@ -316,6 +316,7 @@ test("chat menu writes permit only the two chat options and retain strict value 
         "chatKeywordFilterApplyMode",
         "chatKeywordFilterMatchMode",
         "chatKeywordFilterExactWords",
+        "chatToolsCollectionBadges",
     ]);
     assert.deepEqual(await h.send(storeMessage("sync", { videoBrightnessLevel: 145 }), contentSender), { ok: true });
     assert.equal(h.sync.videoBrightnessLevel, 145);
@@ -372,6 +373,8 @@ test("chat conditions validate, participate in CAS, and round-trip through setti
         chatKeywordFilterApplyMode: "individual",
         chatKeywordFilterMatchMode: "exact",
         chatKeywordFilterExactWords: "ABC",
+        chatToolsCollectionBadges:
+            "manager,official,sub1-12,cheat36,award-2026chzzkcup_1,img.icon.이벤트_배지.png,auto-awards",
     };
     const absent = Object.fromEntries(Object.keys(values).map((key) => [key, { absent: true }]));
     assert.deepEqual(await h.send(storeMessage("sync", values, absent), contentSender), { ok: true });
@@ -387,6 +390,22 @@ test("chat conditions validate, participate in CAS, and round-trip through setti
         { chatKeywordFilterExactWords: " 가 " },
         { chatKeywordFilterExactWords: "가".repeat(101) },
         { chatKeywordFilterExactWords: ["ABC"] },
+        { chatToolsCollectionBadges: ["manager"] },
+        { chatToolsCollectionBadges: "partner,partner" },
+        { chatToolsCollectionBadges: "sub1-121" },
+        { chatToolsCollectionBadges: "cheat35" },
+        { chatToolsCollectionBadges: "auto-unknown" },
+        { chatToolsCollectionBadges: "img.badge.evil/dir.png" },
+        { chatToolsCollectionBadges: "img.icon.special.png?private" },
+        {
+            chatToolsCollectionBadges: Array.from(
+                { length: 60 },
+                (_, i) => "img.badge." + "가".repeat(50) + i + ".png"
+            ).join(","),
+        },
+        { chatToolsCollectionBadges: "award-https://example.com" },
+        { chatToolsCollectionBadges: "award-" + "a".repeat(81) },
+        { chatToolsCollectionBadges: Array.from({ length: 401 }, (_, i) => "award-" + i).join(",") },
     ])
         assert.equal((await h.send(storeMessage("sync", invalid), contentSender)).error, "invalid-value");
     const exported = await h.send({ type: BACKUP, version: 1, action: "export" }, optionsSender);

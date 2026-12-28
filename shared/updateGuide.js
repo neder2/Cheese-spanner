@@ -134,6 +134,13 @@
                 "볼륨 최대치 조절(기본 꺼짐 · 설정 → 소리 → 볼륨), 시청 기록 삭제 오류 수정, 월간 방송 시간 집계 개선",
             cards: Object.freeze([]),
         }),
+        "1.5.6": Object.freeze({
+            version: "1.5.6",
+            title: "업데이트 안내",
+            summary:
+                "설정 → 채팅에서 라이브·다시보기 모아보기 켜기, 톱니바퀴에서 수집 배지 선택, 다시보기 공유 메뉴에 ‘현재 시간 링크 복사’ 추가, 입장 시 자동 넓은 화면, 상단 리소스 모니터, 자동 탭 열기 시 방송 창으로 전환",
+            cards: Object.freeze([]),
+        }),
     });
     globalThis.CheeseSpannerUpdateGuide = Object.freeze({
         MESSAGE_TYPE: "cheese-spanner:update-guide",

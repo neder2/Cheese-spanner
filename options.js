@@ -222,7 +222,10 @@ function countChangedOptions(options) {
 function applyDependencies(options) {
     const disabledControls = new Set();
     for (const { group, keys, controls } of dependencyGroups) {
-        const disabled = keys.some((key) => !options[key]);
+        const disabled =
+            group.dataset.dependencyMode === "any"
+                ? !keys.some((key) => options[key])
+                : keys.some((key) => !options[key]);
         if (disabled) for (const control of controls) disabledControls.add(control);
         if (group.getAttribute("aria-disabled") === String(disabled)) continue;
         group.classList.toggle("is-disabled", disabled);

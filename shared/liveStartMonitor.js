@@ -138,23 +138,21 @@
         }
     }
 
-    function openChannel(channelId, active, isCurrent = () => true) {
+    function openChannel(channelId, isCurrent = () => true) {
         const pending = tabQueue.then(async () => {
             if (!isCurrent()) return;
             const tabs = await chrome.tabs.query({ url: "https://chzzk.naver.com/*" });
             if (!isCurrent()) return;
             const existing = tabs.find((tab) => liveChannel(tab.pendingUrl || tab.url) === channelId);
-            if (existing) {
-                if (active) {
-                    await chrome.tabs.update(existing.id, { active: true });
-                    await chrome.windows.update(existing.windowId, { focused: true });
-                } else if (existing.discarded) {
-                    // A discarded waiting tab shows nothing until it loads again; load it instead of a duplicate.
-                    await chrome.tabs.reload(existing.id);
-                }
-                return;
-            }
-            await chrome.tabs.create({ url: `https://chzzk.naver.com/live/${channelId}`, active });
+            // Activating a discarded waiting tab also restores it without a separate reload.
+            const tab = existing
+                ? await chrome.tabs.update(existing.id, { active: true })
+                : await chrome.tabs.create({ url: `https://chzzk.naver.com/live/${channelId}`, active: true });
+            if (!tab || !isCurrent()) return;
+            const { state } = await chrome.windows.get(tab.windowId);
+            if (!isCurrent()) return;
+            const focus = state === "minimized" ? { state: "normal", focused: true } : { focused: true };
+            await chrome.windows.update(tab.windowId, focus);
         });
         tabQueue = pending.catch(() => {});
         return pending;
@@ -261,7 +259,7 @@
                                 }
                             );
                         } else {
-                            await openChannel(channel.channelId, false, canAct);
+                            await openChannel(channel.channelId, canAct);
                         }
                     } catch (_) {
                         failed = true;
@@ -634,7 +632,7 @@
                 ? id.slice(NOTIFICATION_PREFIX.length).match(/^([a-f0-9]{32}):\d{1,16}$/)?.[1]
                 : "";
             if (!channelId) return;
-            void openChannel(channelId, true)
+            void openChannel(channelId)
                 .then(() => chrome.notifications.clear(id))
                 .catch((error) => {
                     console.warn("[Cheese Spanner] 알림 방송 열기 실패", error);

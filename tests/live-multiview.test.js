@@ -210,7 +210,7 @@ function setup(
         },
     });
     class Hls {
-        static Events = { MANIFEST_PARSED: "parsed", LEVEL_UPDATED: "level", ERROR: "error" };
+        static Events = { MANIFEST_PARSED: "parsed", LEVEL_UPDATED: "level", ERROR: "error", FRAG_LOADED: "fragment" };
         static isSupported() {
             return true;
         }
@@ -349,6 +349,29 @@ test("multiview no longer publishes the removed low latency preference bridge", 
     assert.equal(replacement.hasAttribute("data-bcmv-main-delay"), false);
     h.configure(false);
     assert.equal(video.hasAttribute("data-bcmv-main-delay"), false);
+});
+
+test("resource monitor observes auxiliary HLS bytes only while the player and session own them", async (t) => {
+    const h = setup(t);
+    await h.start();
+    await h.add(B);
+    const hls = h.instances[0];
+    h.evalFile("features/resourceMonitor/model.js");
+    const monitor = h.w.CheeseSpanner.resourceMonitorModel.create(() => 0);
+    const emit = () => hls.events.fragment("fragment", { payload: new ArrayBuffer(483) });
+    emit();
+    assert.equal(monitor.read().fragments.length, 0);
+    monitor.resume();
+    h.w.CheeseSpanner.resourceMetrics = monitor.hooks;
+    const requests = h.requests.length;
+    emit();
+    assert.equal(monitor.read().fragments[0].name, "보조 1");
+    assert.equal(monitor.read().fragments[0].bytes, 483);
+    assert.equal(h.requests.length, requests);
+    h.configure(false);
+    emit();
+    assert.equal(monitor.read().fragments[0].bytes, 483);
+    delete h.w.CheeseSpanner.resourceMetrics;
 });
 
 test("multiview launcher inherits native fade timing as player controls toggle", (t) => {
@@ -2121,6 +2144,86 @@ test("video surface starts moving after a small motion and suppresses the releas
     assert.equal(d.querySelector(".bcmv-drop-preview"), null);
 });
 
+test("side-by-side live players keep the full replay split height as the divider moves", async (t) => {
+    const h = setup(t);
+    await h.start();
+    await h.add(B);
+    const f = freeWindowControls(h, { width: 960, height: 540, viewportWidth: 960, viewportHeight: 540 });
+    const root = () => f.d.querySelector('.bcmv-separator[data-path="r"]');
+    const drag = (x, y, toX, toY) => {
+        f.pointer(root(), "pointerdown", x, y);
+        f.pointer(h.w, "pointermove", toX, toY);
+        f.pointer(h.w, "pointerup", toX, toY);
+    };
+    const pixels = (id) => f.rect(id).map((value, i) => Math.round(value * (i % 2 ? 540 : 960)));
+    const check = (split) => {
+        assert.deepEqual(pixels(A), [0, 0, split, 540]);
+        assert.deepEqual(pixels(B), [split, 0, 960 - split, 540]);
+        assert.equal(f.host.style.getPropertyValue("--bcmv-main-top"), "0%");
+        assert.equal(f.host.style.getPropertyValue("--bcmv-main-height"), "1");
+        assert.equal(h.w.getComputedStyle(f.video(B)).objectFit, "contain");
+    };
+    const videos = [f.video(A), f.video(B)];
+    assert.equal(h.w.getComputedStyle(root()).height, "12px");
+    drag(320, 360, 320, 540);
+    assert.equal(h.w.getComputedStyle(root()).width, "12px");
+    assert.equal(h.w.getComputedStyle(f.d.querySelector('.bcmv-separator[data-path="bottom"]')).height, "8px");
+    check(640);
+    drag(640, 270, 480, 270);
+    check(480);
+    drag(485, 270, 725, 270);
+    check(720);
+    assert.equal(f.saved().dockTree.ratio, 0.75);
+    f.toggle();
+    assert.deepEqual(pixels(B), [720, 203, 240, 135]);
+    f.toggle();
+    check(720);
+    Object.defineProperties(videos[1], { videoWidth: { value: 720 }, videoHeight: { value: 1280 } });
+    videos[1].dispatchEvent(new h.w.Event("resize"));
+    check(720);
+    assert.deepEqual([f.video(A), f.video(B)], videos);
+    const key = (key) =>
+        root().dispatchEvent(new h.w.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+    assert.equal(key("ArrowDown"), true);
+    check(720);
+    assert.equal(key("ArrowLeft"), false);
+    check(672);
+    assert.equal(key("Home"), false);
+    check(480);
+    key("ArrowRight");
+    check(528);
+    root().dispatchEvent(new h.w.MouseEvent("dblclick", { bubbles: true }));
+    check(480);
+    assert.equal(f.saved().dockTree.ratio, 0.5);
+});
+
+test("a live drop uses the full split cell for both edge detection and the preview", async (t) => {
+    const h = setup(t, {
+        savedSession: {
+            version: 1,
+            layoutVersion: 3,
+            active: true,
+            channels: [A, B].map((id) => ({ id })),
+            dockTree: { axis: "columns", ratio: 0.5, a: A, b: B },
+        },
+    });
+    await tick();
+    const f = freeWindowControls(h, { width: 960, height: 540 });
+    const initial = f.saved();
+    f.pointer(f.video(B), "pointerdown", 720, 270);
+    f.pointer(h.w, "pointermove", 470, 100);
+    const guide = f.d.querySelector(".bcmv-drop-preview");
+    assert.match(guide.textContent, /오른쪽에 배치/);
+    assert.deepEqual(
+        [guide.style.left, guide.style.top, guide.style.width, guide.style.height],
+        ["50%", "0%", "50%", "100%"]
+    );
+    assert.deepEqual(f.saved(), initial);
+    f.pointer(h.w, "pointerup", 470, 100);
+    assert.deepEqual(f.rect(B), [0.5, 0, 0.5, 1]);
+    assert.deepEqual(f.saved().dockTree, initial.dockTree);
+});
+
 test("shared divider snaps magnetically, releases with distance, and cancels without saving", async (t) => {
     const h = setup(t);
     await h.start();
@@ -2143,21 +2246,30 @@ test("shared divider snaps magnetically, releases with distance, and cancels wit
     assert.equal(main.style.width, "50%");
     assert.equal(sub.style.left, "50%", "adjacent panes share the resized boundary");
     assert.equal(d.querySelector(".bcmv-snap-guide").hidden, false);
+    const guide = d.querySelector(".bcmv-snap-guide");
+    assert.deepEqual([guide.style.top, guide.style.height], [handle.style.top, handle.style.height]);
+    assert.equal(h.w.getComputedStyle(guide).width, "2px");
+    assert.equal(d.querySelector("[data-bcmv-host]").hasAttribute("data-bcmv-motion"), false);
     event(h.w, "pointermove", 462);
     assert.equal(main.style.width, "50%", "small movements stay attached");
+    assert.equal(handle.hasAttribute("data-dragging"), true);
     event(h.w, "pointermove", 475);
     assert.ok(parseFloat(main.style.width) > 52);
     assert.equal(d.querySelector(".bcmv-snap-guide").hidden, true);
     event(h.w, "pointercancel", 475);
+    assert.equal(handle.hasAttribute("data-dragging"), false);
+    assert.equal(d.querySelector("[data-bcmv-host]").hasAttribute("data-bcmv-motion"), true);
     assert.equal(saved(), original);
     assert.equal(d.querySelector(".bcmv-snap-guide"), null);
     event(handle, "pointerdown", 600);
     event(h.w, "pointermove", 454);
     event(h.w, "pointerup", 454);
+    assert.equal(handle.hasAttribute("data-dragging"), false);
     assert.equal(JSON.parse(saved()).dockTree.a.ratio, 0.5);
     event(handle, "pointerdown", 450);
     event(h.w, "pointermove", 590);
     handle.dispatchEvent(new h.w.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    assert.equal(handle.hasAttribute("data-dragging"), false);
     assert.equal(main.style.width, "50%");
     assert.equal(JSON.parse(saved()).dockTree.a.ratio, 0.5);
     assert.equal(d.querySelector(".bcmv-snap-guide"), null);
@@ -2438,9 +2550,11 @@ test("equal alignment button fixes uneven secondary videos while preserving play
     assert.equal(panel.hidden, false, "keep the chat popup open after alignment");
     const cells = Array.from(d.querySelectorAll('.bcmv-cell:not([data-main="1"])'));
     for (const cell of cells) {
-        assert.ok(Math.abs(parseFloat(cell.style.width) - 25) < 1e-8);
+        assert.ok(Math.abs(parseFloat(cell.style.width) - 100 / 3) < 1e-8);
         assert.ok(Math.abs(parseFloat(cell.style.height) - 25) < 1e-8);
-        assert.ok(Math.abs(parseFloat(cell.style.left) - 70.83333333333333) < 1e-8);
+        assert.ok(Math.abs(parseFloat(cell.style.left) - 200 / 3) < 1e-8);
+        assert.equal(cell.style.getPropertyValue("--bcmv-video-position"), "50% 50%");
+        assert.equal(h.w.getComputedStyle(cell.querySelector("video")).objectFit, "contain");
     }
     assert.equal(host.style.cssText, nativeStyle);
     assert.deepEqual(Array.from(d.querySelectorAll("video")), videos);
@@ -2744,7 +2858,7 @@ test("diagonal corner resize keeps the visible video aspect and persists its ind
     pointer(h.w, "pointermove", 540, 202.5);
     assert.ok(parseFloat(cell.style.width) > initial);
     const aspect = (parseFloat(cell.style.width) * 900) / (parseFloat(cell.style.height) * 506.25);
-    assert.ok(Math.abs(aspect - 16 / 9) < 1e-8, "the box fits the video instead of cropping or letterboxing it");
+    assert.ok(Math.abs(aspect - 16 / 9) < 1e-8, "a diagonal drag scales the two split axes together");
     pointer(h.w, "pointerup", 540, 202.5);
     const saved = JSON.parse(h.w.sessionStorage.getItem("betterChzzkMultiviewSession"));
     assert.equal(saved.customLayout, true);
@@ -2790,6 +2904,7 @@ test("Alt dragging positions main and secondary videos within their unchanged bo
     pointer(video, "pointerdown", 750, 150);
     pointer(h.w, "pointermove", 750, -300);
     assert.equal(cell.style.top, "0%");
+    assert.equal(cell.style.getPropertyValue("--bcmv-video-position"), "50% 0%");
     assert.ok(d.querySelector(".bcmv-position-guide"));
     assert.equal(d.querySelector(".bcmv-drop-preview"), null);
     assert.deepEqual(saved(), initial, "preview must not save an unfinished position");
@@ -2806,7 +2921,9 @@ test("Alt dragging positions main and secondary videos within their unchanged bo
     main.dispatchEvent(new h.w.MouseEvent("click", { bubbles: true, detail: 1 }));
     assert.equal(nativeClicks, 0, "releasing a position drag must not pause the native player");
     assert.deepEqual(saved().channels[0].position, [0.5, 1]);
-    assert.ok(Math.abs(parseFloat(host.style.getPropertyValue("--bcmv-main-top")) - 29.16666666666667) < 1e-8);
+    assert.equal(host.style.getPropertyValue("--bcmv-main-top"), "0%");
+    assert.equal(host.style.getPropertyValue("--bcmv-video-position"), "50% 100%");
+    assert.equal(h.w.getComputedStyle(main).objectFit, "contain");
     const restored = setup(t, { savedSession: saved() });
     await tick();
     const restoredHost = restored.w.document.querySelector("[data-bcmv-host]");
@@ -2817,10 +2934,16 @@ test("Alt dragging positions main and secondary videos within their unchanged bo
         host.style.getPropertyValue("--bcmv-main-top")
     );
     assert.equal(restored.w.document.querySelector(`[data-bcmv-channel="${B}"]`).style.top, "0%");
+    assert.equal(restoredHost.style.getPropertyValue("--bcmv-video-position"), "50% 100%");
+    assert.equal(
+        restored.w.document.querySelector(`[data-bcmv-channel="${B}"]`).style.getPropertyValue("--bcmv-video-position"),
+        "50% 0%"
+    );
     // Reflow keeps relative alignment when the available margin changes.
     host.getBoundingClientRect = () => ({ left: 0, top: 0, width: 600, height: 900 });
     video.dispatchEvent(new h.w.Event("resize"));
     assert.equal(cell.style.top, "0%");
+    assert.equal(cell.style.getPropertyValue("--bcmv-video-position"), "50% 0%");
     assert.deepEqual(saved().channels[1].position, [0.5, 0]);
     h.navigate(B);
     await tick();
@@ -2841,6 +2964,8 @@ test("inner video positioning clamps and snaps horizontally, cancels on lifecycl
     video.dispatchEvent(new h.w.Event("resize"));
     const initialLeft = cell.style.left,
         initialSize = [cell.style.width, cell.style.height];
+    const alignment = () => cell.style.getPropertyValue("--bcmv-video-position");
+    assert.equal(alignment(), "50% 50%");
     const saved = () => JSON.parse(h.w.sessionStorage.getItem("betterChzzkMultiviewSession"));
     const pointer = (target, type, x) =>
         target.dispatchEvent(
@@ -2857,20 +2982,24 @@ test("inner video positioning clamps and snaps horizontally, cancels on lifecycl
         const initial = saved();
         pointer(video, "pointerdown", 750);
         pointer(h.w, "pointermove", 2000);
-        assert.notEqual(cell.style.left, initialLeft);
+        assert.equal(cell.style.left, initialLeft);
+        assert.equal(alignment(), "100% 50%");
         if (cancel === "Escape")
             h.w.dispatchEvent(new h.w.KeyboardEvent("keydown", { key: "Escape", cancelable: true }));
         else if (cancel === "blur") h.w.dispatchEvent(new h.w.Event("blur"));
         else pointer(h.w, cancel, 2000);
         assert.equal(cell.style.left, initialLeft);
+        assert.equal(alignment(), "50% 50%");
         assert.deepEqual(saved(), initial);
         assert.equal(d.querySelector(".bcmv-position-guide"), null);
     }
     pointer(video, "pointerdown", 750);
     pointer(h.w, "pointermove", 950);
     pointer(h.w, "pointermove", 756);
-    assert.equal(cell.style.left, initialLeft, "the center attracts a nearby position");
+    assert.equal(cell.style.left, initialLeft);
+    assert.equal(alignment(), "50% 50%", "the center attracts a nearby position");
     pointer(h.w, "pointerup", 2000);
+    assert.equal(alignment(), "100% 50%");
     assert.deepEqual(saved().channels[1].position, [1, 0.5]);
     assert.deepEqual([cell.style.width, cell.style.height], initialSize);
     h.click("controls");
@@ -2878,6 +3007,7 @@ test("inner video positioning clamps and snaps horizontally, cancels on lifecycl
     assert.equal(d.querySelector('.bcmv-panel input[type="range"]'), null);
     h.click("reset-layout");
     assert.equal(cell.style.left, initialLeft);
+    assert.equal(alignment(), "50% 50%");
     assert.deepEqual(saved().channels[1].position, [0.5, 0.5]);
     assert.equal(video.volume, volume, "restoring layout cannot change volume");
     h.click("close-panel");
@@ -2887,6 +3017,7 @@ test("inner video positioning clamps and snaps horizontally, cancels on lifecycl
     pointer(h.w, "pointerup", 2000);
     assert.deepEqual(saved().channels[1].position, [0.5, 0.5]);
     assert.equal(d.querySelector("[data-bcmv-positioning]"), null);
+    assert.equal(host.style.getPropertyValue("--bcmv-video-position"), "");
     assert.equal(d.querySelector(".bcmv-position-guide"), null);
 });
 
@@ -3004,6 +3135,121 @@ function freeWindowControls(
     return { d, host, bounds, cell, video, pointer, rect, saved, toggle };
 }
 
+test("the focused split cell follows the replay arrow direction without changing the live route", async (t) => {
+    const h = setup(t);
+    await h.start();
+    await h.add(B);
+    await h.add(C);
+    const f = freeWindowControls(h);
+    const first = f.rect(B);
+    const second = f.rect(C);
+    const videos = [f.video(A), f.video(B), f.video(C)];
+    const route = h.w.location.href;
+    const key = (key, extra = {}) =>
+        f.cell(B).dispatchEvent(new h.w.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...extra }));
+    f.cell(B).focus();
+    assert.equal(key("ArrowDown", { altKey: true }), true);
+    assert.deepEqual(f.rect(B), first);
+    assert.equal(key("ArrowDown"), false);
+    assert.deepEqual([f.rect(B), f.rect(C)], [second, first]);
+    assert.equal(key("ArrowUp"), false);
+    assert.deepEqual(f.rect(B), first);
+    assert.equal(key("ArrowLeft"), false);
+    assert.ok(f.rect(A)[0] > f.rect(B)[0]);
+    assert.equal(f.d.activeElement, f.cell(B));
+    assert.equal(h.w.location.href, route);
+    assert.deepEqual([f.video(A), f.video(B), f.video(C)], videos);
+});
+
+test("removing the last live secondary discards its split before another stream is added", async (t) => {
+    const h = setup(t);
+    await h.start();
+    await h.add(B);
+    const f = freeWindowControls(h);
+    const before = [f.rect(A), f.rect(B)];
+    const main = f.video(A);
+    f.pointer(f.d.querySelector('.bcmv-separator[data-path="ra"]'), "pointerdown", 600, 100);
+    f.pointer(h.w, "pointerup", 450, 100);
+    assert.equal(f.saved().customLayout, true);
+    h.click("remove", B);
+    assert.equal(f.saved().customLayout, false);
+    assert.equal(f.saved().dockTree, A);
+    await h.add(C);
+    assert.deepEqual([f.rect(A), f.rect(C)], before);
+    assert.equal(f.video(A), main);
+    const old = setup(t, {
+        savedSession: { ...f.saved(), channels: [{ id: A }], dockTree: A, customLayout: true },
+    });
+    await tick();
+    await old.add(B);
+    assert.equal(JSON.parse(old.w.sessionStorage.getItem("betterChzzkMultiviewSession")).dockTree.a.a, A);
+});
+
+test("an unexpected live popover close restores split controls without losing saved windows or playback", async (t) => {
+    const h = setup(t);
+    await h.start();
+    await h.add(B);
+    const f = freeWindowControls(h);
+    const split = [f.rect(A), f.rect(B)];
+    const videos = [f.video(A), f.video(B)];
+    f.toggle();
+    f.pointer(f.video(B), "pointerdown", 750, 90);
+    f.pointer(h.w, "pointermove", 550, 200);
+    f.pointer(h.w, "pointerup", 550, 200);
+    const moved = f.saved().freeWindows;
+    const movedRect = f.rect(B);
+    assert.notDeepEqual(movedRect, split[1]);
+    const requests = h.requests.length;
+    const closed = () => {
+        const event = new h.w.Event("toggle");
+        Object.defineProperty(event, "newState", { value: "closed" });
+        f.host.dispatchEvent(event);
+    };
+    const matches = f.host.matches.bind(f.host);
+    f.host.matches = (selector) => (selector === ":popover-open" ? h.popovers.has(f.host) : matches(selector));
+    closed();
+    assert.equal(f.saved().freeLayoutEnabled, true, "a delayed close cannot hide a reopened layer");
+    f.pointer(f.video(B), "pointerdown", 550, 200);
+    f.pointer(h.w, "pointermove", 200, 350);
+    f.host.hidePopover();
+    closed();
+    f.pointer(h.w, "pointerup", 200, 350);
+    assert.equal(f.host.hasAttribute("popover"), false);
+    assert.equal(f.host.hasAttribute("data-bcmv-viewport"), false);
+    assert.equal(f.saved().freeLayoutEnabled, false);
+    assert.deepEqual([f.rect(A), f.rect(B)], split);
+    assert.deepEqual(f.saved().freeWindows, moved);
+    assert.ok(f.d.querySelector(".bcmv-separator"));
+    f.toggle();
+    assert.deepEqual(f.saved().freeWindows, moved);
+    assert.deepEqual(f.rect(B), movedRect);
+    assert.deepEqual([f.video(A), f.video(B)], videos);
+    assert.equal(h.requests.length, requests);
+});
+
+test("live mini player suspends the layout and restores free windows on return", async (t) => {
+    const h = setup(t);
+    await h.start();
+    await h.add(B);
+    const f = freeWindowControls(h);
+    const native = f.d.querySelector("[data-bcmv-native]");
+    f.toggle();
+    const saved = f.saved();
+    for (const mode of ["miniplayer", "pip_mode"]) {
+        native.classList.add(mode);
+        await tick();
+        assert.equal(h.popovers.has(f.host), false);
+        assert.equal(f.host.hasAttribute("data-bcmv-suspended"), true);
+        assert.equal(f.d.querySelector(".bcmv-panel").hidden, true);
+        assert.equal(f.d.querySelector(".bcmv-separator"), null);
+        native.classList.remove(mode);
+        await tick();
+        assert.equal(h.popovers.has(f.host), true);
+        assert.equal(f.host.hasAttribute("data-bcmv-suspended"), false);
+        assert.deepEqual(f.saved(), saved);
+    }
+});
+
 test("free layout switch preserves dock layout and playback while independent windows move, overlap and restore", async (t) => {
     const h = setup(t);
     await h.start();
@@ -3022,6 +3268,8 @@ test("free layout switch preserves dock layout and playback while independent wi
     assert.equal(f.d.activeElement, toggle);
     assert.equal(f.d.querySelectorAll(".bcmv-separator").length, 0);
     assert.equal(f.d.querySelectorAll(".bcmv-corner").length, 12);
+    const corner = h.w.getComputedStyle(f.cell(B).querySelector(".bcmv-corner"));
+    assert.deepEqual([corner.inlineSize, corner.blockSize], ["20px", "20px"]);
     assert.deepEqual([A, B, C].map(f.rect), initial);
     f.pointer(f.video(B), "pointerdown", 750, 80);
     const before = f.saved().freeWindows;
@@ -3550,6 +3798,7 @@ test("dragging the empty lower divider to the bottom collapses it, can be cancel
     pointer(rootDivider(), "pointerdown", 360);
     pointer(h.w, "pointermove", 539);
     assert.equal(rootDivider().dataset.axis, "columns");
+    assert.equal(rootDivider().hasAttribute("data-dragging"), false, "the new vertical split is not being dragged");
     pointer(h.w, "pointermove", 490);
     assert.equal(rootDivider().dataset.axis, "rows", "pulling back before release restores the original split");
     pointer(h.w, "pointercancel", 490);

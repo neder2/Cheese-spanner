@@ -2,6 +2,9 @@
 (() => {
     const root = (window.CheeseSpanner = window.CheeseSpanner || {});
     const controlActions = new WeakMap();
+    function videoAspect(video) {
+        return video?.videoWidth > 0 && video.videoHeight > 0 ? video.videoWidth / video.videoHeight : 16 / 9;
+    }
     function text(node, value) {
         if (node && node.textContent !== value) node.textContent = value;
     }
@@ -109,12 +112,83 @@
         node.replaceChildren(svg);
     }
 
+    function tileCss({ motion, corner, edge, preview, layer, grip, close }) {
+        return `
+@media (prefers-reduced-motion: no-preference) {
+    ${motion} { transition:left .14s ease, top .14s ease, width .14s ease, max-width .14s ease, height .14s ease; }
+}
+${corner} { inline-size:20px; block-size:20px; padding:0; background:transparent; }
+${corner}::after {
+    content:""; position:absolute; inset:4px; border:2px solid currentColor; filter:drop-shadow(0 0 2px #000);
+}
+${corner}[${edge}="nw"] { top:0; left:0; cursor:nwse-resize; }
+${corner}[${edge}="ne"] { top:0; right:0; cursor:nesw-resize; }
+${corner}[${edge}="sw"] { bottom:0; left:0; cursor:nesw-resize; }
+${corner}[${edge}="se"] { bottom:0; right:0; cursor:nwse-resize; }
+${corner}[${edge}^="n"]::after { border-bottom:0; }
+${corner}[${edge}^="s"]::after { border-top:0; }
+${corner}[${edge}$="w"]::after { border-right:0; }
+${corner}[${edge}$="e"]::after { border-left:0; }
+${preview} {
+    position:absolute; z-index:${layer}; display:grid; place-items:center; pointer-events:none; box-sizing:border-box;
+    border:2px solid var(--bct-brand); background:color-mix(in srgb, var(--bct-brand) 15%, transparent);
+    color:#fff; text-shadow:0 1px 3px #000; font:600 13px/1.4 var(--bct-font);
+}
+${preview}[hidden] { display:none; }
+${grip} {
+    inset-block-start:6px; inset-inline-start:22px; max-inline-size:calc(100% - 44px); min-block-size:28px;
+    border-radius:var(--bct-radius-sm); padding:4px 8px; background:#000b; cursor:grab;
+    font:12px/1.4 var(--bct-font); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+}
+${close} { display:inline-flex; align-items:center; justify-content:center; inset-block-start:6px; inset-inline-end:22px; width:28px; height:28px; padding:4px; box-sizing:border-box; border-radius:var(--bct-radius-sm); background:#000b; cursor:pointer; }
+${close}:hover { background:var(--bct-viewer-bg); }
+${close} svg { width:18px; height:18px; pointer-events:none; }
+`;
+    }
+    function dividerCss(selector, layer) {
+        return `
+${selector} { position:absolute; z-index:${layer}; width:12px; padding:0; border:0; background:transparent; cursor:col-resize; transform:translateX(-50%); pointer-events:auto; touch-action:none; }
+${selector}::before { content:""; position:absolute; inset:0 5px; pointer-events:none; }
+${selector}:is(:hover, :focus-visible, [data-dragging])::before { background:var(--bct-brand); }
+${selector}:focus-visible { outline:2px solid var(--bct-focus-ring); outline-offset:1px; }
+${selector}[aria-orientation="horizontal"] { height:12px; transform:translateY(-50%); cursor:row-resize; }
+${selector}[aria-orientation="horizontal"]::before { inset:5px 0; }
+`;
+    }
     function bottomGripCss(selector) {
         return `
 ${selector} { left:0; bottom:0; width:100%; height:8px; transform:none; z-index:4; background:transparent; cursor:row-resize; }
 ${selector}::before { content:""; position:absolute; inset:auto 0 0; height:2px; background:var(--bct-brand); opacity:0; pointer-events:none; }
 ${selector}:hover::before { opacity:1; }
 `;
+    }
+    function positionRect(node, [x, y, width, height]) {
+        Object.assign(node.style, {
+            left: x * 100 + "%",
+            top: y * 100 + "%",
+            width: width * 100 + "%",
+            height: height * 100 + "%",
+        });
+    }
+    function bindDividerControls(divider, key, getHandle, resize) {
+        divider.setAttribute("role", "separator");
+        function adjust(event) {
+            if (divider.hidden || !divider.isConnected) return;
+            const handle = getHandle(key);
+            if (!handle) return;
+            const [decrease, increase] =
+                handle.axis === "columns" ? ["ArrowLeft", "ArrowRight"] : ["ArrowUp", "ArrowDown"];
+            let ratio;
+            if (event.type === "dblclick" || event.key === "Home") ratio = 0.5;
+            else if (event.key === decrease) ratio = handle.value - 0.05;
+            else if (event.key === increase) ratio = Math.min(handle.upper, handle.value + 0.05);
+            else return;
+            event.preventDefault();
+            event.stopPropagation();
+            resize(handle, ratio);
+        }
+        divider.addEventListener("dblclick", adjust);
+        if (key !== "bottom") divider.addEventListener("keydown", adjust);
     }
     function drawDivider(divider, handle) {
         const { key, axis, value, position, start, length, lower, upper, collapseBelow } = handle;
@@ -139,6 +213,7 @@ ${selector}:hover::before { opacity:1; }
     }
 
     root.multiviewView = {
+        videoAspect,
         text,
         el,
         button,
@@ -146,7 +221,11 @@ ${selector}:hover::before { opacity:1; }
         panelIcon,
         multiviewIcon,
         setControlIcon,
+        tileCss,
+        dividerCss,
         bottomGripCss,
+        positionRect,
+        bindDividerControls,
         drawDivider,
         action: (node) => controlActions.get(node),
     };
